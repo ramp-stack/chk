@@ -1,4 +1,4 @@
-use prism::{Context, air::{Contract, Id, Instance, Metadata, Name}};
+use prism::{Context, air::{Contract, Id, Instance, Metadata, Name, Pending}};
 use prism::events::{DynEvent, ListenCallback};
 use prism::hardware::Data;
 use ptsd::layout::Offset;
@@ -8,21 +8,70 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use std::{
-    cell::{Cell, RefCell}, collections::BTreeMap, future::Future, io::Write, pin::Pin,
-    rc::Rc, sync::Arc,
+    cell::{Cell, RefCell}, collections::BTreeMap, future::{Future, poll_fn}, io::Write, pin::Pin,
+    rc::Rc, sync::Arc, task::Poll,
 };
 
 use crate::design_system::{Header, Icons, MessageView, PageCallbacks, PageView, Task, Theme};
 use crate::form::SubmitRequest;
 use crate::profiles::Profile;
 use crate::items::{Action, Display, Item};
-use crate::{ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, NavFn, Page, PageType, ValueItem};
+use crate::{ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, NavFn, Page, PageType, ValueItem, Watcher};
 pub use crate::design_system::{MessageContent, SystemMessage, Sticker, StickerPack, Gif};
 pub use crate::design_system::{Photo, Video, VideoClip};
 pub use super::chat_room::{ChatRoom, ChatRoomAction, GroupDetails};
 pub use super::notifications::{ContactNotificationState, RoomNotificationState};
 
 type SaveRequest = Pin<Box<dyn Future<Output = Result<Data, String>>>>;
+
+/// Local send receipts survive conversation rebuilds without changing AIR storage.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MessageReceipts(Rc<RefCell<Vec<Pending<Option<Id>>>>>);
+impl MessageReceipts {
+    pub(crate) fn send(&self, room: &mut Instance<ChatRoom>, action: ChatRoomAction) {
+        let receipt = room.send(action);
+        if receipt.pending().is_some() {self.0.borrow_mut().push(receipt);}
+    }
+
+    pub(crate) fn find(&self, id: Id) -> Option<Pending<Option<Id>>> {
+        self.0.borrow().iter().find(|receipt| *receipt.pending() == Some(id)).cloned()
+    }
+}
+impl Watcher for MessageReceipts {
+    type Output = ();
+    async fn next(&mut self) -> Option<()> {
+        let mut receipts = self.0.borrow().clone();
+        if receipts.is_empty() {return None;}
+        let mut waits: Vec<_> = receipts.iter_mut().map(|receipt| Box::pin(receipt.next())).collect();
+        poll_fn(|cx| {
+            for wait in &mut waits {
+                if wait.as_mut().poll(cx).is_ready() {return Poll::Ready(Some(()));}
+            }
+            Poll::Pending
+        }).await
+    }
+    fn get(&mut self, _: &mut Context) {
+        self.0.borrow_mut().retain(|receipt| {
+            drop(receipt.pending());
+            receipt.try_confirmed().is_none()
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+struct MessageReceipt(Option<Pending<Option<Id>>>);
+impl Watcher for MessageReceipt {
+    type Output = ();
+    async fn next(&mut self) -> Option<()> {
+        let receipt = self.0.as_mut()?;
+        if receipt.try_confirmed().is_some() {return None;}
+        receipt.next().await;
+        Some(())
+    }
+    fn get(&mut self, _: &mut Context) {
+        if let Some(receipt) = &self.0 {drop(receipt.pending());}
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Eq, Hash)]
 pub struct Message {
@@ -34,6 +83,14 @@ pub struct Message {
 }
 
 impl Message {
+    fn current(&self, room: &Instance<ChatRoom>, me: Name, receipt: Option<&Pending<Option<Id>>>) -> Option<Self> {
+        let id = match receipt {
+            Some(receipt) => receipt.try_confirmed().unwrap_or_else(|| *receipt.pending()),
+            None => Some(self.id),
+        }?;
+        room.pending().messages(me).find(|message| message.id == id).cloned()
+    }
+
     pub fn to_view(&self, ctx: &mut Context, on_click: impl FnMut(&mut Context, &Theme) + Clone + 'static) -> MessageView {
         let display_author = match &self.body {
             MessageContent::System(notice) => notice.member(),
@@ -42,6 +99,8 @@ impl Message {
         MessageView {
             body: self.body.clone(), timestamp: Timestamp::from_u64(self.timestamp),
             author: Profile::from_name(ctx, display_author).pending().to_view(),
+            status: None,
+            show_info: true,
             on_click: Box::new(on_click),
         }
     }
@@ -69,24 +128,35 @@ impl Message {
     }
 
     pub fn details(
-        &self, invitations: &ContactInvitations, ctx: &mut Context, mut room: Instance<ChatRoom>,
-        pops: usize, share: Option<ActionItem>,
+        &self, invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>,
+        pops: usize, share: Option<ActionItem>, receipt: Option<&Pending<Option<Id>>>,
     ) -> Vec<Item> {
+        let current = self.current(&room, ctx.air.me(), receipt);
+        let message = current.as_ref().unwrap_or(self);
+        let confirmed = room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
+            .any(|stored| stored.id == message.id));
         let is_mine = self.author == ctx.air.me();
         let author = self.author;
         let sender_name = if is_mine {"You".to_string()}
             else {Profile::from_name(ctx, author).pending().username.clone()};
-        let bubble = self.to_view(ctx, |_: &mut Context, _: &Theme| {});
+        let mut bubble = message.to_view(ctx, |_: &mut Context, _: &Theme| {});
+        bubble.show_info = false;
 
         let mut actions = Vec::new();
-        if !matches!(self.body, MessageContent::System(_)) {
+        // A delete must reference a confirmed ID; optimistic IDs change on replay.
+        if current.is_some() && confirmed && !matches!(self.body, MessageContent::System(_)) {
             let message = self.clone();
+            let receipt = receipt.cloned();
+            let mut delete_room = room.clone();
             actions.push(ActionItem::new(Action::custom(move |ctx: &mut Context, _: &Theme| {
-                room.send(ChatRoomAction::DeleteMessage(message.clone()));
+                let Some(message) = message.current(&delete_room, ctx.air.me(), receipt.as_ref()) else {return;};
+                if !delete_room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
+                    .any(|stored| stored.id == message.id)) {return;}
+                delete_room.send(ChatRoomAction::DeleteMessage(message));
                 (0..pops).for_each(|_| ctx.emit(NavigationEvent::Pop));
             }), "Delete", Icons::Delete));
         }
-        let timestamp = Timestamp::from_u64(self.timestamp);
+        let timestamp = Timestamp::from_u64(message.timestamp);
         if let Some(copy) = ActionItem::copy_message(ctx, &self.body) {actions.push(copy);}
         if let Some(share) = share {actions.push(share);}
         let invitations = invitations.clone();
@@ -95,13 +165,25 @@ impl Message {
             Flow::new(vec![Page::profile(&invitations, ctx, &mut profile)])
         }), "View profile", Icons::Profile));
 
+        let mut info = vec![ValueItem::new("Sender", &sender_name)];
+        if is_mine {
+            let status = match receipt.map(Pending::try_confirmed) {
+                Some(Some(Some(_))) => "Sent",
+                Some(Some(None)) => "Status unavailable",
+                Some(None) => "Sending…",
+                None if confirmed => "Sent",
+                None if current.is_some() => "Sending…",
+                None => "Status unavailable",
+            };
+            info.push(ValueItem::new("Status", status));
+        }
+        info.extend([
+            ValueItem::new("Time sent", &timestamp.time()),
+            ValueItem::new("Date sent", &timestamp.date()),
+        ]);
         vec![
             Display::messages(vec![bubble], false),
-            Display::table("Info", vec![
-                ValueItem::new("Sender", &sender_name),
-                ValueItem::new("Time sent", &timestamp.time()),
-                ValueItem::new("Date sent", &timestamp.date()),
-            ], Some(actions)),
+            Display::table("Info", info, Some(actions)),
         ].into_iter().map(Item::Display).collect()
     }
 
@@ -127,13 +209,14 @@ impl Message {
         }).next().await.ok_or_else(|| "Could not prepare this media for saving.".to_string())?
     }
 
-    pub fn page(&self, invitations: &ContactInvitations, ctx: &Context, room: Instance<ChatRoom>, pops: usize) -> PageType {
+    pub fn page(&self, invitations: &ContactInvitations, ctx: &Context, room: Instance<ChatRoom>, pops: usize, receipt: Option<Pending<Option<Id>>>) -> PageType {
         let title = if self.author == ctx.air.me() {"Sent message"} else {"Received message"};
         let message = self.clone();
         let invitations = invitations.clone();
         let lifecycle = Box::new(move |ctx: &mut Context, theme: &Theme, _: Option<NavFn>, _: usize| -> PageCallbacks {
             let message = message.clone();
             let room = room.clone();
+            let receipt = receipt.clone();
             let id = Uuid::new_v4();
             let content = message.body.clone();
             let share = (!matches!(content, MessageContent::Text(_) | MessageContent::System(_))).then(|| {
@@ -146,15 +229,16 @@ impl Message {
             let visible_error = error.clone();
             let render_theme = theme.clone();
             let invitations = invitations.clone();
-            let update = move |ctx: &mut Context, page: &mut PageView, _: Instance<Profile>| {
-                let mut items = message.details(&invitations, ctx, room.clone(), pops, share.clone());
+            let watcher = (ContractWatch::new(room.clone()), ContractWatch::new(profile.clone()), MessageReceipt(receipt.clone()));
+            let render_room = room.clone();
+            let update = move |ctx: &mut Context, page: &mut PageView, _: (Instance<ChatRoom>, Instance<Profile>, ())| {
+                let mut items = message.details(&invitations, ctx, render_room.clone(), pops, share.clone(), receipt.as_ref());
                 if let Some(error) = visible_error.borrow().as_deref() {
                     items.push(Item::Display(Display::instructions(error)));
                 }
                 *page.content_mut().children_mut() = items.into_iter()
                     .flat_map(|item| item.build(ctx, &render_theme)).collect();
             };
-            let watcher = ContractWatch::new(profile.clone());
             let render = update.clone();
             let on_create: ListenCallback<PageView> = Box::new(move |page, ctx| {
                 page.watch(ctx, watcher, render);
@@ -196,7 +280,7 @@ impl Message {
                     }
                     _ => return true,
                 };
-                let (error, update, profile) = (error.clone(), update.clone(), profile.clone());
+                let (error, update, profile, room) = (error.clone(), update.clone(), profile.clone(), room.clone());
                 let shared = Cell::new(false);
                 request = Some(page.spawn(future, move |ctx, page, result| {
                     *error.borrow_mut() = match result {
@@ -206,7 +290,7 @@ impl Message {
                         }
                         Err(error) => Some(error),
                     };
-                    update(ctx, page, profile.clone());
+                    update(ctx, page, (room.clone(), profile.clone(), ()));
                 }));
                 true
             });

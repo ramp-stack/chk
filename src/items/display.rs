@@ -32,7 +32,7 @@ pub enum Display {
     QRCode {data: String, instructions: String},
     Avatar {content: AvatarContent, purpose: AvatarPurpose},
     Actions {actions: Vec<ActionItem>, as_icons: bool},
-    Messages {messages: Vec<MessageView>, group: bool},
+    Messages {messages: Vec<MessageView>, group: bool, room: bool},
     Typing {room: Instance<ChatRoom>},
 }
 
@@ -120,7 +120,11 @@ impl Display {
     }
 
     pub fn messages(messages: Vec<MessageView>, group: bool) -> Self {
-        Display::Messages { messages, group }
+        Display::Messages {messages, group, room: false}
+    }
+
+    pub fn room_messages(messages: Vec<MessageView>) -> Self {
+        Display::Messages {messages, group: false, room: true}
     }
 
     pub fn group_info(invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>) -> Vec<Self> {
@@ -190,7 +194,7 @@ impl Display {
         let mut display =
             vec![Display::Avatar { content: profile.avatar.clone(), purpose: AvatarPurpose::None }];
 
-        if let Some(alert) = Display::alert_blocked(ctx, &instance) {display.push(alert);}
+        // if let Some(alert) = Display::alert_blocked(ctx, &instance) {display.push(alert);}
 
         display.extend([
             Display::Actions {
@@ -300,8 +304,8 @@ impl Display {
                         }).collect(),
                 ),
             ],
-            Display::Messages { messages, group } => {
-                vec![theme.message_group(ctx, messages.clone(), *group)]
+            Display::Messages {messages, group, room} => {
+                vec![theme.message_group(ctx, messages.clone(), *group, *room)]
             }
             Display::Typing { room } => vec![Box::new(TypingPanel::new(ctx, theme, room.clone()))],
             Display::Text { .. } => vec![],

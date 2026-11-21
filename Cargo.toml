@@ -18,7 +18,13 @@ default = []
 pelican_ui = ["dep:pelican_ui"]
 
 [dependencies]
+air = "4.0.1"
+air_server = "2.0.1"
+futures = "0.3.34"
+log = "0.4"
 serde = {version = "1.0.219", features = ["derive"]}
+serde_json = "1"
+tokio = {version = "1", features = ["macros", "time"]}
 pelican_ui = {optional = true, version = "3.0.0", git = "https://github.com/ramp-stack/pelican_ui", rev = "4522d2919738a6e042faa530c3f04f8bca66a5cf"}
 prism = {package = "prism2", version = "3.1.0"}
 ptsd = {package = "ptsd2", version = "0.2.0", git = "https://github.com/ramp-stack/ptsd", rev = "965e94c3094e0e871381b34d9b0ba9976232b10e"}

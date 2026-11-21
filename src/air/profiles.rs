@@ -11,6 +11,9 @@ use crate::form::{FormItem, FormValues};
 use crate::items::{Action, Display, Item};
 use crate::{ActionItem, Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Page, PageType};
 
+mod public;
+pub use public::{PublicProfile, PublicProfileAction};
+
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub enum ProfileAction {
     ChangeUsername(String), ChangeNotes(String), ChangeAvatar(AvatarContent),

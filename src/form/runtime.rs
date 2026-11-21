@@ -12,10 +12,10 @@ use std::{
 };
 
 use crate::closure::{FormSubmit, NavFn};
-use crate::design_system::{Callback, Content, Footer, FormEvent, Header, Icons, PageView, Theme};
+use crate::design_system::{Callback, Content, Footer, FormEvent, Header, PageView, Theme};
 use crate::form::{FormComplete, FormValues};
-use crate::items::{Action, ActionItem, Display, FormItem};
-use crate::{Bumper, Flow, Page, PageType, StackPage};
+use crate::items::{Action, FormItem};
+use crate::{PageType, StackPage};
 
 #[derive(Debug, Clone)]
 pub struct SubmitRequest(pub Uuid);
@@ -76,7 +76,7 @@ impl Submission {
     }
 }
 
-/// Owns deferred submissions and checks the active editor before destructive navigation.
+/// Owns deferred submissions and discards unsaved edits when leaving an editor.
 /// App::build installs one host for the whole interface, including incoming invitations.
 #[derive(Debug, Clone)]
 pub struct FormHost {
@@ -87,33 +87,6 @@ pub struct FormHost {
 impl FormHost {
     pub fn new(inner: impl Drawable, theme: Theme) -> Self {
         Self {inner: Box::new(inner), theme, pending: vec![]}
-    }
-
-    pub fn confirm(&self, ctx: &mut Context, id: Uuid, navigation: NavigationEvent) {
-        let save_navigation = navigation.clone();
-        let save = Action::custom(move |ctx: &mut Context, _: &Theme| {
-            let navigation = save_navigation.clone();
-            ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
-                ctx.emit(EditRequest(id, Some(navigation.clone())));
-            }));
-        });
-        let discard = Action::custom(move |ctx: &mut Context, _: &Theme| {
-            let navigation = navigation.clone();
-            ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
-                ctx.emit(EditDiscard(id));
-                ctx.emit(navigation.clone());
-            }));
-        });
-        let keep = Action::custom(|ctx: &mut Context, _: &Theme| ctx.emit(NavigationEvent::Reset));
-        let page = PageType::display("Unsaved changes", vec![
-            Display::instructions("Save your changes before leaving?"),
-            Display::actions(vec![
-                ActionItem::new(save, "Save and leave", Icons::Forward),
-                ActionItem::new(discard, "Discard changes", Icons::Block),
-                ActionItem::new(keep, "Keep editing", Icons::Edit),
-            ], false),
-        ], None, Bumper::None, Offset::Center);
-        (Flow::new(vec![Page::Static(Box::new(page))]).build(ctx, &self.theme))(ctx, &self.theme);
     }
 
     pub fn build_form(
@@ -184,7 +157,7 @@ impl FormHost {
         let content = Content::new(Offset::Start, children, Box::new(FormValidation(validators)));
         let id = content.id();
         let on_primary: Box<dyn Callback> =
-            Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(EditRequest(id, None)));
+            Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(EditRequest(id)));
         let action = header.map(|(icon, action)| (icon, action.get()));
         let (header, footer) = if is_root {
             (Header::home(&title, action), Footer::home(Some(("Save".into(), on_primary)), None))
@@ -198,7 +171,6 @@ impl FormHost {
         let mut saved_content = content.clone();
         let mut valid = false;
         let mut saving = false;
-        let mut leave = None;
         let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
             if let Some(check) = event.downcast_ref::<CheckEdits>() {
                 if saving || page.values() != saved_values {
@@ -233,7 +205,7 @@ impl FormHost {
                 ctx.emit(FormEvent::Refresh(id));
                 return true;
             }
-            let finished = if let Some(EditRequest(target, navigation)) = event.downcast_ref() {
+            let finished = if let Some(EditRequest(target)) = event.downcast_ref() {
                 if *target != id {return false;}
                 if saving {return true;}
                 if !valid {
@@ -244,7 +216,6 @@ impl FormHost {
                 let saved = page.values();
                 if saved == saved_values {return true;}
                 saving = true;
-                leave = navigation.clone();
                 page.disable_actions(true);
                 let snapshot = page.content().clone();
                 let result = on_save(ctx, values.as_ref().unwrap_or(&saved));
@@ -263,20 +234,14 @@ impl FormHost {
             } else {
                 event.downcast_ref::<EditFinished>().filter(|finished| finished.0 == id).cloned()
             };
-            if let Some(EditFinished(_, saved, snapshot, result)) = finished {
+            if let Some(EditFinished(_, saved, snapshot, mut result)) = finished {
                 saving = false;
-                let navigation = leave.take();
                 if !matches!(result, FormComplete::Error(_)) {
                     saved_values = saved;
                     saved_content = snapshot;
                 }
                 page.disable_actions(!valid || page.values() == saved_values);
-                match (result, navigation) {
-                    (FormComplete::None, Some(navigation)) if page.values() == saved_values => {
-                        ctx.emit(navigation);
-                    }
-                    (mut result, _) => result.run(ctx, &event_theme),
-                }
+                result.run(ctx, &event_theme);
                 return true;
             }
             false
@@ -308,8 +273,7 @@ impl Drawable for FormHost {
                 if let Some((id, saving)) = *check.0.borrow() {
                     if saving {return;}
                     if !matches!(navigation, NavigationEvent::Push(..)) {
-                        self.confirm(ctx, id, navigation.clone());
-                        return;
+                        self.inner.event(ctx, layout, Box::new(EditDiscard(id)));
                     }
                 }
             }
@@ -344,7 +308,7 @@ impl Drawable for FormHost {
 }
 
 #[derive(Debug, Clone)]
-struct EditRequest(Uuid, Option<NavigationEvent>);
+struct EditRequest(Uuid);
 impl Event for EditRequest {
     fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
         for child in children {*child.event = Some(self.clone());}

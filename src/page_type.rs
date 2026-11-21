@@ -66,7 +66,7 @@ pub enum PageType {
         validate: Box<dyn ValidationFn>,
         on_submit: Option<Box<dyn FormSubmit>>,
     },
-    EdgeToEdge { header: Header, content: Box<dyn PageContent> },
+    EdgeToEdge { header: Header, content: Box<dyn PageContent>, inset: bool },
 }
 
 impl PageType {
@@ -133,6 +133,7 @@ impl PageType {
         PageType::EdgeToEdge {
             header: Header::stack(title, action.map(|(icon, action)| (icon, action.get()))),
             content: Box::new(move |_: &mut Context, _: &Theme| content.clone()),
+            inset: false,
         }
     }
 
@@ -143,6 +144,7 @@ impl PageType {
             content: Box::new(move |_: &mut Context, theme: &Theme| -> Box<dyn Drawable> {
                 Box::new(CameraCapture::new(theme, on_capture.clone()))
             }),
+            inset: false,
         }
     }
 
@@ -150,6 +152,7 @@ impl PageType {
         PageType::EdgeToEdge {
             header: Header::stack("Photo", header.map(|(icon, action)| (icon, action.get()))),
             content: Box::new(move |_: &mut Context, theme: &Theme| theme.photo_view(&photo)),
+            inset: true,
         }
     }
 
@@ -159,6 +162,7 @@ impl PageType {
             content: Box::new(move |ctx: &mut Context, theme: &Theme| -> Box<dyn Drawable> {
                 Box::new(VideoPlayback::new(ctx, theme, video.clone()))
             }),
+            inset: false,
         }
     }
 
@@ -169,6 +173,7 @@ impl PageType {
             content: Box::new(move |_: &mut Context, theme: &Theme| -> Box<dyn Drawable> {
                 Box::new(VideoPlayback::from_player(theme, player.clone(), size))
             }),
+            inset: false,
         }
     }
 
@@ -254,22 +259,22 @@ impl PageType {
     }
 
     pub fn edit_group(mut room: Instance<ChatRoom>) -> PageType {
-        let original = room.pending().group_details();
-        let photo = original.photo.clone();
-        let name = original.name.clone();
+        let mut saved = room.pending().group_details();
+        let photo = saved.photo.clone();
+        let name = saved.name.clone();
         let save = Box::new(move |ctx: &mut Context, values: &FormValues| {
             if !room.pending().members.contains(&ctx.air.me()) {
                 return FormComplete::Error("You are no longer a member of this group.".into());
             }
-            if let Some(photo) = values.avatar("photo") && *photo != original.photo {
+            if let Some(photo) = values.avatar("photo") && *photo != saved.photo {
                 room.send(ChatRoomAction::SetGroupPhoto(photo.clone()));
+                saved.photo = photo.clone();
             }
-            if let Some(name) = values.text("name") && name.trim() != original.name {
+            if let Some(name) = values.text("name") && name.trim() != saved.name {
                 room.send(ChatRoomAction::RenameGroup(name.to_owned()));
+                saved.name = name.trim().to_owned();
             }
-            FormComplete::Action(Action::custom(|ctx: &mut Context, _: &Theme| {
-                ctx.emit(NavigationEvent::Pop);
-            }))
+            FormComplete::None
         }) as Box<dyn FormSubmit>;
         PageType::Edit {
             title: "Edit group".into(), header: None,
@@ -342,8 +347,8 @@ impl PageType {
                 ))
             }
             PageType::Edit { .. } => Box::new(FormHost::build_edit(self, ctx, theme, false)),
-            PageType::EdgeToEdge { header, content } => {
-                Box::new(StackPage::edge_to_edge(theme, header.clone(), content(ctx, theme)))
+            PageType::EdgeToEdge { header, content, inset } => {
+                Box::new(StackPage::edge_to_edge(theme, header.clone(), content(ctx, theme), *inset))
             }
         }
     }

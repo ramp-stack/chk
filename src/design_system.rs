@@ -60,6 +60,8 @@ pub struct MessageView {
     pub body: MessageContent,
     pub timestamp: Timestamp,
     pub author: ProfileView,
+    pub status: Option<String>,
+    pub show_info: bool,
     pub on_click: Box<dyn Callback>,
 }
 
@@ -142,7 +144,7 @@ macro_rules! constructors {
 
 constructors! {
     fn interface(ctx: &mut Context, roots: Vec<crate::RootInfo>, keyboard: Option<Box<dyn Drawable>>) -> Box<dyn Drawable>;
-    fn edge_to_edge(header: Header, content: Box<dyn Drawable>) -> Box<dyn Drawable>;
+    fn edge_to_edge(header: Header, content: Box<dyn Drawable>, inset: bool) -> Box<dyn Drawable>;
     fn slider_input(start: f32, label: Option<&str>, description: Option<&str>) -> Control;
     fn text_input(id: Uuid, preset: Option<&str>, label: Option<&str>, placeholder: &str) -> Control;
     fn choice_input(index: usize, items: Vec<(&str, &str, Box<dyn Callback>)>) -> Control;
@@ -176,7 +178,7 @@ constructors! {
     fn video_poster(photo: &Photo, action: Box<dyn PlaybackCallback>) -> VideoView;
     fn video_player(player: prism::hardware::Player, size: (u32, u32), action: Box<dyn PlaybackCallback>) -> VideoView;
     fn camera_view(disabled: bool, capture: Box<dyn Callback>) -> CameraView;
-    fn message_group(ctx: &mut Context, messages: Vec<MessageView>, group: bool) -> MessageGroups;
+    fn message_group(ctx: &mut Context, messages: Vec<MessageView>, group: bool, room: bool) -> MessageGroups;
     fn typing_indicator(name: Option<&str>) -> TypingIndicator;
 }
 
@@ -224,7 +226,9 @@ pub enum Footer {
     End {steps: Option<usize>},
     Home {first: Option<(String, Box<dyn Callback>)>, second: Option<(String, Box<dyn Callback>)>},
     Alert {notice: String},
-    Input {placeholder: String, on_send: Box<dyn SendFn>, valid: Box<dyn ValidFn>},
+    Input {
+        placeholder: String, on_send: Box<dyn SendFn>, valid: Box<dyn ValidFn>, attachments: bool,
+    },
 }
 
 impl Footer {
@@ -239,6 +243,13 @@ impl Footer {
     pub fn input(placeholder: &str, on_send: impl SendFn, valid: impl ValidFn) -> Self {
         Footer::Input {
             placeholder: placeholder.into(), on_send: Box::new(on_send), valid: Box::new(valid),
+            attachments: true,
+        }
+    }
+    pub fn text_input(placeholder: &str, on_send: impl SendFn, valid: impl ValidFn) -> Self {
+        Footer::Input {
+            placeholder: placeholder.into(), on_send: Box::new(on_send), valid: Box::new(valid),
+            attachments: false,
         }
     }
 }

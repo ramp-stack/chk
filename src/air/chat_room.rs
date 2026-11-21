@@ -3,7 +3,7 @@ use prism::events::{DynEvent, WindowEvent};
 use ptsd::layout::Offset;
 use serde::{Deserialize, Serialize};
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 
 use crate::blocking::Block;
 use crate::design_system::{
@@ -15,7 +15,7 @@ use crate::items::{Action, Display, Item};
 use crate::profiles::Profile;
 use crate::typing_ui::TypingPublisher;
 use crate::{Bumper, ContactInvitations, Flow, Page, PageType};
-use super::messages::{Message, RoomReadState};
+use super::messages::{Message, MessageReceipts, RoomReadState};
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub enum ChatRoomAction {
@@ -67,7 +67,7 @@ impl<'de> Deserialize<'de> for ChatRoom {
 impl Contract for ChatRoom {
     type Message = ChatRoomAction;
     type Init = Id;
-    type Result = usize;
+    type Result = Option<Id>;
 
     fn id() -> Id {Id::hash("ChatRoom")}
 
@@ -75,30 +75,30 @@ impl Contract for ChatRoom {
         ChatRoom {members: vec![metadata.signer], messages: Vec::new(), id: init, group: None}
     }
 
-    fn apply(&mut self, message: ChatRoomAction, metadata: Metadata) -> usize {
-        if !self.members.contains(&metadata.signer) {return self.messages.len();}
+    fn apply(&mut self, message: ChatRoomAction, metadata: Metadata) -> Option<Id> {
+        if !self.members.contains(&metadata.signer) {return None;}
         match message {
             ChatRoomAction::Share(recipient) => {
                 if !self.members.contains(&recipient) {self.members.push(recipient);}
             }
             ChatRoomAction::SendMessage(message) => {
-                self.append(MessageContent::Text(message), metadata);
+                return Some(self.append(MessageContent::Text(message), metadata));
             }
             ChatRoomAction::SendSticker(sticker) => {
-                self.append(MessageContent::Sticker(sticker), metadata);
+                return Some(self.append(MessageContent::Sticker(sticker), metadata));
             }
-            ChatRoomAction::SendGif(gif) => {self.append(MessageContent::Gif(gif), metadata);}
+            ChatRoomAction::SendGif(gif) => {return Some(self.append(MessageContent::Gif(gif), metadata));}
             ChatRoomAction::SendPhoto(photo) => {
-                self.append(MessageContent::Photo(photo), metadata);
+                return Some(self.append(MessageContent::Photo(photo), metadata));
             }
             ChatRoomAction::SendVideo(video) => {
-                self.append(MessageContent::Video(video), metadata);
+                return Some(self.append(MessageContent::Video(video), metadata));
             }
             ChatRoomAction::DeleteMessage(message) => {
                 if let Some(i) = self.messages.iter().position(|stored| stored.id == message.id) {
                     let message = &mut self.messages[i];
                     if matches!(message.body, MessageContent::System(_)) {
-                        return self.messages.len();
+                        return None;
                     }
                     if message.author == metadata.signer {
                         self.messages.remove(i);
@@ -146,7 +146,7 @@ impl Contract for ChatRoom {
             }
         }
 
-        self.messages.len()
+        None
     }
 }
 
@@ -256,12 +256,13 @@ impl ChatRoom {
         }
     }
 
-    pub fn append(&mut self, body: MessageContent, metadata: Metadata) {
+    pub fn append(&mut self, body: MessageContent, metadata: Metadata) -> Id {
         let id = Id::hash(&(metadata.signer, metadata.timestamp));
         self.messages.push(Message {
             author: metadata.signer, timestamp: metadata.timestamp, body, id,
             hidden_from: Vec::new(),
         });
+        id
     }
 
     pub fn append_system(&mut self, notice: SystemMessage, metadata: Metadata) {
@@ -275,9 +276,15 @@ impl ChatRoom {
         });
     }
 
-    pub fn page(invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>, target: Option<Id>) -> PageType {
-        let room_data = room.pending();
+    pub(crate) fn page(invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>, target: Option<Id>, receipts: MessageReceipts) -> PageType {
         let my_name = ctx.air.me();
+        // Read pending first so confirmation between snapshots cannot label a
+        // newly confirmed message as still sending.
+        let room_data = room.pending();
+        let sent: HashSet<Id> = room.confirmed().map(|room| {
+            room.messages(my_name).filter(|message| message.author == my_name)
+                .map(|message| message.id).collect()
+        }).unwrap_or_default();
         let is_group = room_data.is_group();
         let has_left = !room_data.members.contains(&my_name);
         let reads = RoomReadState::open(ctx, room.id());
@@ -327,18 +334,26 @@ impl ChatRoom {
         let target_index = target.and_then(|target| groups.iter()
             .position(|group| group.iter().any(|message| message.id == target)));
         let mut items: Vec<Item> = groups.into_iter().map(|messages| {
+            // Keep groups stable while sending. Show Sent only after the whole
+            // group is confirmed; detailed pending status lives in message info.
+            let status = messages.last().filter(|message| message.author == my_name
+                && !matches!(message.body, MessageContent::System(_))
+                && messages.iter().all(|message| sent.contains(&message.id)))
+                .map(|_| "Sent".to_string());
             let rendered = messages.into_iter().map(|message| {
                 let room = room.clone();
                 let tapped = message.clone();
+                let receipt = receipts.find(message.id);
                 let invitations = invitations.clone();
-                message.to_view(ctx, move |ctx: &mut Context, theme: &Theme| {
+                let mut view = message.to_view(ctx, move |ctx: &mut Context, theme: &Theme| {
                     let info_room = room.clone();
                     let info_message = tapped.clone();
+                    let info_receipt = receipt.clone();
                     let info_invitations = invitations.clone();
                     let header = Some((Icons::Info, Action::deferred_flow(
                         move |ctx: &mut Context, _: &Theme| {
                             Flow::new(vec![Page::message_details(
-                                &info_invitations, ctx, info_room.clone(), info_message.clone(), 2,
+                                &info_invitations, ctx, info_room.clone(), info_message.clone(), 2, info_receipt.clone(),
                             )])
                         },
                     )));
@@ -349,21 +364,24 @@ impl ChatRoom {
                         MessageContent::Video(video) => {
                             Page::Static(Box::new(PageType::video(video.clone(), header)))
                         }
-                        _ => Page::message_details(&invitations, ctx, room.clone(), tapped.clone(), 1),
+                        _ => Page::message_details(&invitations, ctx, room.clone(), tapped.clone(), 1, receipt.clone()),
                     };
                     (Flow::new(vec![page]).build(ctx, theme))(ctx, theme);
-                })
+                });
+                view.status = status.clone();
+                view
             }).collect();
             Item::Display(Display::messages(rendered, is_group))
         }).collect();
         if !is_blocked {items.push(Item::Display(Display::Typing {room: room.clone()}));}
         let header = Header::messaging(title, display_profiles, avatar, 1, info);
         let mut send_room = room.clone();
+        let send_receipts = receipts.clone();
         let footer = match notice {
             Some(notice) => Footer::alert(&notice),
             None => Footer::input("Message...", move |ctx: &mut Context, value: &mut String| {
                 if !value.is_empty() && send_room.pending().can_message(ctx) {
-                    send_room.send(ChatRoomAction::SendMessage(value.to_string()));
+                    send_receipts.send(&mut send_room, ChatRoomAction::SendMessage(value.to_string()));
                 }
             }, |_: &mut Context, value: &mut String| value.is_empty()),
         };
@@ -382,6 +400,7 @@ impl ChatRoom {
             });
 
             let mut room = room.clone();
+            let receipts = receipts.clone();
             let event_theme = theme.clone();
             let typing = Rc::new(RefCell::new(TypingPublisher::default()));
             let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
@@ -428,14 +447,14 @@ impl ChatRoom {
                     if !allowed {return true;}
                     match send {
                         SendEvent::Sticker(sticker) => {
-                            room.send(ChatRoomAction::SendSticker(sticker.clone()));
+                            receipts.send(&mut room, ChatRoomAction::SendSticker(sticker.clone()));
                         }
-                        SendEvent::Gif(gif) => {room.send(ChatRoomAction::SendGif(gif.clone()));}
-                        SendEvent::Photo(photo) => {room.send(ChatRoomAction::SendPhoto(photo.clone()));}
+                        SendEvent::Gif(gif) => {receipts.send(&mut room, ChatRoomAction::SendGif(gif.clone()));}
+                        SendEvent::Photo(photo) => {receipts.send(&mut room, ChatRoomAction::SendPhoto(photo.clone()));}
                         SendEvent::Video(video) => {
                             let members = room.pending().members.clone();
                             let video = video.share(ctx, &members);
-                            room.send(ChatRoomAction::SendVideo(video));
+                            receipts.send(&mut room, ChatRoomAction::SendVideo(video));
                         }
                     }
                 }

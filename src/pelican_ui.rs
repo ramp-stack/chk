@@ -90,12 +90,11 @@ impl PelicanUi {
                 NativeFooter::home(native, first.map(action), second.map(action))
             }
             Footer::Alert {notice} => NativeFooter::alert(native, &notice),
-            Footer::Input {placeholder, mut on_send, valid} => {
-                NativeFooter::input(
-                    native, &placeholder,
-                    move |ctx: &mut Context, value: &mut String| on_send(ctx, value),
-                    PelicanUi {inner: valid},
-                )
+            Footer::Input {placeholder, mut on_send, valid, attachments} => {
+                let on_submit = move |ctx: &mut Context, value: &mut String| on_send(ctx, value);
+                let valid = PelicanUi {inner: valid};
+                if attachments {NativeFooter::input(native, &placeholder, on_submit, valid)}
+                else {NativeFooter::text_input(native, &placeholder, on_submit, valid)}
             }
         }
     }
@@ -188,8 +187,8 @@ impl DesignSystem for PelicanUi {
         }).collect();
         Box::new(Interface::new(ctx, &self.inner, roots, keyboard))
     }
-    fn edge_to_edge(&self, theme: &Theme, header: Header, content: Box<dyn Drawable>) -> Box<dyn Drawable> {
-        Box::new(FullScreen::without_footer(&self.inner, self.header(header, theme), content))
+    fn edge_to_edge(&self, theme: &Theme, header: Header, content: Box<dyn Drawable>, inset: bool) -> Box<dyn Drawable> {
+        Box::new(FullScreen::without_footer(&self.inner, self.header(header, theme), content, inset))
     }
     fn slider_input(&self, _: &Theme, start: f32, label: Option<&str>, description: Option<&str>) -> Control {
         Control::new(PelicanUi {
@@ -247,7 +246,7 @@ impl DesignSystem for PelicanUi {
             TextStyle::Keyboard => NativeTextStyle::Keyboard,
             TextStyle::Label(color) => NativeTextStyle::Label(color),
         };
-        Box::new(Text::new(&self.inner, text, size, style, align, None))
+        Box::new(Text::new(&self.inner, text, size, style, align, None).links())
     }
     fn alert_view(&self, _: &Theme, text: &str) -> Box<dyn Drawable> {
         Box::new(Alert::danger(&self.inner, text))
@@ -348,12 +347,14 @@ impl DesignSystem for PelicanUi {
             inner: native::CameraView::new(&self.inner, disabled, PelicanUi::callback(capture, theme)),
         })
     }
-    fn message_group(&self, theme: &Theme, ctx: &mut Context, messages: Vec<MessageView>, group: bool) -> MessageGroups {
+    fn message_group(&self, theme: &Theme, ctx: &mut Context, messages: Vec<MessageView>, group: bool, room: bool) -> MessageGroups {
         let messages = messages.into_iter().map(|message| native::Message {
             body: message.body, timestamp: message.timestamp, author: PelicanUi::profile(message.author),
+            status: message.status,
+            show_info: message.show_info,
             on_click: PelicanUi::callback(message.on_click, theme),
         }).collect();
-        Box::new(native::MessageGroups::new(ctx, &self.inner, messages, group, false))
+        Box::new(native::MessageGroups::new(ctx, &self.inner, messages, group, room))
     }
     fn typing_indicator(&self, _: &Theme, name: Option<&str>) -> TypingIndicator {
         Box::new(native::TypingIndicator::new(&self.inner, name))

@@ -62,8 +62,8 @@ CHK functions are public associated methods on their owning types; trait impleme
 use Rust's required visibility syntax. Inline one-use glue instead of adding private
 helpers. Constructors initialize their own types directly. Do not add tests to CHK.
 Follow Ramp's `STYLE_GUIDE.md`.
-CHK has no direct `futures` or `async-channel` dependency;
-its asynchronous state uses standard-library futures and wakers.
+CHK's UI state uses standard-library futures and wakers. Public-profile discovery
+reuses AIR's client and concurrent futures through its existing service runtime.
 
 ## Frontend development setup
 
@@ -134,6 +134,17 @@ are embedded in these screens. `ContactInvitations::default()` supports raw AirN
 without requiring an invitation configuration. `select_contact` also supports
 an exclusion list, used by the group-member picker.
 
+Apps keep their own payload type in `Invitations<T>`. Its existing link routing now
+also offers AIR-backed invitation delivery: `publish(instance, publisher, token)`
+waits for confirmed initialization and a stored, authenticated invitation before
+returning; `receive_contract(air, sender, token, id)` receives that exact contract
+through the reader's normal AIR inbox. Run these asynchronous operations in an AIR
+service. Use a random secret token, and show share/copy/QR only after publication
+completes. The app's contract still owns membership and validates its join action;
+CHK does not grant membership or decide who can invite. Once published, the sender
+does not need to be online. `connect` and `receive_from` also let CHK's public
+profiles reuse the same discovery and relay transport with their separate mailbox.
+
 API migration from the previous descriptions:
 
 - `PageType::{Display, Input, Both}` → `PageType::Content`.
@@ -151,6 +162,36 @@ API migration from the previous descriptions:
   `Selector::select` returns a CHK callback.
 - Form submit, review, and success callbacks receive `FormValues`, replacing
   positional state vectors.
+
+`Display::room_messages` renders `MessageView`s with room-style avatars, author
+labels, timestamps, and left-aligned text. Apps supply the author profile and their
+own storage; using this presentation does not create a `ChatRoom`. `Footer::text_input`
+provides a text-only composer without attachments, stickers, GIFs, or capture. Its
+send callback clears the supplied text only when accepted; leaving it intact keeps
+the draft. A stable page identity preserves the composer across watched updates.
+The existing `Display::messages` and `Footer::input` retain their chat behavior.
+
+## Public profiles
+
+Apps can opt into `chk::profiles::PublicProfile` independently of the existing
+private `Profile`. It exposes username, avatar, and About me through AIR's existing
+sharing and storage APIs. Only the owner can initialize or change its fields.
+The owner publishes the separate profile's reference to an explicitly public
+discovery identity. Readers query that owner's records, verify the signed profile,
+and receive it through their normal AIR inbox. Once publication is stored, the
+owner can be offline even for a reader's first lookup. This adds no AIR or server API.
+
+Use `PublicProfile::me(ctx)` for the current owner, `PublicProfile::from_name(ctx, name)`
+for a reader, and `PublicProfile::editing(profile)` for its standard editor.
+`me` explicitly creates and publishes the owner's public profile. `from_name` is
+read-only, even when looking up the reader's own identity; it never publishes one.
+`from_name` returns `None` while lookup is pending. `ContractWatch` and `ListWatch`
+work with received profiles like other AIR contracts.
+
+Public profiles use a separate contract and storage location. Importing CHK does
+not publish private profiles, migrate their fields, or change Orange's profile
+behavior. Keep this feature within CHK using existing dependencies; do not modify
+crates below PTSD to implement it.
 
 ## Named fields and saving
 

@@ -1,11 +1,18 @@
+use air::{DefaultResolver, Location, Resolver, Secret};
+use air::inbox::{Inbox, RequestType};
+use air::names::secp256k1::SecretKey;
+use air_server::Client;
+use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use prism::{
-    air::Name, drawable::{Drawable, Instruction, LayoutTree, Offset, Rect},
+    air::{Air, Contract, Id, Instance, Name},
+    drawable::{Drawable, Instruction, LayoutTree, Offset, Rect},
     events::{DynEvent, ListenCallback, ListenFuture},
 };
 
 use std::{
     any::Any, cell::RefCell, collections::{HashSet, VecDeque}, rc::{Rc, Weak},
     future::poll_fn, task::{Poll, Waker},
+    sync::Arc, time::Duration,
 };
 
 use crate::{Action, Context, Theme};
@@ -65,6 +72,143 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
     pub fn attach(&self, ctx: &Context) -> bool {
         let invitations = self.clone();
         ctx.hardware.listen_app_links(move |url| invitations.receive(url))
+    }
+
+    pub fn mailbox(token: Id) -> Secret {
+        let key = SecretKey::from_array(*Id::hash(&("CHK.Invitation.Mailbox.v1", token))).unwrap();
+        serde_json::from_value(serde_json::json!({
+            "name": key.public_key().to_string(), "temporary": key, "path": [],
+        })).unwrap()
+    }
+
+    pub async fn publish<C: Contract>(mut instance: Instance<C>, publisher: Name, token: Id) {
+        while instance.confirmed().is_none() {instance.next().await;}
+        let mailbox = Invitations::<T>::mailbox(token);
+        instance.share(mailbox.name());
+        let client = Invitations::<T>::connect().await;
+        let id = instance.id();
+        Invitations::<T>::discover::<C>(client, publisher, mailbox,
+            move |location| Id::hash(location) == id).await;
+    }
+
+    pub async fn receive_contract<C: Contract>(air: Air, sender: Name, token: Id, id: Id) -> Instance<C> {
+        if let Some(instance) = air.instances::<C>().list().remove(&id) {return instance;}
+        let delivery = async {
+            let client = Invitations::<T>::connect().await;
+            Invitations::<T>::receive_from::<C>(air.clone(), client, sender,
+                Invitations::<T>::mailbox(token), move |location| Id::hash(location) == id).await
+        };
+        tokio::select! {
+            instance = Invitations::<T>::observed::<C>(&air, id) => instance,
+            instance = delivery => instance,
+        }
+    }
+
+    pub async fn connect() -> Arc<Client> {
+        let identity = DefaultResolver::default().resolve(Name::orange_me(), None).await;
+        let mut delay = Duration::from_millis(250);
+        loop {
+            match Client::new((*identity).clone(), "wss").await {
+                Ok(client) => return Arc::new(client),
+                Err(error) => log::warn!("Shared invitation connection failed: {error}"),
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+    }
+
+    pub async fn receive_from<C: Contract>(
+        air: Air, client: Arc<Client>, sender: Name, mailbox: Secret,
+        accepts: impl Fn(&Location) -> bool + Send + 'static,
+    ) -> Instance<C> {
+        let location = Invitations::<T>::discover::<C>(
+            client.clone(), sender, mailbox.clone(), accepts,
+        ).await;
+        let delivery = async {
+            Invitations::<T>::relay(client, mailbox, air.me(), location).await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            instance = Invitations::<T>::observed::<C>(&air, Id::hash(&location)) => instance,
+            _ = delivery => unreachable!("Delivery waits for the received contract"),
+        }
+    }
+
+    async fn observed<C: Contract>(air: &Air, id: Id) -> Instance<C> {
+        let mut instances = air.instances::<C>();
+        loop {
+            if let Some(instance) = instances.list().remove(&id) {return instance;}
+            instances.next().await;
+        }
+    }
+
+    async fn discover<C: Contract>(
+        client: Arc<Client>, sender: Name, mailbox: Secret,
+        accepts: impl Fn(&Location) -> bool + Send + 'static,
+    ) -> Location {
+        let mut resolver = DefaultResolver::default();
+        let mut inbox = Inbox::new(mailbox.clone()).unwrap();
+        inbox.process_notification(&mut resolver, sender).await;
+        let route = RequestType::Channel(sender);
+        let request = inbox.requests().remove(&route).unwrap();
+        let mut responses = client.send(request).await;
+        let mut seen = HashSet::new();
+        let mut candidates: FuturesUnordered<BoxFuture<'static, Option<Location>>> =
+            FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                response = responses.recv(), if candidates.len() < 8 => {
+                    let response = response.expect("Shared invitation discovery transport stopped");
+                    if let Some((_, location)) = inbox.response(&mut resolver, route, response).await
+                        && location.server == Name::orange_me()
+                        && location.contract == C::id() && accepts(&location) && seen.insert(location)
+                    {
+                        candidates.push(Box::pin(Invitations::<T>::authenticate::<C>(
+                            client.clone(), mailbox.clone(), location,
+                        )));
+                    }
+                    if let Some(request) = inbox.requests().remove(&route) {
+                        responses = client.send(request).await;
+                    }
+                }
+                candidate = candidates.next(), if !candidates.is_empty() => {
+                    if let Some(Some(location)) = candidate {return location;}
+                }
+            }
+        }
+    }
+
+    async fn authenticate<C: Contract>(
+        client: Arc<Client>, mailbox: Secret, location: Location,
+    ) -> Option<Location> {
+        let mut instance = air::Instance::<C>::receive(mailbox, location).unwrap();
+        let responses = client.send(instance.start()).await;
+        let response = responses.recv().await.expect("Shared invitation verification transport stopped");
+        instance.response(&mut DefaultResolver::default(), response).await;
+        // Publishers confirm initialization before advertising a location; an empty first record is invalid.
+        instance.confirmed().is_some().then_some(location)
+    }
+
+    async fn relay(client: Arc<Client>, mailbox: Secret, recipient: Name, location: Location) {
+        let mut resolver = DefaultResolver::default();
+        let mut inbox = Inbox::new(mailbox).unwrap();
+        inbox.send(&mut resolver, recipient, location).await;
+        let mut pending = FuturesUnordered::new();
+        loop {
+            for (route, request) in inbox.requests().into_iter().filter(|(route, _)| {
+                matches!(route, RequestType::Channel(name) | RequestType::Notifying(name)
+                    if *name == recipient)
+            }) {
+                let client = client.clone();
+                pending.push(async move {
+                    let responses = client.send(request).await;
+                    let response = responses.recv().await.expect("Shared invitation relay transport stopped");
+                    (route, response)
+                });
+            }
+            let Some((route, response)) = pending.next().await else {return;};
+            inbox.response(&mut resolver, route, response).await;
+        }
     }
 }
 

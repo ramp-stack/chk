@@ -1,4 +1,4 @@
-use prism::air::{Id, Instance};
+use prism::air::{Id, Instance, Pending};
 use prism::Context;
 use prism::drawable::{Component, Drawable};
 use prism::events::ListenCallback;
@@ -11,7 +11,7 @@ use crate::blocking::Block;
 use crate::closure::NavFn;
 use crate::design_system::{Content, Footer, Header, PageEvent, PageView, Theme};
 pub use crate::form::{DeferredSubmit, FormHost, Review, Success};
-use crate::messages::{ChatRoom, ContactNotificationState, Message, RoomNotificationState};
+use crate::messages::{ChatRoom, ContactNotificationState, Message, MessageReceipts, RoomNotificationState};
 pub use crate::page_type::{Bumper, PageType};
 pub use crate::Root;
 use crate::profiles::Profile;
@@ -63,11 +63,12 @@ impl Page {
 
     pub fn messaging(invitations: &ContactInvitations, room: Instance<ChatRoom>, target: Option<Id>) -> Self {
         let invitations = invitations.clone();
+        let receipts = MessageReceipts::default();
         Page::Refreshing(Box::new(Watching::new(
             (ContractWatch::new(room.clone()), ListWatch::<Block>::default(),
-             ListWatch::<Profile>::default()),
-            move |ctx: &mut Context, _: &Theme, (room, _, _): (Instance<ChatRoom>, _, _)| {
-                ChatRoom::page(&invitations, ctx, room, target)
+             ListWatch::<Profile>::default(), receipts.clone()),
+            move |ctx: &mut Context, _: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
+                ChatRoom::page(&invitations, ctx, room, target, receipts.clone())
             },
         )))
     }
@@ -111,8 +112,8 @@ impl Page {
         )))
     }
 
-    pub fn message_details(invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>, message: Message, pops: usize) -> Self {
-        Page::Static(Box::new(message.page(invitations, ctx, room, pops)))
+    pub fn message_details(invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>, message: Message, pops: usize, receipt: Option<Pending<Option<Id>>>) -> Self {
+        Page::Static(Box::new(message.page(invitations, ctx, room, pops, receipt)))
     }
 }
 
@@ -133,8 +134,8 @@ impl<D: Drawable + Clone> DerefMut for StackPage<D> {
 }
 
 impl StackPage<Box<dyn Drawable>> {
-    pub fn edge_to_edge(theme: &Theme, header: Header, content: Box<dyn Drawable>) -> Self {
-        StackPage(Stack::fill(), theme.edge_to_edge(header, content))
+    pub fn edge_to_edge(theme: &Theme, header: Header, content: Box<dyn Drawable>, inset: bool) -> Self {
+        StackPage(Stack::fill(), theme.edge_to_edge(header, content, inset))
     }
 }
 
