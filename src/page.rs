@@ -5,13 +5,14 @@ use prism::events::ListenCallback;
 use ptsd::layout::{Stack, Offset};
 use ptsd::navigation::AppPage;
 
-use std::{fmt::Debug, future::Future, ops::{Deref, DerefMut}, pin::Pin};
+use std::{fmt::Debug, future::{Future, poll_fn}, ops::{Deref, DerefMut}, pin::Pin, task::Poll};
 
 use crate::blocking::Block;
 use crate::closure::NavFn;
 use crate::design_system::{Content, Footer, Header, PageEvent, PageView, Theme};
 pub use crate::form::{DeferredSubmit, FormHost, Review, Success};
-use crate::messages::{ChatRoom, ContactNotificationState, Message, MessageReceipts, RoomNotificationState};
+use crate::messages::{ChatRoom, ContactNotificationState, LeftGroup, Message, MessageReceipts,
+    MessageRequest, MessageRequests, MessageRequestStatus, RoomNotificationState};
 pub use crate::page_type::{Bumper, PageType};
 pub use crate::Root;
 use crate::profiles::Profile;
@@ -54,8 +55,8 @@ impl Page {
                  ListWatch::<ChatRoom>::default(),
                  (ListWatch::<RoomNotificationState>::default(),
                   ListWatch::<ContactNotificationState>::default())),
-                move |ctx: &mut Context, _: &Theme, (profile, _, _, _): (Instance<Profile>, _, _, _)| {
-                    Profile::profile_view(&invitations, ctx, profile)
+                move |ctx: &mut Context, theme: &Theme, (profile, _, _, _): (Instance<Profile>, _, _, _)| {
+                    Profile::profile_view(&invitations, ctx, theme, profile)
                 },
             ))),
         }
@@ -66,11 +67,21 @@ impl Page {
         let receipts = MessageReceipts::default();
         Page::Refreshing(Box::new(Watching::new(
             (ContractWatch::new(room.clone()), ListWatch::<Block>::default(),
-             ListWatch::<Profile>::default(), receipts.clone()),
-            move |ctx: &mut Context, _: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
-                ChatRoom::page(&invitations, ctx, room, target, receipts.clone())
+             ListWatch::<Profile>::default(),
+             (receipts.clone(), ListWatch::<MessageRequest>::default(), ListWatch::<ChatRoom>::default())),
+            move |ctx: &mut Context, theme: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
+                ChatRoom::page(&invitations, ctx, theme, room, target, receipts.clone())
             },
-        )))
+        ))).with_messaging_updates()
+    }
+
+    pub fn with_messaging_updates(self) -> Self {
+        match self {
+            Self::Refreshing(inner) => Self::Refreshing(Box::new(MessagingPage {
+                inner, messaging: crate::Messaging::default(),
+            })),
+            page => page,
+        }
     }
 
     pub fn builder(&self) -> Option<Box<dyn PageBuilder>> {
@@ -105,15 +116,65 @@ impl Page {
             (ContractWatch::new(room), ListWatch::<Profile>::default(),
              ListWatch::<Block>::default(),
              (ListWatch::<RoomNotificationState>::default(),
-              ListWatch::<ContactNotificationState>::default())),
-            move |ctx: &mut Context, _: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
-                PageType::chat_info(&invitations, ctx, room)
+              ListWatch::<ContactNotificationState>::default(),
+              ListWatch::<MessageRequest>::default(), ListWatch::<ChatRoom>::default())),
+            move |ctx: &mut Context, theme: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
+                PageType::chat_info(&invitations, ctx, theme, room)
             },
         )))
     }
 
-    pub fn message_details(invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>, message: Message, pops: usize, receipt: Option<Pending<Option<Id>>>) -> Self {
+    pub fn message_details(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>, message: Message, pops: usize, receipt: Option<Pending<Option<Id>>>) -> Self {
+        let data = LeftGroup::view(ctx, theme, &room);
+        let allowed = data.visible(ctx.air.me())
+            && MessageRequests::state(ctx, &data) == MessageRequestStatus::Accepted;
+        let missing = data.is_left() && !data.messages(ctx.air.me()).any(|stored| stored.id == message.id);
+        drop(data);
+        if !allowed {
+            return Page::messaging(invitations, room, Some(message.id));
+        }
+        if missing {
+            return Page::messaging(invitations, room, None);
+        }
         Page::Static(Box::new(message.page(invitations, ctx, room, pops, receipt)))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MessagingPage {
+    inner: Box<dyn PageBuilder>,
+    messaging: crate::Messaging,
+}
+
+impl PageBuilder for MessagingPage {
+    fn build(&mut self, ctx: &mut Context, theme: &Theme) -> PageType {
+        self.messaging = theme.messaging();
+        self.inner.build(ctx, theme)
+    }
+
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
+        Box::pin(async {
+            let mut inner = self.inner.next();
+            let mut policy = Box::pin(self.messaging.next());
+            let (mut inner_done, mut policy_done) = (false, false);
+            poll_fn(|cx| {
+                if !inner_done {
+                    match inner.as_mut().poll(cx) {
+                        Poll::Ready(Some(())) => return Poll::Ready(Some(())),
+                        Poll::Ready(None) => inner_done = true,
+                        Poll::Pending => {},
+                    }
+                }
+                if !policy_done {
+                    match policy.as_mut().poll(cx) {
+                        Poll::Ready(Some(())) => return Poll::Ready(Some(())),
+                        Poll::Ready(None) => policy_done = true,
+                        Poll::Pending => {},
+                    }
+                }
+                if inner_done && policy_done {Poll::Ready(None)} else {Poll::Pending}
+            }).await
+        })
     }
 }
 

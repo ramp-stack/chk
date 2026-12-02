@@ -16,10 +16,12 @@ path = "src/lib.rs"
 [features]
 default = []
 pelican_ui = ["dep:pelican_ui"]
+media-filtering = ["dep:image", "dep:tract-onnx", "moderation/media-models"]
 
 [dependencies]
 air = "4.0.1"
 air_server = "2.0.1"
+moderation = {path = "../moderation"}
 futures = "0.3.34"
 log = "0.4"
 serde = {version = "1.0.219", features = ["derive"]}
@@ -31,3 +33,5 @@ ptsd = {package = "ptsd2", version = "0.2.0", git = "https://github.com/ramp-sta
 dyn-clone = "1.0.20"
 rand = "0.8"
 uuid = {version = "1.16.0", features = ["v4", "js"]}
+image = {version = "0.25.10", optional = true, default-features = false, features = ["jpeg", "png", "gif", "webp"]}
+tract-onnx = {version = "=0.22.1", optional = true}

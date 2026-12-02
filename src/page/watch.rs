@@ -1,6 +1,7 @@
 use prism::Context;
 use prism::air::{Contract, Id, Instance, Instances};
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::future::{Future, poll_fn, ready};
@@ -42,7 +43,7 @@ impl<C: Contract> Watcher for ListWatch<C> {
     async fn next(&mut self) -> Option<()> {
         let instances = self.instances.as_mut()?;
         let added = {
-            let mut waits: Vec<ContractUpdate<'_, C>> = self.current.values_mut()
+            let mut waits: Vec<ContractUpdate<'_, C>> = self.current.get_mut().values_mut()
                 .map(|instance| Box::pin(async move {instance.next().await; None})
                     as ContractUpdate<'_, C>).collect();
             waits.push(Box::pin(async move {Some(instances.next().await)}));
@@ -55,17 +56,12 @@ impl<C: Contract> Watcher for ListWatch<C> {
                 Poll::Pending
             }).await
         };
-        if let Some(instance) = added {self.current.entry(instance.id()).or_insert(instance);}
+        if let Some(instance) = added {self.current.get_mut().entry(instance.id()).or_insert(instance);}
         Some(())
     }
     fn get(&mut self, ctx: &mut Context) -> Vec<Instance<C>> {
-        let instances = self.instances.get_or_insert_with(|| ctx.air.instances::<C>()).list();
-        self.current.retain(|id, _| instances.contains_key(id));
-        for (id, instance) in instances {self.current.entry(id).or_insert(instance);}
-        self.current.values().map(|instance| {
-            drop(instance.pending());
-            instance.clone()
-        }).collect()
+        self.instances.get_or_insert_with(|| ctx.air.instances::<C>());
+        self.snapshot()
     }
 }
 
@@ -113,17 +109,36 @@ impl<C: Contract> ContractWatch<C> {
 #[derive(Debug)]
 pub struct ListWatch<C: Contract> {
     instances: Option<Instances<C>>,
-    current: BTreeMap<Id, Instance<C>>,
+    current: RefCell<BTreeMap<Id, Instance<C>>>,
+}
+impl<C: Contract> ListWatch<C> {
+    pub fn new(instances: Instances<C>) -> Self {
+        let current = RefCell::new(instances.list().into_iter().collect());
+        ListWatch {instances: Some(instances), current}
+    }
+
+    /// Refresh membership and establish the baseline for subsequent changes.
+    pub fn snapshot(&self) -> Vec<Instance<C>> {
+        let Some(instances) = &self.instances else {return vec![];};
+        let instances = instances.list();
+        let mut current = self.current.borrow_mut();
+        current.retain(|id, _| instances.contains_key(id));
+        for (id, instance) in instances {current.entry(id).or_insert(instance);}
+        current.values().map(|instance| {
+            drop(instance.pending());
+            instance.clone()
+        }).collect()
+    }
 }
 impl<C: Contract> Default for ListWatch<C> {
-    fn default() -> Self {Self {instances: None, current: BTreeMap::new()}}
+    fn default() -> Self {ListWatch {instances: None, current: RefCell::new(BTreeMap::new())}}
 }
 impl<C: Contract> Clone for ListWatch<C> {
     fn clone(&self) -> Self {
         let instances = self.instances.clone();
         let current = instances.as_ref().map(|instances| instances.list().into_iter().collect())
             .unwrap_or_default();
-        Self {instances, current}
+        ListWatch {instances, current: RefCell::new(current)}
     }
 }
 

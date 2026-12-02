@@ -221,9 +221,17 @@ custom interfaces should wrap their interface in `FormHost`.
 The group info screen provides name/photo editing, contact selection (including a new
 AirName or QR code), and a confirmation before leaving. Any current member can
 edit the group or invite someone. New members receive the existing conversation history;
-available video attachments are shared separately. Leaving hides the room in Orange,
-disables notifications and sending, and preserves its group identity even with fewer
-than three members. Another current member can invite a departed member again.
+available video attachments are shared separately. Confirming Leave saves a private
+snapshot before changing membership. The room stays in the messages list and search,
+with its saved history, name, photo, and members. Later room changes do not update that
+view; notifications and sending are disabled, and "You left this group." replaces the
+composer. If saving fails, the user stays in the group.
+
+Snapshots persist on the device where the user leaves and are scoped to the AirName.
+They do not sync to other devices or reconstruct groups left before this feature.
+Photo/sticker bytes are retained; GIF/video references keep their existing availability
+requirements. The group keeps its identity even with fewer than three members. Another
+current member can invite a departed member again, restoring the live conversation.
 
 Adding or leaving writes a typed, read-only membership notice in the same AIR update.
 The conversation renders it as plain centered text, with no avatar, bubble, sender
@@ -445,6 +453,39 @@ update is lost or a client disconnects. Old queued activity does not revive on r
 Pelican's `TypingIndicator` shows an animated three-dot received bubble. DMs have no label;
 groups show a separate bubble and `Name is typing...` below it for each active sender.
 Only the typing portion updates as activity changes, preserving the composer draft.
+
+## Optional moderation
+
+`Moderation<S>` implements `MessagingPolicy` with shared reporting forms,
+selected-message evidence, acknowledgements, messaging-ban alerts, and appeals.
+Apps opt in through `App::messaging`; moderation and acceptance of terms are not
+required for other CHK apps. The app supplies `ModerationConfig::new(app_name,
+authority)` and a `ModerationScope` with stable ban, report, and discovery IDs.
+Use different scope IDs for separate apps, even when one team moderates both.
+
+Enable `media-filtering` to add `moderation::filtering::LocalFilter`, then attach
+it with `Moderation::with_filter`. `LocalFilter::new(&ctx.hardware, cache_namespace)`
+takes a stable, app-owned namespace. CHK handles scanning, native-model loading,
+progressive previews, and persistent verdict caching. The separate `moderation`
+crate owns the shared protocol contracts and bundled model assets.
+Without that feature CHK does not compile or bundle these classifier dependencies.
+See [model notices](../moderation/moderation/model-NOTICE.txt) for licenses and limitations.
+
+Normal conversation content stays on-device. A report copies only the selected
+message and its attached bytes; profile reports contain no conversation history.
+Only a confirmed signed ban restricts sending. Apps retain their own terms,
+moderator identity, and service deployment configuration.
+
+The separate [moderation crate](../moderation) provides the AIR
+receiver, selected-evidence review, SES/SMTP forwarding, and manual ban/unban
+commands without bringing CHK's UI dependencies into the service. Its app wrapper
+supplies branding, environment prefix, recipient, storage path, and protocol scope.
+
+`App::terms()` optionally returns `Vec<(String, String)>` sections, each containing
+a title and terms text. CHK builds the terms page and waits for the current
+profile's `terms_of_service_accepted` flag before opening the app. Agree uses
+`ProfileAction::AcceptTermsOfService`. Returning `None` leaves startup ungated.
+Invitations are queued while terms are shown and dispatched after acceptance.
 
 ## Platform Support
 

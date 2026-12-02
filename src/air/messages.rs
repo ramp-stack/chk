@@ -12,15 +12,21 @@ use std::{
     rc::Rc, sync::Arc, task::Poll,
 };
 
-use crate::design_system::{Header, Icons, MessageView, PageCallbacks, PageView, Task, Theme};
+use crate::design_system::{Header, Icons, MediaState, MessageView, PageCallbacks, PageView, Task, Theme};
 use crate::form::SubmitRequest;
 use crate::profiles::Profile;
 use crate::items::{Action, Display, Item};
 use crate::{ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, NavFn, Page, PageType, ValueItem, Watcher};
 pub use crate::design_system::{MessageContent, SystemMessage, Sticker, StickerPack, Gif};
 pub use crate::design_system::{Photo, Video, VideoClip};
-pub use super::chat_room::{ChatRoom, ChatRoomAction, GroupDetails};
+pub use super::chat_room::{
+    ChatRoom, ChatRoomAction, GroupDetails, MessageRequest, MessageRequestStatus, MessageRequests,
+};
 pub use super::notifications::{ContactNotificationState, RoomNotificationState};
+
+#[path = "room_snapshot.rs"]
+mod room_snapshot;
+pub use room_snapshot::{LeftGroup, RoomView};
 
 type SaveRequest = Pin<Box<dyn Future<Output = Result<Data, String>>>>;
 
@@ -83,12 +89,15 @@ pub struct Message {
 }
 
 impl Message {
-    fn current(&self, room: &Instance<ChatRoom>, me: Name, receipt: Option<&Pending<Option<Id>>>) -> Option<Self> {
-        let id = match receipt {
+    fn current(&self, ctx: &Context, theme: &Theme, room: &Instance<ChatRoom>, receipt: Option<&Pending<Option<Id>>>) -> Option<Self> {
+        let data = LeftGroup::view(ctx, theme, room);
+        let me = ctx.air.me();
+        if !data.visible(me) {return None;}
+        let id = match receipt.filter(|_| !data.is_left()) {
             Some(receipt) => receipt.try_confirmed().unwrap_or_else(|| *receipt.pending()),
             None => Some(self.id),
         }?;
-        room.pending().messages(me).find(|message| message.id == id).cloned()
+        data.messages(me).find(|message| message.id == id).cloned()
     }
 
     pub fn to_view(&self, ctx: &mut Context, on_click: impl FnMut(&mut Context, &Theme) + Clone + 'static) -> MessageView {
@@ -97,12 +106,67 @@ impl Message {
             _ => self.author,
         };
         MessageView {
+            id: self.id,
             body: self.body.clone(), timestamp: Timestamp::from_u64(self.timestamp),
             author: Profile::from_name(ctx, display_author).pending().to_view(),
             status: None,
             show_info: true,
+            obscured: false,
+            checking: false,
+            progress: None,
             on_click: Box::new(on_click),
         }
+    }
+
+    pub(crate) fn protect_view(mut view: MessageView, ctx: &mut Context, theme: &Theme) -> MessageView {
+        let state = theme.media_state(ctx, view.author.name, view.id, &view.body);
+        view.obscured = state == MediaState::Covered;
+        view.checking = state == MediaState::Checking;
+        if view.checking {
+            let (id, author, body, mut open) =
+                (view.id, view.author.name, view.body.clone(), view.on_click);
+            view.on_click = Box::new(move |ctx: &mut Context, theme: &Theme| {
+                if theme.media_state(ctx, author, id, &body) == MediaState::Visible {
+                    open(ctx, theme);
+                }
+            });
+        }
+        if view.obscured {
+            let (id, author, body, mut open) =
+                (view.id, view.author.name, view.body.clone(), view.on_click);
+            view.on_click = Box::new(move |ctx: &mut Context, theme: &Theme| {
+                if !theme.media_obscured(ctx, author, id, &body) {
+                    open(ctx, theme);
+                    return;
+                }
+                let owner = ctx.air.me();
+                let open = open.clone();
+                let accepted = Rc::new(Cell::new(false));
+                let proceed = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                    if ctx.air.me() != owner || accepted.replace(true) {return;}
+                    let theme = theme.clone();
+                    let mut open = open.clone();
+                    // Close the warning before constructing the original media page.
+                    ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                        if ctx.air.me() != owner {return;}
+                        theme.reveal_media(owner, id);
+                        open(ctx, &theme);
+                    }));
+                });
+                let warning = PageType::display(
+                    "Media warning",
+                    vec![
+                        Display::icon(Icons::Info),
+                        Display::confirmation_message("This media may contain sensitive content."),
+                        Display::instructions("Only continue if you want to view it."),
+                    ],
+                    None, Bumper::double("View anyway", proceed, "Cancel", Action::None),
+                    Offset::Center,
+                );
+                (Flow::new(vec![Page::Static(Box::new(warning))]).build(ctx, theme))(ctx, theme);
+            });
+        }
+        view
     }
 
     pub fn preview(&self, ctx: &mut Context, group: bool) -> String {
@@ -128,13 +192,23 @@ impl Message {
     }
 
     pub fn details(
-        &self, invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>,
+        &self, invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>,
         pops: usize, share: Option<ActionItem>, receipt: Option<&Pending<Option<Id>>>,
     ) -> Vec<Item> {
-        let current = self.current(&room, ctx.air.me(), receipt);
+        let data = LeftGroup::view(ctx, theme, &room);
+        let left = data.is_left();
+        let current = self.current(ctx, theme, &room, receipt);
+        if !data.visible(ctx.air.me()) || ((left || self.author != ctx.air.me()) && current.is_none()) {
+            return vec![Item::Display(Display::instructions("This message is no longer available."))];
+        }
         let message = current.as_ref().unwrap_or(self);
-        let confirmed = room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
-            .any(|stored| stored.id == message.id));
+        let obscured = theme.media_obscured(ctx, message.author, message.id, &message.body);
+        let confirmed = if left {
+            message.author != ctx.air.me() || data.confirmed_sent(&room, ctx.air.me()).contains(&message.id)
+        } else {
+            room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
+                .any(|stored| stored.id == message.id))
+        };
         let is_mine = self.author == ctx.air.me();
         let author = self.author;
         let sender_name = if is_mine {"You".to_string()}
@@ -144,30 +218,53 @@ impl Message {
 
         let mut actions = Vec::new();
         // A delete must reference a confirmed ID; optimistic IDs change on replay.
-        if current.is_some() && confirmed && !matches!(self.body, MessageContent::System(_)) {
+        if !left && current.is_some() && confirmed && !matches!(self.body, MessageContent::System(_)) {
             let message = self.clone();
             let receipt = receipt.cloned();
             let mut delete_room = room.clone();
-            actions.push(ActionItem::new(Action::custom(move |ctx: &mut Context, _: &Theme| {
-                let Some(message) = message.current(&delete_room, ctx.air.me(), receipt.as_ref()) else {return;};
+            let owner = ctx.air.me();
+            let deleted = Rc::new(Cell::new(false));
+            let delete = Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                if ctx.air.me() != owner || deleted.get() {return;}
+                if !delete_room.pending().members.contains(&owner) {return;}
+                let Some(message) = message.current(ctx, theme, &delete_room, receipt.as_ref()) else {return;};
                 if !delete_room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
                     .any(|stored| stored.id == message.id)) {return;}
+                deleted.set(true);
                 delete_room.send(ChatRoomAction::DeleteMessage(message));
-                (0..pops).for_each(|_| ctx.emit(NavigationEvent::Pop));
-            }), "Delete", Icons::Delete));
+                // Close this confirmation before leaving the original message pages.
+                ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                    (0..pops).for_each(|_| ctx.emit(NavigationEvent::Pop));
+                }));
+            });
+            let confirmation = PageType::display(
+                "Delete message",
+                vec![Display::icon(Icons::Delete),
+                    Display::confirmation_message("Are you sure you want to delete this message?")],
+                None, Bumper::double("Delete", delete, "Cancel", Action::None), Offset::Center,
+            );
+            actions.push(ActionItem::new(Action::flow(Flow::new(vec![
+                Page::Static(Box::new(confirmation)),
+            ])), "Delete", Icons::Delete));
         }
         let timestamp = Timestamp::from_u64(message.timestamp);
-        if let Some(copy) = ActionItem::copy_message(ctx, &self.body) {actions.push(copy);}
-        if let Some(share) = share {actions.push(share);}
+        if !obscured {
+            if let Some(copy) = ActionItem::copy_message(ctx, &self.body) {actions.push(copy);}
+            if let Some(share) = share {actions.push(share);}
+        }
         let invitations = invitations.clone();
         actions.push(ActionItem::new(Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
             let mut profile = Profile::from_name(ctx, author);
             Flow::new(vec![Page::profile(&invitations, ctx, &mut profile)])
         }), "View profile", Icons::Profile));
+        if !is_mine && confirmed && !matches!(message.body, MessageContent::System(_))
+            && let Some(report) = theme.messaging().report_message_action(ctx, room.clone(), message.clone()) {
+            actions.push(report);
+        }
 
         let mut info = vec![ValueItem::new("Sender", &sender_name)];
         if is_mine {
-            let status = match receipt.map(Pending::try_confirmed) {
+            let status = match receipt.filter(|_| !left).map(Pending::try_confirmed) {
                 Some(Some(Some(_))) => "Sent",
                 Some(Some(None)) => "Status unavailable",
                 Some(None) => "Sending…",
@@ -229,10 +326,12 @@ impl Message {
             let visible_error = error.clone();
             let render_theme = theme.clone();
             let invitations = invitations.clone();
-            let watcher = (ContractWatch::new(room.clone()), ContractWatch::new(profile.clone()), MessageReceipt(receipt.clone()));
+            let watcher = (ContractWatch::new(room.clone()), ContractWatch::new(profile.clone()),
+                MessageReceipt(receipt.clone()), theme.media_consent());
             let render_room = room.clone();
-            let update = move |ctx: &mut Context, page: &mut PageView, _: (Instance<ChatRoom>, Instance<Profile>, ())| {
-                let mut items = message.details(&invitations, ctx, render_room.clone(), pops, share.clone(), receipt.as_ref());
+            let (media_id, media_author) = (message.id, message.author);
+            let update = move |ctx: &mut Context, page: &mut PageView, _: (Instance<ChatRoom>, Instance<Profile>, (), ())| {
+                let mut items = message.details(&invitations, ctx, &render_theme, render_room.clone(), pops, share.clone(), receipt.as_ref());
                 if let Some(error) = visible_error.borrow().as_deref() {
                     items.push(Item::Display(Display::instructions(error)));
                 }
@@ -244,12 +343,19 @@ impl Message {
                 page.watch(ctx, watcher, render);
             });
             let event_theme = theme.clone();
+            let event_room = room.clone();
             let mut request = None;
             let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
                 if !matches!(event.downcast_ref::<SubmitRequest>(),
                     Some(SubmitRequest(target)) if *target == id) {
                     return false;
                 }
+                if event_theme.media_obscured(ctx, media_author, media_id, &content) {
+                    return true;
+                }
+                let data = LeftGroup::view(ctx, &event_theme, &event_room);
+                if !data.visible(ctx.air.me()) || ((data.is_left() || media_author != ctx.air.me())
+                    && !data.messages(ctx.air.me()).any(|message| message.id == media_id)) {return true;}
                 if request.is_some_and(|request| page.pending(request)) {return true;}
                 let future: SaveRequest = match &content {
                     MessageContent::Photo(photo) => {
@@ -290,7 +396,7 @@ impl Message {
                         }
                         Err(error) => Some(error),
                     };
-                    update(ctx, page, (room.clone(), profile.clone(), ()));
+                    update(ctx, page, (room.clone(), profile.clone(), (), ()));
                 }));
                 true
             });
@@ -346,7 +452,9 @@ impl RoomReadState {
 
     pub fn read_flag(&self, id: Id) -> bool {self.read.get(&id).copied().unwrap_or(false)}
 
-    pub fn unread<'a>(&'a self, room: &'a ChatRoom) -> impl Iterator<Item = Id> + 'a {
-        room.messages(self.owner).filter(|message| !self.is_read(message)).map(|message| message.id)
+    pub fn unread<'a>(room: &'a ChatRoom, owner: Name, read: Option<&'a RoomReadState>) -> impl Iterator<Item = Id> + 'a {
+        room.messages(owner).filter(move |message| {
+            message.author != owner && read.is_none_or(|read| !read.is_read(message))
+        }).map(|message| message.id)
     }
 }

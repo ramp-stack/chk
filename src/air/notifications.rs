@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use std::{collections::BTreeSet, future::{Future, pending, poll_fn}, pin::pin, task::Poll};
 
-use super::messages::ChatRoom;
+use super::messages::{ChatRoom, MessageRequest, MessageRequestStatus};
 
 /// Private direct-message preference, saved even before a conversation exists.
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
@@ -116,7 +116,14 @@ impl RoomNotificationState {
     }
 
     pub fn enabled(air: &Air, room: &Instance<ChatRoom>) -> bool {
-        room.pending().members.contains(&air.me()) && !RoomNotificationState::is_muted_for(air, room)
+        let me = air.me();
+        let data = room.pending();
+        if !data.members.contains(&me) {return false;}
+        let declined = data.direct_contact(me).filter(|contact| *contact != me)
+            .and_then(|contact| MessageRequest::find(air, contact))
+            .is_some_and(|request| request.pending().status == MessageRequestStatus::Declined);
+        drop(data);
+        !declined && !RoomNotificationState::is_muted_for(air, room)
     }
 
     pub fn set_muted(ctx: &Context, room: &Instance<ChatRoom>, muted: bool) {
@@ -155,6 +162,8 @@ struct RoomNotifications {
     preferences: Instance<RoomNotificationState>,
     contacts: Instances<ContactNotificationState>,
     contact: Option<Instance<ContactNotificationState>>,
+    requests: Instances<MessageRequest>,
+    request: Option<Instance<MessageRequest>>,
     air: Air,
     enabled: bool,
 }
@@ -168,6 +177,10 @@ impl RoomNotifications {
             let preferences = instance.pending();
             preferences.owner == me && Some(preferences.contact) == contact
         });
+        self.request = self.requests.list().into_values().find(|instance| {
+            let request = instance.pending();
+            request.owner == me && Some(request.contact) == contact
+        });
         drop(self.preferences.pending());
     }
 }
@@ -177,7 +190,10 @@ impl Service for RoomNotifications {
     async fn init(air: Air, room: Instance<ChatRoom>) -> Self {
         let preferences = air.instances::<RoomNotificationState>().create(room.id());
         let contacts = air.instances::<ContactNotificationState>();
-        let mut service = Self {room, preferences, contacts, contact: None, air, enabled: false};
+        let requests = air.instances::<MessageRequest>();
+        let mut service = Self {
+            room, preferences, contacts, contact: None, requests, request: None, air, enabled: false,
+        };
         service.refresh_contact();
         // Apply a saved person preference before ever enabling a newly received DM.
         service.enabled = RoomNotificationState::enabled(&service.air, &service.room.clone());
@@ -189,15 +205,23 @@ impl Service for RoomNotifications {
             let mut room = pin!(self.room.next());
             let mut preferences = pin!(self.preferences.next());
             let mut contacts = pin!(self.contacts.next());
+            let mut requests = pin!(self.requests.next());
             let mut contact = pin!(async {
                 match &mut self.contact {
                     Some(contact) => {contact.next().await;}
                     None => pending::<()>().await,
                 }
             });
+            let mut request = pin!(async {
+                match &mut self.request {
+                    Some(request) => {request.next().await;}
+                    None => pending::<()>().await,
+                }
+            });
             poll_fn(|cx| {
                 if room.as_mut().poll(cx).is_ready() || preferences.as_mut().poll(cx).is_ready()
-                    || contacts.as_mut().poll(cx).is_ready() || contact.as_mut().poll(cx).is_ready() {
+                    || contacts.as_mut().poll(cx).is_ready() || contact.as_mut().poll(cx).is_ready()
+                    || requests.as_mut().poll(cx).is_ready() || request.as_mut().poll(cx).is_ready() {
                     Poll::Ready(())
                 } else {Poll::Pending}
             }).await;

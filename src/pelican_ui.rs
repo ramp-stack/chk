@@ -6,7 +6,8 @@ use chk::design_system::*;
 use chk::{DesignSystem, Control, State};
 use prism::drawable::{Drawable, LayoutTree, Instruction, Rect, text::Align};
 use prism::events::{DynEvent, ListenFuture, ListenCallback};
-use ptsd::layout::Offset;
+use ptsd::display::Bin;
+use ptsd::layout::{Offset, Padding, Size, Stack};
 use ptsd::utils::TitleSubtitle;
 use uuid::Uuid;
 use ::pelican_ui::{Callback as NativeCallback, theme::Theme as NativeTheme};
@@ -89,7 +90,10 @@ impl PelicanUi {
             Footer::Home {first, second} => {
                 NativeFooter::home(native, first.map(action), second.map(action))
             }
-            Footer::Alert {notice} => NativeFooter::alert(native, &notice),
+            Footer::Alert {notice, action: link} => match link.map(action) {
+                Some((label, callback)) => NativeFooter::alert_with_action(native, &notice, &label, callback),
+                None => NativeFooter::alert(native, &notice),
+            },
             Footer::Input {placeholder, mut on_send, valid, attachments} => {
                 let on_submit = move |ctx: &mut Context, value: &mut String| on_send(ctx, value);
                 let valid = PelicanUi {inner: valid};
@@ -182,8 +186,8 @@ impl DesignSystem for PelicanUi {
     }
     fn interface(&self, _: &Theme, ctx: &mut Context, roots: Vec<chk::RootInfo>, keyboard: Option<Box<dyn Drawable>>) -> Box<dyn Drawable> {
         let roots = roots.into_iter().map(|root| match root.icon {
-            chk::RootIcon::Icon(icon) => NativeRoot::icon(icon, &root.label, root.page),
-            chk::RootIcon::Avatar(avatar) => NativeRoot::avatar(avatar, &root.label, root.page),
+            chk::RootIcon::Icon(icon) => NativeRoot::icon(icon, &root.label, root.page, root.badge),
+            chk::RootIcon::Avatar(avatar) => NativeRoot::avatar(avatar, &root.label, root.page, root.badge),
         }).collect();
         Box::new(Interface::new(ctx, &self.inner, roots, keyboard))
     }
@@ -199,7 +203,14 @@ impl DesignSystem for PelicanUi {
     }
     fn text_input(&self, _: &Theme, id: Uuid, preset: Option<&str>, label: Option<&str>, placeholder: &str) -> Control {
         Control::new(PelicanUi {
-            inner: TextInput::new(&self.inner, id, preset, label, Some(placeholder), None, None),
+            // Form fields keep their full height; the surrounding page owns scrolling.
+            inner: Bin(
+                Stack::new(
+                    Offset::Start, Offset::Start, Size::Fit,
+                    Size::custom(|heights| (heights[0].1, heights[0].1)), Padding::default(),
+                ),
+                TextInput::new(&self.inner, id, preset, label, Some(placeholder), None, None),
+            ),
         })
     }
     fn choice_input(&self, theme: &Theme, index: usize, items: Vec<(&str, &str, Box<dyn Callback>)>) -> Control {
@@ -248,8 +259,12 @@ impl DesignSystem for PelicanUi {
         };
         Box::new(Text::new(&self.inner, text, size, style, align, None).links())
     }
-    fn alert_view(&self, _: &Theme, text: &str) -> Box<dyn Drawable> {
-        Box::new(Alert::danger(&self.inner, text))
+    fn alert_view(&self, theme: &Theme, text: &str, action: Option<(String, Box<dyn Callback>)>) -> Box<dyn Drawable> {
+        let alert = Alert::danger(&self.inner, text);
+        Box::new(match action {
+            Some((label, callback)) => alert.with_action(&self.inner, &label, PelicanUi::callback(callback, theme)),
+            None => alert,
+        })
     }
     fn icon_view(&self, _: &Theme, icon: Icons, size: f32) -> Box<dyn Drawable> {
         Box::new(Icon::new(
@@ -352,6 +367,9 @@ impl DesignSystem for PelicanUi {
             body: message.body, timestamp: message.timestamp, author: PelicanUi::profile(message.author),
             status: message.status,
             show_info: message.show_info,
+            obscured: message.obscured,
+            checking: message.checking,
+            progress: message.progress,
             on_click: PelicanUi::callback(message.on_click, theme),
         }).collect();
         Box::new(native::MessageGroups::new(ctx, &self.inner, messages, group, room))
@@ -370,6 +388,29 @@ impl chk::PageSurface for PelicanUi<NativePage> {
     fn composer_state(&mut self) -> Option<(Uuid, bool)> {
         let field = self.inner.bumper.as_mut()?.message_bar()?.field();
         Some((field.id(), field.has_focus()))
+    }
+    fn composer_draft(&mut self) -> Option<chk::design::ComposerDraft> {
+        let draft = self.inner.bumper.as_mut()?.message_bar()?.draft();
+        Some(chk::design::ComposerDraft {
+            id: draft.id, text: draft.text, attachments: draft.attachments, preparing: draft.preparing,
+        })
+    }
+    fn composer_pending(&mut self, ctx: &mut Context, pending: bool) {
+        if let Some(bar) = self.inner.bumper.as_mut().and_then(NativeFooter::message_bar) {
+            bar.pending(ctx, pending);
+        }
+    }
+    fn composer_error(&mut self, ctx: &mut Context, error: Option<String>) {
+        if let Some(bar) = self.inner.bumper.as_mut().and_then(NativeFooter::message_bar) {
+            bar.error(ctx, error);
+        }
+    }
+    fn composer_commit(&mut self, ctx: &mut Context, draft: &chk::design::ComposerDraft) -> bool {
+        let Some(bar) = self.inner.bumper.as_mut().and_then(NativeFooter::message_bar) else {return false;};
+        bar.commit(ctx, &::pelican_ui::interface::message_bar::MessageDraft {
+            id: draft.id, text: draft.text.clone(), attachments: draft.attachments.clone(),
+            preparing: draft.preparing,
+        })
     }
     fn take_footer_from(&mut self, old: &mut dyn chk::PageSurface) {
         if let Some(old) = old.as_any_mut().downcast_mut::<PelicanUi<NativePage>>()
@@ -420,9 +461,9 @@ impl chk::PlaybackSurface for PelicanUi<native::PlaybackView> {
 impl chk::InputControl for PelicanUi<native::Slider> {
     fn state(&self) -> State {State::Slider(self.inner.current_value())}
 }
-impl chk::InputControl for PelicanUi<TextInput> {
-    fn state(&self) -> State {State::Text(self.inner.value())}
-    fn feedback(&mut self, result: &chk::FormValidState) {self.inner.error(result.eval().map(|_|()))}
+impl chk::InputControl for PelicanUi<Bin<Stack, TextInput>> {
+    fn state(&self) -> State {State::Text(self.inner.1.value())}
+    fn feedback(&mut self, result: &chk::FormValidState) {self.inner.1.error(result.eval().map(|_|()))}
 }
 impl chk::InputControl for PelicanUi<NumericalInput> {
     fn state(&self) -> State {State::Number(self.inner.value())}

@@ -228,7 +228,9 @@ impl Form {
 
     pub fn new_message(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme) -> Form {
         let messaging_invitations = invitations.clone();
+        let policy = theme.messaging();
         let submit = Box::new(move |ctx: &mut Context, state: &FormValues| {
+            if let Some(reason) = policy.restriction(ctx) {return FormComplete::Error(reason);}
             let Some(keys) = state.selection("recipients") else {return FormComplete::None;};
             let recipients = match ContactInvitations::selected_recipients(keys) {
                 Ok(recipients) => recipients,
@@ -305,6 +307,7 @@ impl Form {
     }
 
     pub fn add_members(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, mut room: Instance<ChatRoom>) -> Form {
+        let policy = theme.messaging();
         let members = room.pending().members.clone();
         let mut items: Vec<_> = ctx.air.instances::<Profile>().list().into_values()
             .filter_map(|profile| {
@@ -325,6 +328,7 @@ impl Form {
             on_submit: Selector::contact_submit(selector_id, invitations, theme, members, input_id),
         };
         let submit = Box::new(move |ctx: &mut Context, values: &FormValues| {
+            if let Some(reason) = policy.restriction(ctx) {return FormComplete::Error(reason);}
             let Some(keys) = values.selection("members") else {return FormComplete::None;};
             let Ok(names) =
                 keys.iter().map(|key| key.parse::<Name>()).collect::<Result<Vec<_>, _>>()

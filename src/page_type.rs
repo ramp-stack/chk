@@ -13,7 +13,7 @@ use crate::design_system::{
 };
 use crate::form::{FormHost, FormItem, FormValues};
 use crate::items::{Action, Display, Input, Item};
-use crate::messages::{ChatRoom, ChatRoomAction, Photo, Video};
+use crate::messages::{ChatRoom, ChatRoomAction, LeftGroup, Photo, Video};
 use crate::profiles::Profile;
 use crate::{
     ActionItem, AvatarPurpose, CameraCapture, ContactInvitations, Flow, FormComplete, FormValidState,
@@ -211,14 +211,22 @@ impl PageType {
         }
     }
 
-    pub fn chat_info(invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>) -> PageType {
-        if room.pending().is_group() {
+    pub fn chat_info(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>) -> PageType {
+        if let Some(request) = ChatRoom::request_page(ctx, &room) {return request;}
+        let view = crate::messages::LeftGroup::view(ctx, theme, &room);
+        if !view.visible(ctx.air.me()) {
+            return PageType::display("Group info", vec![Display::instructions("You left this group.")],
+                None, Bumper::None, Offset::Start);
+        }
+        let is_group = view.is_group();
+        drop(view);
+        if is_group {
             let active = room.pending().members.contains(&ctx.air.me());
-            let items = Display::group_info(invitations, ctx, room.clone()).into_iter()
+            let items = Display::group_info(invitations, ctx, theme, room.clone()).into_iter()
                 .map(Item::Display).collect();
             let header = active.then(|| (Icons::Edit, Action::deferred_flow(
-                move |_: &mut Context, _: &Theme| {
-                    Flow::new(vec![Page::Static(Box::new(PageType::edit_group(room.clone())))])
+                move |_: &mut Context, theme: &Theme| {
+                    Flow::new(vec![Page::Static(Box::new(PageType::edit_group(theme, room.clone())))])
                 },
             )));
             return PageType::Content {
@@ -244,7 +252,7 @@ impl PageType {
             };
         }
         let title = profile.pending().username.clone();
-        let items = Display::profile(invitations, ctx, profile.clone())
+        let items = Display::profile(invitations, ctx, theme, profile.clone())
             .into_iter().map(Item::Display).collect();
         let header = Some((Icons::Edit, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
             Flow::new(vec![Page::Static(Box::new(Profile::editing(
@@ -258,11 +266,13 @@ impl PageType {
         }
     }
 
-    pub fn edit_group(mut room: Instance<ChatRoom>) -> PageType {
+    pub fn edit_group(theme: &Theme, mut room: Instance<ChatRoom>) -> PageType {
+        let policy = theme.messaging();
         let mut saved = room.pending().group_details();
         let photo = saved.photo.clone();
         let name = saved.name.clone();
         let save = Box::new(move |ctx: &mut Context, values: &FormValues| {
+            if let Some(reason) = policy.restriction(ctx) {return FormComplete::Error(reason);}
             if !room.pending().members.contains(&ctx.air.me()) {
                 return FormComplete::Error("You are no longer a member of this group.".into());
             }
@@ -296,21 +306,53 @@ impl PageType {
         }
     }
 
-    pub fn leave(mut room: Instance<ChatRoom>) -> PageType {
+    pub fn leave(room: Instance<ChatRoom>) -> PageType {
         let details = room.pending().group_details();
+        let decided = std::rc::Rc::new(std::cell::Cell::new(false));
+        let cancel = decided.clone();
+        let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let cancel_save = cancelled.clone();
         PageType::Content {
             header: Header::stack("Leave group", None),
             items: vec![
                 Item::Display(Display::avatar(details.photo, AvatarPurpose::Custom {
                     icon: Icons::Leave, style: AvatarIconStyle::Danger,
                 })),
-                Item::Display(Display::confirmation_message(&format!("Leave {}?", details.name))),
+                Item::Display(Display::confirmation_message(&format!(
+                    "Are you sure you want to leave {}?", details.name,
+                ))),
             ],
-            bumper: Bumper::double("Leave", Action::custom(move |ctx: &mut Context, _: &Theme| {
-                room.send(ChatRoomAction::LeaveGroup);
-                room.notify(false);
-                ctx.emit(NavigationEvent::Root(None));
-            }), "Cancel", Action::None),
+            bumper: Bumper::double("Leave group", Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                if cancelled.get() || decided.replace(true) {return;}
+                let data = room.pending();
+                if !data.is_group() || !data.members.contains(&ctx.air.me()) {return;}
+                drop(data);
+                let snapshot = LeftGroup::capture(ctx, &room);
+                let owner = ctx.air.me();
+                let hardware = ctx.hardware.clone();
+                let mut room = room.clone();
+                let cancelled = cancelled.clone();
+                let decided = decided.clone();
+                FormComplete::pending(async move {
+                    let snapshot = match snapshot.save(hardware).await {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            decided.set(false);
+                            return FormComplete::Error(format!("Could not save this conversation: {error}"));
+                        }
+                    };
+                    FormComplete::Action(Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                        if cancelled.get() || ctx.air.me() != owner {return;}
+                        theme.remember_left_group(snapshot.clone());
+                        if room.pending().members.contains(&owner) {room.send(ChatRoomAction::LeaveGroup);}
+                        room.notify(false);
+                        ctx.emit(NavigationEvent::Root(None));
+                    }))
+                }).run(ctx, theme);
+            }), "Cancel", Action::custom(move |_: &mut Context, _: &Theme| {
+                cancel.set(true);
+                cancel_save.set(true);
+            })),
             offset: Offset::Center, flow_len: 1, next: None, lifecycle: None,
             identity: None, reveal_child: None,
         }

@@ -18,15 +18,45 @@ pub use public::{PublicProfile, PublicProfileAction};
 pub enum ProfileAction {
     ChangeUsername(String), ChangeNotes(String), ChangeAvatar(AvatarContent),
     SetUsernameInit(String),
+    // Append variants so existing signed actions retain their discriminants.
+    #[serde(rename = "AcceptOrangeTerms", alias = "AcceptTermsOfService")]
+    AcceptTermsOfService,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Profile {
     pub name: Option<Name>,
     pub username: String,
     pub notes: String,
     pub avatar: AvatarContent,
     init: bool,
+    pub terms_of_service_accepted: bool,
+}
+
+// AIR caches nest this five-field tuple without framing. Keep its field count
+// and replace the old final bool with flags: bit 0 is init, bit 1 is acceptance.
+// Old postcard bool bytes (0/1) therefore upgrade with acceptance false, without
+// reading into the next cached value. Accepted profiles (2/3) cannot be read by
+// older builds whose final field is still a bool.
+impl Serialize for Profile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let flags = u8::from(self.init) | (u8::from(self.terms_of_service_accepted) << 1);
+        (&self.name, &self.username, &self.notes, &self.avatar, flags).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Profile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (name, username, notes, avatar, flags) =
+            <(Option<Name>, String, String, AvatarContent, u8)>::deserialize(deserializer)?;
+        if flags > 3 {
+            return Err(serde::de::Error::custom("Invalid profile flags"));
+        }
+        Ok(Profile {
+            name, username, notes, avatar, init: flags & 1 != 0,
+            terms_of_service_accepted: flags & 2 != 0,
+        })
+    }
 }
 
 impl Contract for Profile {
@@ -39,11 +69,11 @@ impl Contract for Profile {
     fn init(init: Name, _metadata: Metadata) -> Self {
         Profile {
             name: Some(init), username: "Orange Profile".to_string(), notes: String::new(),
-            avatar: AvatarContent::default(), init: false,
+            avatar: AvatarContent::default(), init: false, terms_of_service_accepted: false,
         }
     }
 
-    fn apply(&mut self, message: ProfileAction, _metadata: Metadata) {
+    fn apply(&mut self, message: ProfileAction, metadata: Metadata) {
         match message {
             ProfileAction::ChangeUsername(content) => self.username = content.to_string(),
             ProfileAction::ChangeNotes(content) => self.notes = content.to_string(),
@@ -53,6 +83,9 @@ impl Contract for Profile {
                     self.init = true;
                     self.username = content.to_string();
                 }
+            }
+            ProfileAction::AcceptTermsOfService => {
+                if self.name == Some(metadata.signer) {self.terms_of_service_accepted = true;}
             }
         }
     }
@@ -94,11 +127,11 @@ impl Profile {
         )
     }
 
-    pub fn profile_view(invitations: &ContactInvitations, ctx: &mut Context, profile: Instance<Profile>) -> PageType {
+    pub fn profile_view(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, profile: Instance<Profile>) -> PageType {
         let name = profile.pending().name.unwrap();
         let title = profile.pending().username.clone();
         let is_me = name == ctx.air.me();
-        let items = Display::profile(invitations, ctx, profile.clone())
+        let items = Display::profile(invitations, ctx, theme, profile.clone())
             .into_iter().map(Item::Display).collect();
         let header = Some((Icons::Edit, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
             Flow::new(vec![Page::Static(Box::new(Profile::editing(

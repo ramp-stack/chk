@@ -7,7 +7,7 @@ use uuid::Uuid;
 use std::{collections::BTreeMap, future::Future, ops::Range, rc::Rc, time::Duration};
 
 use crate::{State, FormValidState, FormValues, Watcher};
-use crate::design_system::{Theme, PlaybackBadge, AvatarContent, FormEvent, PageEvent};
+use crate::design_system::{Theme, PlaybackBadge, AvatarContent, FormEvent, PageEvent, SendEvent};
 
 type PageTask = crate::pending::Pending<Rc<dyn Fn(&mut Context, &mut PageView)>>;
 
@@ -17,11 +17,23 @@ pub trait InputControl: Drawable {
 }
 dyn_clone::clone_trait_object!(InputControl);
 
+#[derive(Clone, Debug)]
+pub struct ComposerDraft {
+    pub id: Uuid,
+    pub text: String,
+    pub attachments: Vec<(Uuid, SendEvent)>,
+    pub preparing: bool,
+}
+
 pub trait PageSurface: Drawable + dyn_clone::DynClone {
     fn content(&self) -> &Content;
     fn content_mut(&mut self) -> &mut Content;
     fn disable_actions(&mut self, disabled: bool);
     fn composer_state(&mut self) -> Option<(Uuid, bool)>;
+    fn composer_draft(&mut self) -> Option<ComposerDraft> {None}
+    fn composer_pending(&mut self, _ctx: &mut Context, _pending: bool) {}
+    fn composer_error(&mut self, _ctx: &mut Context, _error: Option<String>) {}
+    fn composer_commit(&mut self, _ctx: &mut Context, _draft: &ComposerDraft) -> bool {false}
     fn take_footer_from(&mut self, old: &mut dyn PageSurface);
 }
 dyn_clone::clone_trait_object!(PageSurface);
@@ -127,6 +139,16 @@ impl PageView {
         self.surface.disable_actions(!valid);
     }
     pub fn composer_state(&mut self) -> Option<(Uuid, bool)> {self.surface.composer_state()}
+    pub fn composer_draft(&mut self) -> Option<ComposerDraft> {self.surface.composer_draft()}
+    pub fn composer_pending(&mut self, ctx: &mut Context, pending: bool) {
+        self.surface.composer_pending(ctx, pending);
+    }
+    pub fn composer_error(&mut self, ctx: &mut Context, error: Option<String>) {
+        self.surface.composer_error(ctx, error);
+    }
+    pub fn composer_commit(&mut self, ctx: &mut Context, draft: &ComposerDraft) -> bool {
+        self.surface.composer_commit(ctx, draft)
+    }
     pub fn take_footer_from(&mut self, old: &mut Self) {
         self.surface.take_footer_from(old.surface.as_mut());
     }

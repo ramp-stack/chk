@@ -221,7 +221,14 @@ impl Action {
         let invitations = invitations.clone();
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
-                let room = ChatRoom::create(ctx, vec![name]);
+                let room = match ChatRoom::find_direct(ctx, name) {
+                    Some(room) => room,
+                    None if theme.messaging().restriction(ctx).is_some() => {
+                        (Flow::new(vec![theme.messaging().restriction_page(ctx)]).build(ctx, theme))(ctx, theme);
+                        return;
+                    }
+                    None => ChatRoom::create(ctx, vec![name]),
+                };
                 let mut flow = Flow::new(vec![Page::messaging(&invitations, room, None)]);
                 (flow.build(ctx, theme))(ctx, theme);
             }),
