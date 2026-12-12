@@ -35,10 +35,10 @@ impl DeviceLink {
         let air = ctx.air.clone();
         let offer = Offer::new(app.clone());
         let location = air::Instance::<Session>::generate_location(&secret, &offer).unwrap();
-        let code = Code {key: location.key, instance: location.instance};
         air.instances::<Session>().create(offer);
         DeviceLink(Rc::new(RefCell::new(LinkState::new(
-            ctx, air, code, app, LinkRole::Source {secret, visibility},
+            ctx, air, Code {key: location.key, instance: location.instance},
+            app, LinkRole::Source {secret, visibility},
         )))).page()
     }
 
@@ -51,12 +51,11 @@ impl DeviceLink {
                 )))))),
                 Err(message) => {
                     let app = app.clone();
-                    let retry = Action::custom(move |ctx: &mut Context, theme: &Theme| {
-                        FormComplete::Replace(DeviceLink::scan(app.clone(), theme)).run(ctx, theme);
-                    });
                     FormComplete::Replace(Page::from(PageType::display(
                         "Unable to link device", vec![Display::instructions(&message)], None,
-                        Bumper::custom("Scan again", retry), Offset::Center,
+                        Bumper::custom("Scan again", Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                            FormComplete::Replace(DeviceLink::scan(app.clone(), theme)).run(ctx, theme);
+                        })), Offset::Center,
                     ))).run(ctx, &theme);
                 }
             }
@@ -196,8 +195,9 @@ impl DeviceLink {
             if !completed && let Some((_, key)) = recipient
                 && let LinkRole::Source {secret, visibility} = &state.role
                 && let Some(session) = &mut session && session.pending().credentials.is_none() {
-                let payload = serde_json::to_vec(&(state.code.id(), secret, visibility)).unwrap();
-                session.send(SessionAction::Deliver(key.encrypt(payload)));
+                session.send(SessionAction::Deliver(key.encrypt(
+                    serde_json::to_vec(&(state.code.id(), secret, visibility)).unwrap(),
+                )));
             }
             ("Link to device", vec![Display::qr_code(
                 &state.code.encode(), "Scan to link your profile.",

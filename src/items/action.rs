@@ -17,7 +17,7 @@ use crate::messages::{
     ChatRoom, ChatRoomAction, ContactNotificationState, ArchivedChat, MessageContent, RoomNotificationState,
 };
 use crate::profiles::Profile;
-use crate::{ContactInvitations, FormComplete, Page, ProfileFeature};
+use crate::{ContactInvitations, Display, FormComplete, Page, ProfileFeature};
 
 type DeferredCallback = Shared<LocalBoxFuture<'static, Box<dyn ptsd::utils::Callback>>>;
 
@@ -116,16 +116,16 @@ impl Action {
                 let profile = profile.pending().visible(ctx);
                 let name = profile.name.unwrap();
                 Flow::action_target(
-                    (
-                        "block",
-                        Action::Custom {
-                            action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                                Block::create(ctx, name).send(BlockAction::Block);
-                            }),
-                        },
-                    ),
-                    "blocked", "user", &profile.username, profile.avatar.clone(),
-                    AvatarPurpose::new(Icons::Block, AvatarIconStyle::Danger),
+                    ("Block user", &format!("Are you sure you want to block {}?", profile.username)),
+                    Display::avatar(profile.avatar.clone(),
+                        AvatarPurpose::new(Icons::Block, AvatarIconStyle::Danger)),
+                    ("Block", Action::Custom {
+                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                            Block::create(ctx, name).send(BlockAction::Block);
+                        }),
+                    }),
+                    ("Cancel", Action::None),
+                    Some(("User blocked", &format!("{} has been blocked.", profile.username))),
                 ).show(ctx, theme);
             }),
         }
@@ -137,16 +137,16 @@ impl Action {
                 let profile = profile.pending().visible(ctx);
                 let name = profile.name.unwrap();
                 Flow::action_target(
-                    (
-                        "unblock",
-                        Action::Custom {
-                            action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                                Block::create(ctx, name).send(BlockAction::Unblock);
-                            }),
-                        },
-                    ),
-                    "unblocked", "user", &profile.username, profile.avatar.clone(),
-                    AvatarPurpose::new(Icons::Unblock, AvatarIconStyle::Success),
+                    ("Unblock user", &format!("Are you sure you want to unblock {}?", profile.username)),
+                    Display::avatar(profile.avatar.clone(),
+                        AvatarPurpose::new(Icons::Unblock, AvatarIconStyle::Success)),
+                    ("Unblock", Action::Custom {
+                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                            Block::create(ctx, name).send(BlockAction::Unblock);
+                        }),
+                    }),
+                    ("Cancel", Action::None),
+                    Some(("User unblocked", &format!("{} has been unblocked.", profile.username))),
                 ).show(ctx, theme);
             }),
         }
@@ -162,26 +162,27 @@ impl Action {
             let name = data.members.iter().copied().find(|name| *name != me).unwrap_or(me);
             let profile = Profile::from_name(ctx, name);
             let profile = profile.pending().visible(ctx);
-            let target = if name == me {
+            (if name == me { "chat" } else { "user" }, if name == me {
                 format!("{} (You)", profile.username)
-            } else {profile.username.clone()};
-            (if name == me { "chat" } else { "user" }, target, profile.avatar.clone())
+            } else {profile.username.clone()}, profile.avatar.clone())
         };
         let room = room.clone();
         let (label, past_action, icon, style) = if muted {
-            ("mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
-        } else {("unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
+            ("Mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
+        } else {("Unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
         Action::Flow {
             flow: Flow::action_target(
-                (
-                    label,
-                    Action::Custom {
-                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                            RoomNotificationState::set_muted(ctx, &room, muted);
-                        }),
-                    },
-                ),
-                past_action, kind, &target, avatar, AvatarPurpose::Custom { icon, style },
+                (&format!("{label} {kind}"),
+                    &format!("Are you sure you want to {} {target}?", label.to_lowercase())),
+                Display::avatar(avatar, AvatarPurpose::Custom {icon, style}),
+                (label, Action::Custom {
+                    action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                        RoomNotificationState::set_muted(ctx, &room, muted);
+                    }),
+                }),
+                ("Cancel", Action::None),
+                Some((if muted {"Notifications muted"} else {"Notifications unmuted"},
+                    &format!("{target} has been {past_action}."))),
             ),
         }
     }
@@ -191,24 +192,25 @@ impl Action {
         let is_me = name == ctx.air.me();
         let profile = profile.clone();
         let (label, past_action, icon, style) = if muted {
-            ("mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
-        } else {("unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
+            ("Mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
+        } else {("Unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
                 let profile = profile.pending().visible(ctx);
                 let target =
                     if is_me {format!("{} (You)", profile.username)} else {profile.username.clone()};
                 Flow::action_target(
-                    (
-                        label,
-                        Action::Custom {
-                            action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                                ContactNotificationState::set_muted(ctx, name, muted);
-                            }),
-                        },
-                    ),
-                    past_action, if is_me { "chat" } else { "user" }, &target, profile.avatar.clone(),
-                    AvatarPurpose::Custom {icon, style},
+                    (&format!("{label} {}", if is_me {"chat"} else {"user"}),
+                        &format!("Are you sure you want to {} {target}?", label.to_lowercase())),
+                    Display::avatar(profile.avatar.clone(), AvatarPurpose::Custom {icon, style}),
+                    (label, Action::Custom {
+                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                            ContactNotificationState::set_muted(ctx, name, muted);
+                        }),
+                    }),
+                    ("Cancel", Action::None),
+                    Some((if muted {"Notifications muted"} else {"Notifications unmuted"},
+                        &format!("{target} has been {past_action}."))),
                 ).show(ctx, theme);
             }),
         }
@@ -245,11 +247,10 @@ impl Action {
             Action::Paste { id } => {
                 let id = *id;
                 Box::new(move |ctx: &mut Context, _: &Theme| {
-                    let text = match ctx.hardware.get_clipboard() {
+                    ctx.emit(TextInputEvent::Set { id, value: match ctx.hardware.get_clipboard() {
                         Some(Data::Text(text)) => text,
                         _ => String::new(),
-                    };
-                    ctx.emit(TextInputEvent::Set { id, value: text });
+                    } });
                 })
             }
 
@@ -294,9 +295,8 @@ impl Action {
                 let data = room.pending();
                 if !data.is_group() || !data.members.contains(&ctx.air.me()) {return;}
                 drop(data);
-                let snapshot = ArchivedChat::capture(ctx, &room);
                 let owner = ctx.air.me();
-                let save = snapshot.save(ctx);
+                let save = ArchivedChat::capture(ctx, &room).save(ctx);
                 let mut room = room.clone();
                 let cancelled = cancelled.clone();
                 let decided = decided.clone();
@@ -328,8 +328,7 @@ impl ActionItem {
         let mut output = String::with_capacity(label.len());
         let mut first_word = true;
         for part in label.split_inclusive(char::is_whitespace) {
-            let letters = part.chars().filter(|character| character.is_alphabetic()).count();
-            let capitalize = first_word || letters > 3;
+            let capitalize = first_word || part.chars().filter(|character| character.is_alphabetic()).count() > 3;
             let mut first_letter = true;
             for character in part.chars() {
                 if first_letter && character.is_alphabetic() {
@@ -351,20 +350,33 @@ impl ActionItem {
         ActionItem(action, label.to_string(), Some(active.to_string()), icon)
     }
 
+    pub fn leave_group(room: Instance<ChatRoom>) -> ActionItem {
+        ActionItem(Action::deferred_flow(move |_: &mut Context, _: &Theme| {
+            let details = room.pending().group_details();
+            let cancelled = Rc::new(Cell::new(false));
+            Flow::action_target(
+                ("Leave group", &format!("Are you sure you want to leave {}?", details.name)),
+                Display::avatar(details.photo, AvatarPurpose::Custom {
+                    icon: Icons::Leave, style: AvatarIconStyle::Danger,
+                }),
+                ("Leave group", Action::leave_group(room.clone(), cancelled.clone())),
+                ("Cancel", Action::custom(move |_: &mut Context, _: &Theme| cancelled.set(true))),
+                None,
+            )
+        }), "Leave Group".into(), None, Icons::Leave)
+    }
+
     pub fn mute(ctx: &mut Context, room: Instance<ChatRoom>) -> Self {
         let muted = RoomNotificationState::is_muted_for(&ctx.air, &room);
-        let action = Action::mute(ctx, &room, !muted);
         let (label, icon) =
             if muted { ("Unmute group", Icons::Unmute) } else { ("Mute group", Icons::Mute) };
-        ActionItem(action, label.into(), None, icon)
+        ActionItem(Action::mute(ctx, &room, !muted), label.into(), None, icon)
     }
 
     pub fn mute_profile(ctx: &Context, profile: &Instance<Profile>) -> Self {
-        let name = profile.pending().name.unwrap();
-        let muted = ContactNotificationState::is_muted_for(&ctx.air, name);
-        let action = Action::mute_profile(ctx, profile, !muted);
+        let muted = ContactNotificationState::is_muted_for(&ctx.air, profile.pending().name.unwrap());
         let (label, icon) = if muted { ("Unmute", Icons::Unmute) } else { ("Mute", Icons::Mute) };
-        ActionItem(action, label.into(), None, icon)
+        ActionItem(Action::mute_profile(ctx, profile, !muted), label.into(), None, icon)
     }
 
     pub fn copy_message(ctx: &mut Context, content: &MessageContent) -> Option<Self> {
@@ -384,9 +396,7 @@ impl ActionItem {
             }
             MessageContent::System(notice) => {
                 let profile = Profile::from_name(ctx, notice.member());
-                let profile = profile.pending().visible(ctx);
-                let text = notice.text_for(ctx.air.me(), &profile.username);
-                Action::copy(&text)
+                Action::copy(&notice.text_for(ctx.air.me(), &profile.pending().visible(ctx).username))
             }
         };
         Some(ActionItem(action, "Copy".into(), Some("copied".into()), Icons::Copy))

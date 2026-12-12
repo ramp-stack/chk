@@ -121,8 +121,8 @@ impl<A: App> Application<A> {
             if !TermsOfService::accepted(&profile, ctx.air.me()) {
                 let ready = Rc::new(tokio::sync::Notify::new());
                 let resume = ready.clone();
-                let on_accepted = Box::new(move |_: &mut Context| resume.notify_one());
-                let page = TermsOfService::page(ctx, profile, terms, on_accepted);
+                let page = TermsOfService::page(ctx, profile, terms,
+                    Box::new(move |_: &mut Context| resume.notify_one()));
                 let root = RootInfo::icon(ctx, &theme, Icons::Info, "Terms", Root(page), false);
                 return Box::new(Application {
                     layout: Stack::default(), inner: theme.interface(ctx, vec![root], None),

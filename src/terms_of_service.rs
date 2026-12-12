@@ -18,28 +18,12 @@ impl TermsOfService {
         }
 
         let accounts = Accounts::get(ctx).filter(|accounts| accounts.can_switch());
-        let header = Header::Home {
-            title: "Terms of Service".into(),
-            action: accounts.as_ref().map(|accounts| (Icons::Accounts, accounts.picker_action(|_, _| false.into()).get())),
-            badge: false.into(),
-        };
-
         let mut accepting = profile.clone();
-        let agree = Action::custom(move |ctx: &mut Context, _: &Theme| {
-            if ctx.air.me() != owner {return;}
-            let current = accepting.pending();
-            if current.name != Some(owner) || current.terms_of_service_accepted {return;}
-            drop(current);
-            accepting.send(ProfileAction::AcceptTermsOfService);
-        });
-        let footer = Footer::home(Some(("Agree and continue".into(), agree.get())), None);
-
         let on_create = move |page: &mut PageView, _: &mut Context| {
             let mut profile = profile;
-            let wait_for_acceptance = async move {
+            page.spawn(async move {
                 while !TermsOfService::accepted(&profile, owner) {profile.next().await;}
-            };
-            page.spawn(wait_for_acceptance, move |ctx, _, ()| {
+            }, move |ctx, _, ()| {
                 if ctx.air.me() == owner {(on_accepted.clone())(ctx);}
             });
         };
@@ -48,7 +32,24 @@ impl TermsOfService {
         });
 
         Page::from(PageType::Content {
-            header, items, bumper: Bumper::Footer(footer), offset: Offset::Start,
+            header: Header::Home {
+                title: "Terms of Service".into(),
+                action: accounts.as_ref().map(|accounts| {
+                    (Icons::Accounts, accounts.picker_action(|_, _| false.into()).get())
+                }),
+                badge: false.into(),
+            },
+            items,
+            bumper: Bumper::Footer(Footer::home(Some((
+                "Agree and continue".into(), Action::custom(move |ctx: &mut Context, _: &Theme| {
+                    if ctx.air.me() != owner {return;}
+                    let current = accepting.pending();
+                    if current.name != Some(owner) || current.terms_of_service_accepted {return;}
+                    drop(current);
+                    accepting.send(ProfileAction::AcceptTermsOfService);
+                }).get(),
+            )), None)),
+            offset: Offset::Start,
             lifecycle: Some(lifecycle), identity: None, reveal_child: None, edge_to_edge: false,
         })
     }

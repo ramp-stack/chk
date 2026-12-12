@@ -57,12 +57,11 @@ impl Success {
                     submission.start(page, result, ctx, &event_theme, None);
                 }
                 let (icon, description) = getter(new.clone());
-                let items = vec![Display::icon(icon), Display::Text {
-                    text: description, size: TextSize::H4,
-                    style: TextStyle::Heading, align: Align::Center,
-                }];
                 let children = crate::Item::collection(ctx, &event_theme,
-                    items.into_iter().map(crate::Item::Display).collect(), Offset::Center);
+                    vec![Display::icon(icon), Display::Text {
+                        text: description, size: TextSize::H4,
+                        style: TextStyle::Heading, align: Align::Center,
+                    }].into_iter().map(crate::Item::Display).collect(), Offset::Center);
                 page.content_mut().replace(ctx, children, false);
                 true
             });
@@ -94,10 +93,6 @@ impl Review {
 
     pub fn page(title: &str, primary_label: Option<&str>, getter: Box<dyn ReviewItemGetter>, on_submit: Box<dyn FormSubmit>) -> PageType {
         let request_id = Uuid::new_v4();
-        let footer = Footer::stack(
-            primary_label, Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(SubmitRequest(request_id))),
-            None,
-        );
         let lifecycle = Box::new(move |
             _: &mut Context, theme: &Theme, next: Option<NavFn>, _: usize,
         | -> PageCallbacks {
@@ -129,7 +124,10 @@ impl Review {
             (Some(on_event), None, None)
         });
         PageType::Content {
-            header: Header::stack(title, None), items: vec![], bumper: Bumper::Footer(footer),
+            header: Header::stack(title, None), items: vec![], bumper: Bumper::Footer(Footer::stack(
+                primary_label, Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(SubmitRequest(request_id))),
+                None,
+            )),
             offset: Offset::Start, lifecycle: Some(lifecycle),
             identity: None, reveal_child: None, edge_to_edge: false,
         }
@@ -212,8 +210,7 @@ impl Form {
     pub fn new_message(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, features: Vec<ProfileFeature>) -> Form {
         let items = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
                 let profile = profile.pending();
-                let row = ListItem::recipient(ctx, theme, &profile)?;
-                Some((row, profile.name?))
+                Some((ListItem::recipient(ctx, theme, &profile)?, profile.name?))
             }).map(|(item, name)| (item, name.to_string())).collect();
 
         let selector_id = Uuid::new_v4();
@@ -221,18 +218,17 @@ impl Form {
         let on_submit = Profile::submit_selection(
             selector_id, invitations, theme, vec![], &contact.input,
         );
-        let add_contact = Form::Flow {
-            inputs: vec![contact], review: None, success: None, on_submit,
-        };
-        let actions = vec![FormAction::Custom(ActionItem::new(
-            Action::flow(Flow::from_form(add_contact)), "New contact", Icons::Add,
-        ))];
-        let selector = Selector::new(
-            selector_id, "contacts", items, usize::MAX, actions, false, true,
-        );
-        let recipients = FormItem::selection("New message", selector);
-        let on_submit = ChatRoom::submit_message(invitations.clone(), features);
-        Form::Flow {inputs: vec![recipients], review: None, success: None, on_submit}
+        Form::Flow {
+            inputs: vec![FormItem::selection("New message", Selector::new(
+                selector_id, "contacts", items, usize::MAX, vec![FormAction::Custom(ActionItem::new(
+                    Action::flow(Flow::from_form(Form::Flow {
+                        inputs: vec![contact], review: None, success: None, on_submit,
+                    })), "New contact", Icons::Add,
+                ))], false, true,
+            ))],
+            review: None, success: None,
+            on_submit: ChatRoom::submit_message(invitations.clone(), features),
+        }
     }
 
     pub fn select_contact(invitations: &ContactInvitations, theme: &Theme, selector_id: Uuid, excluded: Vec<Name>) -> Form {
@@ -258,24 +254,23 @@ impl Form {
             }).collect();
         items.sort_by_key(|(_, name)| *name);
         items.dedup_by_key(|(_, name)| *name);
-        let items = items.into_iter().map(|(item, name)| (item, name.to_string())).collect();
         let selector_id = Uuid::new_v4();
         let contact = FormItem::contact(invitations, members.clone(), true);
         let on_submit = Profile::submit_selection(
             selector_id, invitations, theme, members, &contact.input,
         );
-        let new_contact = Form::Flow {
-            inputs: vec![contact], review: None, success: None, on_submit,
-        };
-        let actions = vec![FormAction::Custom(ActionItem::new(
-            Action::flow(Flow::from_form(new_contact)), "New contact", Icons::Add,
-        ))];
-        let selector = Selector::new(
-            selector_id, "contacts", items, usize::MAX, actions, false, true,
-        );
-        let members = FormItem::selection("Add members", selector);
-        let on_submit = ChatRoom::submit_members(room);
-        Form::Flow {inputs: vec![members], review: None, success: None, on_submit}
+        Form::Flow {
+            inputs: vec![FormItem::selection("Add members", Selector::new(
+                selector_id, "contacts",
+                items.into_iter().map(|(item, name)| (item, name.to_string())).collect(),
+                usize::MAX, vec![FormAction::Custom(ActionItem::new(
+                    Action::flow(Flow::from_form(Form::Flow {
+                        inputs: vec![contact], review: None, success: None, on_submit,
+                    })), "New contact", Icons::Add,
+                ))], false, true,
+            ))],
+            review: None, success: None, on_submit: ChatRoom::submit_members(room),
+        }
     }
 }
 
@@ -358,11 +353,10 @@ impl FormComplete {
             }
             FormComplete::Action(action) => (action.get())(ctx, theme),
             FormComplete::Error(message) => {
-                let page = crate::PageType::display(
+                (Flow::new(vec![Page::Static(Box::new(crate::PageType::display(
                     "Unable to complete", vec![Display::instructions(message)], None,
                     crate::Bumper::Done, crate::Offset::Center,
-                );
-                (Flow::new(vec![Page::Static(Box::new(page))]).build(ctx, theme))(ctx, theme);
+                )))]).build(ctx, theme))(ctx, theme);
             }
             FormComplete::Pending(pending) => {
                 let pending = pending.clone();

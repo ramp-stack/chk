@@ -120,7 +120,6 @@ impl PublicProfile {
             "About me", &initial.about, None, None,
             |_: &mut Context, _: String| FormValidState::Valid,
         );
-        let items = vec![avatar, username, about];
         let save = Box::new(move |ctx: &mut Context, values: &FormValues| {
             if profile.pending().name != ctx.air.me() {
                 return FormComplete::Error("Only the profile owner can edit this profile.".into());
@@ -159,7 +158,7 @@ impl PublicProfile {
         ));
         PageType::Edit {
             title: "My profile".into(), header, header_badge,
-            items,
+            items: vec![avatar, username, about],
             display, on_save: save,
         }
     }
@@ -225,9 +224,9 @@ impl Service for PublicProfiles {
 
     async fn init(air: Air, _: ()) -> PublicProfiles {
         let requests = air.instances::<PublicProfileRequest>();
-        let client = crate::ContractDelivery::connect().await;
         let mut service = PublicProfiles {
-            requests, air, client, pending: FuturesUnordered::new(), requested: HashSet::new(),
+            requests, air, client: crate::ContractDelivery::connect().await,
+            pending: FuturesUnordered::new(), requested: HashSet::new(),
         };
         for request in service.requests.list().into_values() {service.request(&request);}
         service

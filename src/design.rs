@@ -92,8 +92,7 @@ macro_rules! delegate_drawable {
                 Box::pin(async move {
                     let callback = self.0.changed().await;
                     Box::new(move |target: &mut dyn std::any::Any, ctx: &mut Context| {
-                        let target = target.downcast_mut::<$view>().unwrap();
-                        callback(target.0.as_mut().as_any_mut(), ctx);
+                        callback(target.downcast_mut::<$view>().unwrap().0.as_mut().as_any_mut(), ctx);
                     }) as ListenCallback
                 })
             }
@@ -148,8 +147,7 @@ impl Drawable for Control {
         Box::pin(async move {
             let callback = self.inner.changed().await;
             Box::new(move |target: &mut dyn std::any::Any, ctx: &mut Context| {
-                let target = target.downcast_mut::<Control>().unwrap();
-                callback(target.inner.as_mut().as_any_mut(), ctx);
+                callback(target.downcast_mut::<Control>().unwrap().inner.as_mut().as_any_mut(), ctx);
             }) as ListenCallback
         })
     }

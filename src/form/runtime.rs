@@ -125,9 +125,6 @@ impl Form {
         next: Option<NavFn>, mut on_submit: Option<Box<dyn FormSubmit>>,
     ) -> StackPage {
         let id = content.id();
-        let footer = Footer::stack(
-            None, Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(SubmitRequest(id))), None,
-        );
         let event_theme = theme.clone();
         let mut values = None;
         let mut submission = Submission::default();
@@ -148,11 +145,12 @@ impl Form {
             }
             submission.handle(ctx, page, event, &event_theme, next.clone())
         });
-        let page = theme.page(
-            ctx, Header::stack(title, None), content, Some(footer),
+        StackPage::new(theme.page(
+            ctx, Header::stack(title, None), content, Some(Footer::stack(
+                None, Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(SubmitRequest(id))), None,
+            )),
             true, None, Some(on_event), None, None, false,
-        );
-        StackPage::new(page)
+        ))
     }
 
     pub fn children(
@@ -192,11 +190,10 @@ impl Form {
             });
             (weight, vec![], Some(build))
         }));
-        let children = ContentChildren::deferred(
+        (ContentChildren::deferred(
             ctx, Offset::Start, entries,
             Column::new(24.0, Offset::Center, Size::Fit, Padding::default(), None),
-        );
-        (children, Box::new(FormValidation(validators)))
+        ), Box::new(FormValidation(validators)))
     }
 
     pub fn build_edit(page: &PageType, ctx: &mut Context, theme: &Theme, is_root: bool) -> StackPage {
@@ -304,10 +301,9 @@ impl Form {
             }
             false
         });
-        let page = theme.page(
+        StackPage::new(theme.page(
             ctx, header, content, Some(footer), true, None, Some(on_event), None, None, false,
-        );
-        StackPage::new(page)
+        ))
     }
 }
 
@@ -317,8 +313,7 @@ impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for FormValidation {
     fn validate(&mut self, ctx: &mut Context, mut children: Vec<&mut Box<dyn Drawable>>) -> bool {
         let mut valid = true;
         for (range, validation) in &mut self.0 {
-            let inputs = children[range.clone()].iter_mut().map(|child| &mut **child).collect();
-            valid &= validation.validate(ctx, inputs);
+            valid &= validation.validate(ctx, children[range.clone()].iter_mut().map(|child| &mut **child).collect());
         }
         valid
     }

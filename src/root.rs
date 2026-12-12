@@ -160,9 +160,8 @@ impl Root {
     pub fn messages(ctx: &mut Context, invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Root {
         crate::messages::MessageNotifications::start(ctx);
         let invitations = invitations.clone();
-        let moderation = crate::Moderation::get(ctx)
-            .map(|_| ListWatch::<crate::moderation::contracts::BanRegistry>::default());
-        Root(Page::watching((moderation, (
+        Root(Page::watching((crate::Moderation::get(ctx)
+            .map(|_| ListWatch::<crate::moderation::contracts::BanRegistry>::default()), (
             ListWatch::<ChatRoom>::default(), ListWatch::<Profile>::default(),
             ListWatch::<RoomReadState>::default(),
             (ListWatch::<MessageRequest>::default(), ListWatch::<profiles::PublicProfile>::default()),

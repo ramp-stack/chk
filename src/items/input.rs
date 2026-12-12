@@ -116,11 +116,11 @@ impl Input {
     ) -> Self {
         let placeholder = placeholder.map(str::to_owned).unwrap_or_else(|| {
             let text = label.trim();
-            let first_word = text.split_whitespace().next().unwrap_or_default();
             // Keep acronyms and mixed-case names such as AirName in the placeholder.
             let mut chars = text.chars();
             let text = match chars.next() {
-                Some(first) if !first_word.chars().skip(1).any(char::is_uppercase) => {
+                Some(first) if !text.split_whitespace().next().unwrap_or_default()
+                    .chars().skip(1).any(char::is_uppercase) => {
                     first.to_lowercase().chain(chars).collect()
                 }
                 _ => text.to_string(),
@@ -313,31 +313,28 @@ impl FormItem {
     pub fn contact(invitations: &ContactInvitations, excluded: Vec<Name>, allow_self: bool) -> Self {
         let input_id = Uuid::new_v4();
         let invitations = invitations.clone();
-        let valid = Box::new(move |ctx: &mut Context, value: String| {
-            if value.trim().is_empty() {return FormValidState::Invalid;}
-            match invitations.validate_contact(ctx, &value, &excluded, allow_self) {
-                Ok(_) => FormValidState::Valid,
-                Err(error) => FormValidState::InvalidWithData(error.into()),
-            }
-        });
-        let actions = vec![
-            FormAction::Paste, FormAction::ScanQRCode("Scan an AirName QR code".into()),
-        ].into_iter().map(|action| action.get(input_id)).collect();
         FormItem {
             title: "New contact".into(),
-            input: Input::text(input_id, "AirName", None, false, None, Some(actions)),
-            validation: Box::new(InputValidation(valid)),
+            input: Input::text(input_id, "AirName", None, false, None, Some(vec![
+                FormAction::Paste, FormAction::ScanQRCode("Scan an AirName QR code".into()),
+            ].into_iter().map(|action| action.get(input_id)).collect())),
+            validation: Box::new(InputValidation(Box::new(move |ctx: &mut Context, value: String| {
+                if value.trim().is_empty() {return FormValidState::Invalid;}
+                match invitations.validate_contact(ctx, &value, &excluded, allow_self) {
+                    Ok(_) => FormValidState::Valid,
+                    Err(error) => FormValidState::InvalidWithData(error.into()),
+                }
+            }))),
         }
     }
 
     pub fn text(title: &str, request: &str, actions: Option<Vec<FormAction>>, valid: impl ValidityFn + 'static) -> Self {
         let input_id = Uuid::new_v4();
-        let actions = actions.map(|actions| {
-            actions.into_iter().map(|action| action.get(input_id)).collect()
-        });
         FormItem {
             title: title.into(),
-            input: Input::text(input_id, request, None, false, None, actions),
+            input: Input::text(input_id, request, None, false, None, actions.map(|actions| {
+                actions.into_iter().map(|action| action.get(input_id)).collect()
+            })),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
@@ -347,25 +344,23 @@ impl FormItem {
         actions: Option<Vec<FormAction>>, valid: impl ValidityFn + 'static,
     ) -> Self {
         let input_id = Uuid::new_v4();
-        let actions = actions.map(|actions| {
-            actions.into_iter().map(|action| action.get(input_id)).collect()
-        });
         FormItem {
             title: title.into(),
-            input: Input::text(input_id, title, placeholder, true, Some(preset.into()), actions),
+            input: Input::text(input_id, title, placeholder, true, Some(preset.into()), actions.map(|actions| {
+                actions.into_iter().map(|action| action.get(input_id)).collect()
+            })),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
 
     pub fn number(title: &str, number: NumberVariant, valid: impl ValidityFn + 'static) -> Self {
-        let input = match number {
-            NumberVariant::Currency => Input::currency("Enter dollar amount"),
-            NumberVariant::Date => Input::date("Enter date"),
-            NumberVariant::Time => Input::time("Enter time"),
-            NumberVariant::Number => Input::number("Enter number"),
-        };
         FormItem {
-            title: title.into(), input,
+            title: title.into(), input: match number {
+                NumberVariant::Currency => Input::currency("Enter dollar amount"),
+                NumberVariant::Date => Input::date("Enter date"),
+                NumberVariant::Time => Input::time("Enter time"),
+                NumberVariant::Number => Input::number("Enter number"),
+            },
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }

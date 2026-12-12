@@ -34,14 +34,13 @@ impl ValueItem {
     }
 
     pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<ValueItem>) -> ContentChildren {
-        let items = items.into_iter().map(|item| {
+        ContentChildren::deferred(ctx, Offset::Start, items.into_iter().map(|item| {
             let theme = theme.clone();
             let build: Box<dyn ContentBuilder> = Box::new(move |_: &mut Context, _: Range<usize>| {
                 vec![theme.table_row(&item.title, &item.data)]
             });
             (1, vec![], Some(build))
-        }).collect();
-        ContentChildren::deferred(ctx, Offset::Start, items, Column::center(0.0))
+        }).collect(), Column::center(0.0))
     }
 }
 
@@ -69,8 +68,8 @@ impl Item {
             });
             (weight, vec![], Some(build))
         }).collect();
-        let layout = Column::new(24.0, Offset::Center, Size::Fit, Padding::default(), None);
-        ContentChildren::deferred(ctx, offset, items, layout)
+        ContentChildren::deferred(ctx, offset, items,
+            Column::new(24.0, Offset::Center, Size::Fit, Padding::default(), None))
     }
 
     pub fn build(&self, ctx: &mut Context, theme: &Theme) -> Vec<Box<dyn Drawable>> {
@@ -124,14 +123,13 @@ impl ListItem {
     pub fn build(&self, theme: &Theme) -> ListItemView {theme.list_item(self)}
 
     pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<ListItem>) -> ContentChildren {
-        let items = items.into_iter().map(|item| {
+        ContentChildren::deferred(ctx, Offset::Start, items.into_iter().map(|item| {
             let theme = theme.clone();
             let build: Box<dyn ContentBuilder> = Box::new(move |_: &mut Context, _: Range<usize>| {
                 vec![item.build(&theme)]
             });
             (1, vec![], Some(build))
-        }).collect();
-        ContentChildren::deferred(ctx, Offset::Start, items, Column::start(0.0))
+        }).collect(), Column::start(0.0))
     }
 
     pub fn recipient(ctx: &mut Context, theme: &Theme, profile: &Profile) -> Option<Self> {
@@ -139,12 +137,12 @@ impl ListItem {
         let name = profile.name?;
         if Block::am_i_blocked(ctx, name) {return None;}
         let blocked = Block::did_i_block(ctx, name);
-        let subtitle = if blocked { "You blocked this user".to_string() } else { profile.name() };
-        let title = if name == ctx.air.me() {
-            format!("{} (You)", profile.username)
-        } else {profile.username.clone()};
         Some(ListItem {
-            avatar: Some(profile.avatar.clone()), title, subtitle, secondary: None, action: None,
+            avatar: Some(profile.avatar.clone()), title: if name == ctx.air.me() {
+                format!("{} (You)", profile.username)
+            } else {profile.username.clone()},
+            subtitle: if blocked {"You blocked this user".into()} else {profile.name()},
+            secondary: None, action: None,
             badge: false,
             flair: blocked.then(|| (Icons::Block, theme.colors().get(ptsd::Status::Danger))),
         })
@@ -152,12 +150,11 @@ impl ListItem {
 
     pub fn profile_row(profile: &Profile, me: Name) -> Option<(ListItem, String)> {
         let name = profile.name?;
-        let username = if name == me {
-            format!("{} (You)", profile.username)
-        } else {profile.username.clone()};
         Some((
             ListItem {
-                avatar: Some(profile.avatar.clone()), title: username, subtitle: profile.name(),
+                avatar: Some(profile.avatar.clone()), title: if name == me {
+                    format!("{} (You)", profile.username)
+                } else {profile.username.clone()}, subtitle: profile.name(),
                 secondary: None, action: None, badge: false, flair: None,
             },
             name.to_string(),

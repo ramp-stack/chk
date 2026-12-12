@@ -106,9 +106,9 @@ impl Session {
         }
         let Some(encrypted) = &self.credentials else {return Ok(None);};
         let invalid = "The linked profile could not be verified. Show a new code and try again.";
-        let plaintext = key.decrypt(encrypted.clone()).map_err(|_| invalid.to_string())?;
         let (session, secret, visibility): (Id, Secret, ProfileVisibility) =
-            serde_json::from_slice(&plaintext).map_err(|_| invalid.to_string())?;
+            serde_json::from_slice(&key.decrypt(encrypted.clone())
+                .map_err(|_| invalid.to_string())?).map_err(|_| invalid.to_string())?;
         if session != id || secret.name() != self.source || !secret.path().is_empty()
             || secret.name().to_string() != secret.public(None).public_key().to_string() {
             return Err(invalid.into());
@@ -138,15 +138,15 @@ impl Code {
     }
 
     pub fn parse(value: &str) -> Result<Code, String> {
-        let encoded = value.trim().strip_prefix("chk-link-v3:")
-            .ok_or_else(|| "Scan a Link to device QR code.".to_string())?;
         let invalid = "This linking code is invalid. Show a new code and try again.";
-        let bytes: [u8; 64] = URL_SAFE_NO_PAD.decode(encoded)
+        let bytes: [u8; 64] = URL_SAFE_NO_PAD.decode(value.trim().strip_prefix("chk-link-v3:")
+            .ok_or_else(|| "Scan a Link to device QR code.".to_string())?)
             .map_err(|_| invalid.to_string())?.try_into().map_err(|_| invalid.to_string())?;
-        let key = SecretKey::from_array(bytes[..32].try_into().unwrap())
-            .map_err(|_| invalid.to_string())?;
-        let instance = Id::from(<[u8; 32]>::try_from(&bytes[32..]).unwrap());
-        Ok(Code {key, instance})
+        Ok(Code {
+            key: SecretKey::from_array(bytes[..32].try_into().unwrap())
+                .map_err(|_| invalid.to_string())?,
+            instance: Id::from(<[u8; 32]>::try_from(&bytes[32..]).unwrap()),
+        })
     }
 
     pub fn location(&self) -> Location {

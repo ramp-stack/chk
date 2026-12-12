@@ -12,7 +12,7 @@ use crate::form::{Form, FormQuery, Review, Success};
 use crate::page::{Page, PageType};
 use crate::closure::NavFn;
 use crate::{
-    Action, AvatarContent, AvatarPurpose, Bumper, Display, Offset, PageChanged,
+    Action, Bumper, Display, Offset, PageChanged,
 };
 
 #[derive(Debug, Clone)]
@@ -27,40 +27,20 @@ impl Flow {
     }
 
     pub fn action_target(
-        action: (&str, Action), past_action: &str, target_kind: &str,
-        target: &str, avatar: AvatarContent, purpose: AvatarPurpose,
+        prompt: (&str, &str), target: Display, action: (&str, Action),
+        cancel: (&str, Action), completion: Option<(&str, &str)>,
     ) -> Self {
-        let (action_str, action) = action;
-        let action_caps = action_str.chars().next().map(|c| {
-            c.to_uppercase().collect::<String>() + &action_str[c.len_utf8()..]
-        }).unwrap_or_default();
-        let target_caps = target_kind.chars().next().map(|c| {
-            c.to_uppercase().collect::<String>() + &target_kind[c.len_utf8()..]
-        }).unwrap_or_default();
-
-        let prompt = PageType::display(&format!("{} {}", action_caps, target_kind),
-            vec![
-                Display::avatar(avatar.clone(), purpose.clone()),
-                Display::confirmation_message(&format!(
-                    "Are you sure you want to {} {}", action_str, target,
-                )),
-            ],
-            None,
-            Bumper::double(&action_caps, action, "Cancel", Action::None),
-            Offset::Center
-        );
-
-        let complete = PageType::display(&format!("{} {}", target_caps, past_action),
-            vec![
-                Display::avatar(avatar, purpose),
-                Display::confirmation_message(&format!("{} has been {}", target, past_action)),
-            ],
-            None,
-            Bumper::Done,
-            Offset::Center
-        );
-
-        Flow(vec![Page::Static(Box::new(prompt)), Page::Static(Box::new(complete))])
+        let mut pages = vec![Page::Static(Box::new(PageType::display(
+            prompt.0, vec![target.clone(), Display::confirmation_message(prompt.1)], None,
+            Bumper::double(action.0, action.1, cancel.0, cancel.1), Offset::Center,
+        )))];
+        if let Some((title, message)) = completion {
+            pages.push(Page::Static(Box::new(PageType::display(
+                title, vec![target, Display::confirmation_message(message)],
+                None, Bumper::Done, Offset::Center,
+            ))));
+        }
+        Flow(pages)
     }
 
     pub fn from_form(form: Form) -> Self {
@@ -71,9 +51,8 @@ impl Flow {
                 let mut submit = review.is_none().then(|| on_submit.clone());
 
                 inputs.into_iter().enumerate().rev().map(|(index, input)| {
-                    let submit = submit.take();
                     Page::Static(Box::new(PageType::Form {
-                        items: vec![input], first: index, on_submit: submit,
+                        items: vec![input], first: index, on_submit: submit.take(),
                     }))
                 }).collect::<Vec<Page>>().into_iter().rev().for_each(|s| pages.push(s));
 
@@ -117,10 +96,9 @@ impl Flow {
         let next = NavFn(Rc::new(RefCell::new(|ctx: &mut Context, _: &Theme| {
             ctx.emit(NavigationEvent::Next);
         })));
-        let pages = self.0.iter().enumerate().map(|(index, page)| {
+        FlowWrapper::new(NavigationFlow::new(self.0.iter().enumerate().map(|(index, page)| {
             page.build(ctx, theme, (index + 1 < length).then(|| next.clone()), length)
-        }).collect();
-        FlowWrapper::new(NavigationFlow::new(pages))
+        }).collect()))
     }
 }
 

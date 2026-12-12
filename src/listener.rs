@@ -52,19 +52,17 @@ impl AppPage for Listener {
 impl Listener {
     pub fn new(ctx: &mut Context, theme: &Theme, mut builder: Box<dyn PageBuilder>, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Self {
         let page_type = builder.build(ctx, theme);
-        let kind = discriminant(&page_type);
-        let edge_to_edge = matches!(&page_type, PageType::Content {edge_to_edge: true, ..});
-        let page = if is_root {
-            page_type.build_root(ctx, theme)
-        } else {
-            page_type.build(ctx, theme, next.clone(), flow_len)
-        };
         Listener {
             layout: Stack::default(),
-            page, builder,
+            page: if is_root {
+                page_type.build_root(ctx, theme)
+            } else {
+                page_type.build(ctx, theme, next.clone(), flow_len)
+            }, builder,
             theme: theme.clone(),
             is_root, next, flow_len,
-            id: Uuid::new_v4(), kind, edge_to_edge,
+            id: Uuid::new_v4(), kind: discriminant(&page_type),
+            edge_to_edge: matches!(&page_type, PageType::Content {edge_to_edge: true, ..}),
             deferred: false, retry: false,
         }
     }

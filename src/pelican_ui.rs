@@ -155,8 +155,7 @@ impl<T: Drawable + Clone> Drawable for PelicanUi<T> {
         Box::pin(async move {
             let callback = self.inner.changed().await;
             Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                let target = target.downcast_mut::<PelicanUi<T>>().unwrap();
-                callback(&mut target.inner, ctx);
+                callback(&mut target.downcast_mut::<PelicanUi<T>>().unwrap().inner, ctx);
             }) as ListenCallback
         })
     }
@@ -192,11 +191,10 @@ impl DesignSystem for PelicanUi {
         })
     }
     fn interface(&self, _: &Theme, ctx: &mut Context, roots: Vec<chk::RootInfo>, keyboard: Option<Box<dyn Drawable>>) -> Box<dyn Drawable> {
-        let roots = roots.into_iter().map(|root| match root.icon {
+        Box::new(Interface::new(ctx, &self.inner, roots.into_iter().map(|root| match root.icon {
             chk::RootIcon::Icon(icon) => NativeRoot::icon(icon, &root.label, root.page, root.badge),
             chk::RootIcon::Avatar(avatar) => NativeRoot::avatar(avatar, &root.label, root.page, root.badge),
-        }).collect();
-        Box::new(Interface::new(ctx, &self.inner, roots, keyboard))
+        }).collect(), keyboard))
     }
     fn slider_input(&self, _: &Theme, start: f32, label: Option<&str>, description: Option<&str>) -> Control {
         Control::new(PelicanUi {
@@ -218,29 +216,26 @@ impl DesignSystem for PelicanUi {
         })
     }
     fn choice_input(&self, theme: &Theme, index: usize, items: Vec<(&str, &str, Box<dyn Callback>)>) -> Control {
-        let items = items.into_iter()
+        Control::new(PelicanUi {inner: RadioSelector::new(&self.inner, index, items.into_iter()
             .map(|(label, description, action)| (label, description, PelicanUi::callback(action, theme)))
-            .collect();
-        Control::new(PelicanUi {inner: RadioSelector::new(&self.inner, index, items)})
+            .collect())})
     }
     fn number_input(&self, _: &Theme, kind: NumberVariant, instructions: &str, preset: Option<&str>, focused: bool) -> Control {
-        let input = match kind {
+        Control::new(PelicanUi {inner: NumericalInput::new(&self.inner, instructions, match kind {
             NumberVariant::Currency => native::SlotDisplay::currency(&self.inner, preset),
             NumberVariant::Number => native::SlotDisplay::number(&self.inner, preset),
             NumberVariant::Date => native::SlotDisplay::date(&self.inner, preset),
             NumberVariant::Time => native::SlotDisplay::time(&self.inner, preset),
-        };
-        Control::new(PelicanUi {inner: NumericalInput::new(&self.inner, instructions, input, focused)})
+        }, focused)})
     }
     fn keypad(&self, _: &Theme) -> Box<dyn Drawable> {Box::new(Keypad::new(&self.inner))}
     fn selection_input(&self, theme: &Theme, selector: Selector) -> Control {
         let actions = selector.actions.iter()
             .map(|action| PelicanUi::action(action.get(selector.id).presentation(), theme)).collect();
-        let selector = native::Selector::from_parts(
+        Control::new(PelicanUi {inner: SelectionInput::with_actions(&self.inner, native::Selector::from_parts(
             selector.id, selector.label, selector.items, selector.selected, selector.limit,
             selector.chip_subtitles, selector.sort_by_title,
-        );
-        Control::new(PelicanUi {inner: SelectionInput::with_actions(&self.inner, selector, actions)})
+        ), actions)})
     }
     fn scanner_input(&self, _: &Theme, preset: Option<String>, mut on_find: Box<dyn QrCodeFound>) -> Control {
         Control::new(PelicanUi {
@@ -250,21 +245,19 @@ impl DesignSystem for PelicanUi {
         })
     }
     fn text_view(&self, _: &Theme, text: &str, size: TextSize, style: TextStyle, align: Align) -> Box<dyn Drawable> {
-        let style = match style {
+        Box::new(Text::linked(&self.inner, text, size, match style {
             TextStyle::Heading => NativeTextStyle::Heading,
             TextStyle::Primary => NativeTextStyle::Primary,
             TextStyle::Secondary => NativeTextStyle::Secondary,
             TextStyle::Error => NativeTextStyle::Error,
             TextStyle::Keyboard => NativeTextStyle::Keyboard,
             TextStyle::Label(color) => NativeTextStyle::Label(color),
-        };
-        Box::new(Text::linked(&self.inner, text, size, style, align, None, false))
+        }, align, None, false))
     }
     fn alert_view(&self, theme: &Theme, text: &str, action: Option<(String, Box<dyn Callback>)>) -> Box<dyn Drawable> {
-        let action = action.map(|(label, callback)| ActionData {
+        Box::new(Alert::danger(&self.inner, text, action.map(|(label, callback)| ActionData {
             label, active: None, icon: Icons::Info, on_click: PelicanUi::callback(callback, theme),
-        });
-        Box::new(Alert::danger(&self.inner, text, action))
+        })))
     }
     fn icon_view(&self, _: &Theme, icon: Icons, size: f32) -> Box<dyn Drawable> {
         Box::new(Icon::new(
@@ -283,17 +276,15 @@ impl DesignSystem for PelicanUi {
         &self, theme: &Theme, label: &str, data: Option<&str>, instructions: &str,
         actions: Option<Vec<chk::ActionPresentation>>,
     ) -> Box<dyn Drawable> {
-        let actions = actions.map(|items| items.into_iter()
-            .map(|action| PelicanUi::action(action, theme)).collect());
-        Box::new(DataItem::text(&self.inner, label, data, instructions, actions))
+        Box::new(DataItem::text(&self.inner, label, data, instructions, actions.map(|items| items.into_iter()
+            .map(|action| PelicanUi::action(action, theme)).collect())))
     }
     fn data_table(
         &self, theme: &Theme, label: &str, items: ContentChildren,
         actions: Option<Vec<chk::ActionPresentation>>,
     ) -> Box<dyn Drawable> {
-        let actions = actions.map(|items| items.into_iter()
-            .map(|action| PelicanUi::action(action, theme)).collect());
-        Box::new(DataItem::table(&self.inner, label, items, actions))
+        Box::new(DataItem::table(&self.inner, label, items, actions.map(|items| items.into_iter()
+            .map(|action| PelicanUi::action(action, theme)).collect())))
     }
     fn table_row(&self, _: &Theme, title: &str, data: &str) -> Box<dyn Drawable> {
         Box::new(native::Tabular::new(&self.inner, title, data))
@@ -302,9 +293,8 @@ impl DesignSystem for PelicanUi {
         &self, theme: &Theme, label: &str, instructions: Option<&str>,
         items: ContentChildren, actions: Option<Vec<chk::ActionPresentation>>,
     ) -> Box<dyn Drawable> {
-        let actions = actions.map(|items| items.into_iter()
-            .map(|action| PelicanUi::action(action, theme)).collect());
-        Box::new(DataItem::list(&self.inner, label, instructions, items, actions))
+        Box::new(DataItem::list(&self.inner, label, instructions, items, actions.map(|items| items.into_iter()
+            .map(|action| PelicanUi::action(action, theme)).collect())))
     }
     fn currency_view(&self, _: &Theme, amount: Number, instructions: &str) -> Box<dyn Drawable> {
         Box::new(NumericalInput::display_currency(&self.inner, amount, instructions))
@@ -324,13 +314,12 @@ impl DesignSystem for PelicanUi {
         Box::new(Avatar::new(&self.inner, content, flair, AvatarSize::Xxl, None))
     }
     fn quick_actions(&self, theme: &Theme, offset: Offset, actions: Vec<chk::ActionPresentation>) -> Box<dyn Drawable> {
-        let actions = actions.into_iter().map(|action| PelicanUi::action(action, theme)).collect();
-        Box::new(QuickActions::new(&self.inner, offset, actions))
+        Box::new(QuickActions::new(&self.inner, offset,
+            actions.into_iter().map(|action| PelicanUi::action(action, theme)).collect()))
     }
     fn icon_actions(&self, theme: &Theme, actions: Vec<(Icons, Box<dyn Callback>)>) -> Box<dyn Drawable> {
-        let actions = actions.into_iter()
-            .map(|(icon, action)| (icon, PelicanUi::callback(action, theme))).collect();
-        Box::new(IconButtonGroup::new(&self.inner, actions))
+        Box::new(IconButtonGroup::new(&self.inner, actions.into_iter()
+            .map(|(icon, action)| (icon, PelicanUi::callback(action, theme))).collect()))
     }
     fn list_item(&self, theme: &Theme, item: &chk::ListItem) -> ListItemView {
         Box::new(self.native_list_item(item, theme))
@@ -378,7 +367,7 @@ impl DesignSystem for PelicanUi {
         })
     }
     fn message_group(&self, theme: &Theme, ctx: &mut Context, messages: Vec<MessageView>, group: bool, room: bool) -> MessageGroups {
-        let messages = messages.into_iter().map(|message| native::Message {
+        Box::new(native::MessageGroups::new(ctx, &self.inner, messages.into_iter().map(|message| native::Message {
             body: message.body, timestamp: message.timestamp, author: PelicanUi::profile(message.author),
             status: message.status,
             show_info: message.show_info,
@@ -386,8 +375,7 @@ impl DesignSystem for PelicanUi {
             checking: message.checking,
             progress: message.progress,
             on_click: PelicanUi::callback(message.on_click, theme),
-        }).collect();
-        Box::new(native::MessageGroups::new(ctx, &self.inner, messages, group, room))
+        }).collect(), group, room))
     }
     fn typing_panel(&self, _: &Theme, names: Value<Vec<Option<String>>>) -> Box<dyn Drawable> {
         Box::new(native::TypingPanel::new(&self.inner, names))
@@ -450,8 +438,7 @@ impl chk::CameraSurface for PelicanUi<native::CameraView> {
         self.inner.reset(theme.downcast_ref::<PelicanUi>().unwrap().native_theme());
     }
     fn error(&mut self, theme: &Theme, message: &str, disabled: bool) {
-        let native = theme.downcast_ref::<PelicanUi>().unwrap().native_theme();
-        self.inner.error(native, message, disabled);
+        self.inner.error(theme.downcast_ref::<PelicanUi>().unwrap().native_theme(), message, disabled);
     }
     fn disable(&mut self, disabled: bool) {self.inner.disable(disabled);}
     fn preview(&mut self, image: prism::hardware::Image) {self.inner.preview(image);}
@@ -463,8 +450,7 @@ impl chk::PlaybackSurface for PelicanUi<native::PlaybackView> {
     }
     fn progress(&mut self, value: f32) {self.inner.progress(value);}
     fn badge(&mut self, theme: &Theme, badge: PlaybackBadge) {
-        let native = theme.downcast_ref::<PelicanUi>().unwrap().native_theme();
-        self.inner.badge(native, badge);
+        self.inner.badge(theme.downcast_ref::<PelicanUi>().unwrap().native_theme(), badge);
     }
     fn playing(&mut self, theme: &Theme, playing: bool) {
         self.inner.playing(theme.downcast_ref::<PelicanUi>().unwrap().native_theme(), playing);

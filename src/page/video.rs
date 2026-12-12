@@ -36,13 +36,12 @@ impl VideoPlayback {
         let action = Box::new(move |ctx: &mut Context, action: Action| {
             ctx.emit(VideoEvent(token, action));
         });
-        let loaded = VideoClip::find(ctx, video.clip).map(|bytes| {
+        let (view, state, shown, clips) = match VideoClip::find(ctx, video.clip).map(|bytes| {
             Media::read(std::io::Cursor::new(bytes)).and_then(|media| {
                 let size = media.video.dimensions().ok_or("Media has no video track")?;
                 ctx.hardware.player(media.player()).map(|player| (player, size))
             })
-        });
-        let (view, state, shown, clips) = match loaded {
+        }) {
             Some(Ok((player, size))) => {
                 player.start();
                 let position = player.position();
@@ -54,12 +53,10 @@ impl VideoPlayback {
                     badge, playing, second: position.as_secs(),
                     duration: duration.as_secs_f64().round() as u64,
                 };
-                let progress = if duration.is_zero() {0.0} else {
-                    (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
-                };
-                let view = theme.video_player(player.clone(), size, badge, playing,
-                    shown.second, shown.duration, progress, action);
-                (view, State::Ready {player, scrubbing: None}, shown, None)
+                (theme.video_player(player.clone(), size, badge, playing,
+                    shown.second, shown.duration, if duration.is_zero() {0.0} else {
+                        (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
+                    }, action), State::Ready {player, scrubbing: None}, shown, None)
             }
             unavailable => {
                 let (state, badge, clips) = if unavailable.is_some() {
@@ -71,8 +68,7 @@ impl VideoPlayback {
                     badge, playing: false, second: 0,
                     duration: (video.duration_ms as f64 / 1000.0).round() as u64,
                 };
-                let view = theme.video_poster(&video.poster, badge, false, 0, shown.duration, 0.0, action);
-                (view, state, shown, clips)
+                (theme.video_poster(&video.poster, badge, false, 0, shown.duration, 0.0, action), state, shown, clips)
             }
         };
         VideoPlayback {
@@ -95,13 +91,12 @@ impl VideoPlayback {
             badge, playing, second: position.as_secs(),
             duration: duration.as_secs_f64().round() as u64,
         };
-        let progress = if duration.is_zero() {0.0} else {
-            (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
-        };
         VideoPlayback {
             layout: Stack::fill(),
             view: theme.video_player(player.clone(), size, badge, playing,
-                shown.second, shown.duration, progress,
+                shown.second, shown.duration, if duration.is_zero() {0.0} else {
+                    (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
+                },
                 Box::new(move |ctx: &mut Context, action: Action| {
                     ctx.emit(VideoEvent(token, action));
                 })),
@@ -146,17 +141,16 @@ impl VideoPlayback {
                 let error = player.error();
                 let playing =
                     error.is_none() && (playing || scrubbing.is_some_and(|s| s.was_playing));
-                let badge = if error.is_some() {
-                    BadgeKind::Unplayable
-                } else if playing {
-                    BadgeKind::None
-                } else { BadgeKind::Play };
                 if scrubbing.is_none() {
                     self.view.progress(if duration.is_zero() {0.0} else {
                         (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
                     });
                 }
-                (badge, playing, position, duration)
+                (if error.is_some() {
+                    BadgeKind::Unplayable
+                } else if playing {
+                    BadgeKind::None
+                } else { BadgeKind::Play }, playing, position, duration)
             }
         };
 
@@ -185,8 +179,7 @@ impl VideoPlayback {
             Action::Toggle if player.is_playing() => player.stop(),
             Action::Toggle => player.start(),
             Action::Scrub(value, phase) => {
-                let duration = player.duration().unwrap();
-                let to = duration.mul_f64(value.clamp(0.0, 1.0) as f64);
+                let to = player.duration().unwrap().mul_f64(value.clamp(0.0, 1.0) as f64);
                 match phase {
                     Phase::Start => {
                         *scrubbing = Some(Scrubbing {

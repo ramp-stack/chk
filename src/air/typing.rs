@@ -58,9 +58,9 @@ impl TypingState {
         Value::watch(
             (ListWatch::new(air.instances::<TypingState>()), ContractWatch::new(room.clone())),
             async move |watchers| {
-                let active = !TypingState::snapshot(&activity, &current, &watchers.0).is_empty();
-                let mut expiry = if active {Timer::new(Duration::from_millis(250))}
-                    else {Timer::default()};
+                let mut expiry = if TypingState::snapshot(&activity, &current, &watchers.0).is_empty() {
+                    Timer::default()
+                } else {Timer::new(Duration::from_millis(250))};
                 tokio::select! {
                     _ = watchers.next() => {},
                     _ = expiry.next() => {},
@@ -102,9 +102,8 @@ impl TypingState {
             let state = instance.pending();
             state.is_typing(now, sent.get(&state.author).copied()).then(|| {
                 let profile = PublicProfile::find(air, state.author);
-                let name = profile.map(|profile| profile.pending().username.clone())
-                    .unwrap_or_else(|| Profile::for_air(air, state.author).pending().username.clone());
-                (state.author, name)
+                (state.author, profile.map(|profile| profile.pending().username.clone())
+                    .unwrap_or_else(|| Profile::for_air(air, state.author).pending().username.clone()))
             })
         }).collect::<Vec<_>>();
         shown.sort_by_key(|(name, _)| *name);

@@ -47,10 +47,9 @@ impl From<PageType> for Page {
 impl Page {
     pub fn messaging_restriction(ctx: &mut Context) -> Page {
         if let Some(moderation) = crate::Moderation::get(ctx)
-            && let Some(page) = moderation.restriction_page(ctx) {return page;}
-        let reason = crate::Moderation::restriction(ctx)
-            .unwrap_or_else(|| "Messaging is unavailable.".into());
-        Page::Static(Box::new(PageType::restriction("Messaging", &reason, vec![])))
+            && let Some(page) = moderation.restriction_page() {return page;}
+        Page::Static(Box::new(PageType::restriction("Messaging", &crate::Moderation::restriction(ctx)
+            .unwrap_or_else(|| "Messaging is unavailable.".into()), vec![])))
     }
 
     pub fn watching<W: Watcher>(watcher: W, builder: impl FnMut(&mut Context, &Theme, W::Output) -> PageType + Clone + 'static) -> Self {
@@ -75,8 +74,9 @@ impl Page {
                     *current.borrow_mut() = Some(value.clone());
                     let query = page.content().children().first()
                         .and_then(|input| Input::state(&**input));
-                    let query = match &query {Some(State::Text(query)) => query.as_str(), _ => ""};
-                    let results = update(ctx, &style, value, query);
+                    let results = update(ctx, &style, value, match &query {
+                        Some(State::Text(query)) => query.as_str(), _ => "",
+                    });
                     let children = Item::collection(ctx, &style,
                         results.into_iter().map(Item::Display).collect(), Offset::Start);
                     page.content_mut().replace_after(ctx, 1, children, true);
@@ -100,10 +100,9 @@ impl Page {
                 false
             });
             let mut first_show = true;
-            let on_show = Box::new(move |ctx: &mut Context| {
+            (Some(on_event), Some(Box::new(move |ctx: &mut Context| {
                 if first_show {first_show = false; ctx.emit(TextInputEvent::Focus {id: input_id});}
-            });
-            (Some(on_event), Some(on_show), Some(on_create))
+            })), Some(on_create))
         });
         Page::Static(Box::new(PageType::Content {
             header: Header::stack(&format!("Search {}", label.to_lowercase()), None),
@@ -119,8 +118,7 @@ impl Page {
     pub fn profile(invitations: &ContactInvitations, ctx: &mut Context, profile: &mut Instance<Profile>, features: Vec<ProfileFeature>) -> Self {
         let invitations = invitations.clone();
         let my_name = profile.pending().name.unwrap();
-        let is_me = my_name == ctx.air.me();
-        match is_me {
+        match my_name == ctx.air.me() {
             true => match PublicProfile::find(&ctx.air, my_name) {
                 Some(public) => Page::Refreshing(Box::new(Watching::new(ContractWatch::new(public),
                     |_: &mut Context, _: &Theme, profile: Instance<PublicProfile>| {
@@ -229,8 +227,7 @@ impl StackPage {
     ) -> Self {
         let reveal_child = reveal_child.or_else(|| items.iter()
             .position(|item| matches!(item, Item::Input(Input::Number {..}))));
-        let items = Item::collection(ctx, theme, items, offset);
-        let content = Content::with_children(offset, items,
+        let content = Content::with_children(offset, Item::collection(ctx, theme, items, offset),
             Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), reveal_child);
         StackPage(Stack::default(), theme.page(
             ctx, header, content, footer, false, identity, on_event, on_show, on_create,

@@ -116,12 +116,10 @@ impl PageType {
             .map(|build| build(ctx, theme, next.clone(), flow_len)).unwrap_or((None, None, None));
         // Lifecycle-created content must be rebuilt together with its handlers and tasks.
         if on_create.is_some() {return false;}
-        let children = Item::collection(ctx, theme, items.clone(), *offset);
-        let content = Content::with_children(*offset, children,
+        let content = Content::with_children(*offset, Item::collection(ctx, theme, items.clone(), *offset),
             Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), *reveal_child);
-        let end = matches!(bumper, Bumper::Done)
-            || matches!(bumper, Bumper::Default) && next.is_none();
-        page.refresh(ctx, theme, content, header.clone().for_page(is_root, end, flow_len),
+        page.refresh(ctx, theme, content, header.clone().for_page(is_root, matches!(bumper, Bumper::Done)
+            || matches!(bumper, Bumper::Default) && next.is_none(), flow_len),
             bumper.footer(is_root, next, flow_len), events, activation);
         true
     }
@@ -141,12 +139,11 @@ impl PageType {
         let action = |(label, action): (String, Action)| {
             (ActionItem::format_label(&label), action.get())
         };
-        let bumper = if bumper_a.is_some() || bumper_b.is_some() {
-            Bumper::Footer(Footer::home(bumper_a.map(action), bumper_b.map(action)))
-        } else {Bumper::None};
         PageType::Content {
             header: Header::home(title, header.map(|(icon, action)| (icon, action.get()))),
-            items, bumper, offset, lifecycle: None,
+            items, bumper: if bumper_a.is_some() || bumper_b.is_some() {
+                Bumper::Footer(Footer::home(bumper_a.map(action), bumper_b.map(action)))
+            } else {Bumper::None}, offset, lifecycle: None,
             identity: None, reveal_child: None, edge_to_edge: false,
         }
     }
@@ -327,42 +324,19 @@ impl PageType {
 
     pub fn edit_group(room: Instance<ChatRoom>) -> PageType {
         let saved = room.pending().group_details();
-        let photo = FormItem::new("Group photo", Input::avatar_picker(
-            saved.photo, Some((Icons::Edit, AvatarIconStyle::Secondary)),
-        ), Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true));
-        let name = FormItem::text_with_preset(
-            "Group name", &saved.name, None, None,
-            |_: &mut Context, name: String| {
-                if name.trim().is_empty() {FormValidState::Invalid}
-                else if name.trim().chars().count() > 80 {
-                    FormValidState::InvalidWithData("Use 80 characters or fewer.".into())
-                } else {FormValidState::Valid}
-            },
-        );
-        let save = ChatRoom::save_group(room);
         PageType::Edit {
             title: "Edit group".into(), header: None, header_badge: false.into(),
-            items: vec![photo, name], display: vec![], on_save: save,
-        }
-    }
-
-    pub fn leave(room: Instance<ChatRoom>) -> PageType {
-        let details = room.pending().group_details();
-        let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
-        PageType::Content {
-            header: Header::stack("Leave group", None),
-            items: vec![
-                Item::Display(Display::avatar(details.photo, AvatarPurpose::Custom {
-                    icon: Icons::Leave, style: AvatarIconStyle::Danger,
-                })),
-                Item::Display(Display::confirmation_message(&format!(
-                    "Are you sure you want to leave {}?", details.name,
-                ))),
-            ],
-            bumper: Bumper::double("Leave group", Action::leave_group(room, cancelled.clone()),
-                "Cancel", Action::custom(move |_: &mut Context, _: &Theme| cancelled.set(true))),
-            offset: Offset::Center, lifecycle: None,
-            identity: None, reveal_child: None, edge_to_edge: false,
+            items: vec![FormItem::new("Group photo", Input::avatar_picker(
+                saved.photo, Some((Icons::Edit, AvatarIconStyle::Secondary)),
+            ), Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true)), FormItem::text_with_preset(
+                "Group name", &saved.name, None, None,
+                |_: &mut Context, name: String| {
+                    if name.trim().is_empty() {FormValidState::Invalid}
+                    else if name.trim().chars().count() > 80 {
+                        FormValidState::InvalidWithData("Use 80 characters or fewer.".into())
+                    } else {FormValidState::Valid}
+                },
+            )], display: vec![], on_save: ChatRoom::save_group(room),
         }
     }
 
@@ -370,19 +344,19 @@ impl PageType {
         match self {
             PageType::Content { .. } => Box::new(self.build_content(ctx, theme, false, next, flow_len)),
             PageType::Form {items, first, on_submit} => {
-                let title = items.first().map(|item| item.title.as_str()).unwrap_or_default();
                 let content = if let [field] = items.as_slice() {
                     Content::new(Offset::Start,
                         field.input.build(theme, ctx.window.is_mobile, true, Some(*first)),
                         field.validation.clone())
                 } else {
-                    let focused = items.iter().position(|item| matches!(&item.input, Input::Number {..}));
                     let (children, validation) =
                         Form::children(ctx, theme, items.clone(), vec![], *first, None);
-                    Content::with_children(Offset::Start, children, validation, focused)
+                    Content::with_children(Offset::Start, children, validation,
+                        items.iter().position(|item| matches!(&item.input, Input::Number {..})))
                 };
                 Box::new(Form::build_form(
-                    ctx, theme, title, content, next, on_submit.clone(),
+                    ctx, theme, items.first().map(|item| item.title.as_str()).unwrap_or_default(),
+                    content, next, on_submit.clone(),
                 ))
             }
             PageType::Edit { .. } => Box::new(Form::build_edit(self, ctx, theme, false)),
@@ -395,9 +369,8 @@ impl PageType {
         let PageType::Content {
             header, items, offset, bumper, lifecycle, identity, reveal_child, edge_to_edge,
         } = self.clone() else {unreachable!()};
-        let end = matches!(bumper, Bumper::Done)
-            || matches!(bumper, Bumper::Default) && next.is_none();
-        let header = header.for_page(is_root, end, flow_len);
+        let header = header.for_page(is_root, matches!(bumper, Bumper::Done)
+            || matches!(bumper, Bumper::Default) && next.is_none(), flow_len);
         let callbacks = lifecycle.map(|build| build(ctx, theme, next.clone(), flow_len));
         let footer = bumper.footer(is_root, next, flow_len);
         let (on_event, on_show, on_create) = callbacks.unwrap_or((None, None, None));

@@ -54,9 +54,8 @@ impl AvatarInput {
     }
 
     pub fn new(theme: &Theme, id: Uuid, content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Action>) -> AvatarInput {
-        let on_click = action.map(|action| action.get());
         AvatarInput {
-            layout: Stack::default(), avatar: theme.avatar_input(content, flair, on_click), id,
+            layout: Stack::default(), avatar: theme.avatar_input(content, flair, action.map(|action| action.get())), id,
             picked: None, form: None, theme: theme.clone(),
         }
     }
@@ -80,14 +79,13 @@ impl AvatarInput {
             });
             Some(ListItem::avatar(content, &label, "", None, Some(action), false, None))
         }).collect();
-        let upload = Action::custom(move |ctx: &mut Context, _: &Theme| {
-            ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
-                ctx.emit(AvatarEvent::Upload(id));
-            }));
-        });
         Flow::new(vec![Page::Static(Box::new(PageType::display(
             "Profile photo", vec![Display::list(None, items, None)], None,
-            Bumper::custom("Upload photo", upload), Offset::Start,
+            Bumper::custom("Upload photo", Action::custom(move |ctx: &mut Context, _: &Theme| {
+                ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                    ctx.emit(AvatarEvent::Upload(id));
+                }));
+            })), Offset::Start,
         )))])
     }
 }

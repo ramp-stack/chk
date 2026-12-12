@@ -40,16 +40,16 @@ impl SearchSource {
         match self {
             SearchSource::Contacts(watch) => Page::search("Contacts", (watch, ListWatch::<PublicProfile>::default()),
                 move |ctx, _, (profiles, _), query| {
-                    let entries = SearchEntry::contacts(&invitations, ctx, profiles, features.clone());
-                    SearchEntry::filter(&invitations, &entries, &[], true, query, features.clone())
+                    SearchEntry::filter(&invitations,
+                        &SearchEntry::contacts(&invitations, ctx, profiles, features.clone()),
+                        &[], true, query, features.clone())
                 }),
             SearchSource::Messages(watch) => Page::search("Messages", (watch, ListWatch::<PublicProfile>::default()),
                 move |ctx, theme, ((rooms, profiles, reads, _), _), query| {
                     let history = SearchMessage::history(ctx, theme, &rooms, &profiles);
-                    let entries = SearchEntry::messages(
+                    SearchEntry::filter(&invitations, &SearchEntry::messages(
                         &invitations, ctx, theme, rooms, profiles, reads, features.clone(),
-                    );
-                    SearchEntry::filter(&invitations, &entries, &history, false, query, features.clone())
+                    ), &history, false, query, features.clone())
                 }),
         }
     }
@@ -133,13 +133,11 @@ impl SearchEntry {
                 ));
                 if status == MessageRequestStatus::Pending {
                     let name = room.direct_contact(me)?;
-                    let public = PublicProfile::from_name(ctx, name);
-                    let (username, avatar) = public.as_ref().map(|profile| {
+                    let (username, avatar) = PublicProfile::from_name(ctx, name).as_ref().map(|profile| {
                         let profile = profile.pending();
                         (profile.username.clone(), profile.avatar.clone())
                     }).unwrap_or_default();
-                    let timestamp = room.messages(me).last().map_or(0, |message| message.timestamp);
-                    return Some((timestamp, id, SearchEntry {
+                    return Some((room.messages(me).last().map_or(0, |message| message.timestamp), id, SearchEntry {
                         text: format!("message request tap to preview {name} {username}").to_lowercase(),
                         item: ListItem::avatar(avatar, "Message request", "Tap to preview",
                             None, Some(Action::flow(chat)), true, None),
@@ -151,8 +149,7 @@ impl SearchEntry {
                 let avatar = if room.is_group() {
                     room.group_details().photo
                 } else {
-                    let profile = Profile::from_name(ctx, members.first().copied().unwrap_or(me));
-                    profile.pending().visible(ctx).avatar
+                    Profile::from_name(ctx, members.first().copied().unwrap_or(me)).pending().visible(ctx).avatar
                 };
                 let (timestamp, last) = match room.messages(me).last() {
                     Some(last) => (last.timestamp, last.preview(ctx, room.is_group())),
@@ -203,8 +200,7 @@ impl SearchMessage {
             }
             let title = room.name(ctx);
             let avatar = if room.is_group() {room.group_details().photo} else {
-                let name = room.direct_contact(me).unwrap_or(me);
-                Profile::from_name(ctx, name).pending().visible(ctx).avatar
+                Profile::from_name(ctx, room.direct_contact(me).unwrap_or(me)).pending().visible(ctx).avatar
             };
             let instance = Rc::new(instance.clone());
             for message in room.messages(me) {
@@ -231,12 +227,11 @@ impl SearchMessage {
         // Lowercasing can expand a Unicode character, so translate the match
         // back to a character offset before cutting the original text.
         let mut bytes = 0;
-        let index = text.chars().take_while(|character| {
+        let characters = text.chars().collect::<Vec<_>>();
+        let start = text.chars().take_while(|character| {
             bytes += character.to_lowercase().map(char::len_utf8).sum::<usize>();
             bytes <= matched
-        }).count();
-        let characters = text.chars().collect::<Vec<_>>();
-        let start = index.saturating_sub(16);
+        }).count().saturating_sub(16);
         let end = (start + 100).min(characters.len());
         format!("{}{}{}", if start > 0 {"…"} else {""},
             characters[start..end].iter().collect::<String>(),
@@ -245,8 +240,6 @@ impl SearchMessage {
 
     pub fn item(&self, invitations: &ContactInvitations, terms: &[&str], features: Vec<ProfileFeature>) -> ListItem {
         let timestamp = ptsd::utils::Timestamp::from_u64(self.timestamp);
-        let subtitle = format!("{} · {}\n{}",
-            timestamp.date(), timestamp.time(), self.excerpt(terms));
         let room = self.room.clone();
         let id = self.id;
         let invitations = invitations.clone();
@@ -260,11 +253,12 @@ impl SearchMessage {
                 data.messages(me).any(|message| message.id == id)
             };
             if visible {
-                let page = Page::messaging(ctx, &invitations, room.as_ref().clone(), Some(id), features.clone());
-                let mut flow = Flow::new(vec![page]);
-                (flow.build(ctx, theme))(ctx, theme);
+                Flow::new(vec![Page::messaging(
+                    ctx, &invitations, room.as_ref().clone(), Some(id), features.clone(),
+                )]).show(ctx, theme);
             }
         });
-        ListItem::avatar(self.avatar.clone(), &self.title, &subtitle, None, Some(action), false, None)
+        ListItem::avatar(self.avatar.clone(), &self.title, &format!("{} · {}\n{}",
+            timestamp.date(), timestamp.time(), self.excerpt(terms)), None, Some(action), false, None)
     }
 }

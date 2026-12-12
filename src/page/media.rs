@@ -130,9 +130,9 @@ impl OnEvent<CapturePhoto> for CameraCapture {
                     let width = ((source_width as f32 / zoom).round() as u32).max(1);
                     let height = ((source_height as f32 / zoom).round() as u32).max(1);
                     let left = ((source_width - width) / 2) as usize;
-                    let top = ((source_height - height) / 2) as usize;
                     let mut pixels = Vec::with_capacity(width as usize * height as usize);
-                    for row in image.chunks_exact(source_width as usize).skip(top).take(height as usize) {
+                    for row in image.chunks_exact(source_width as usize)
+                        .skip(((source_height - height) / 2) as usize).take(height as usize) {
                         pixels.extend_from_slice(&row[left..left + width as usize]);
                     }
                     Image::new((width, height), pixels)

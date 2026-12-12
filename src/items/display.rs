@@ -169,26 +169,23 @@ impl Display {
                 style: TextStyle::Secondary, align: Align::Center,
             }];
         }
-        let details = data.group_details();
         let active = !data.is_left() && data.is_group() && room.pending().members.contains(&me);
         let items = data.members.iter().map(|name| {
                 let mut profile = Profile::from_name(ctx, *name);
                 let data = profile.pending().visible(ctx);
-                let title = if *name == me {
-                    format!("{} (You)", data.username)
-                } else {data.username.clone()};
                 let flow = Flow::new(vec![Page::profile(invitations, ctx, &mut profile, features.clone())]);
                 ListItem::avatar(
-                    data.avatar.clone(), &title, &data.name(), None,
+                    data.avatar.clone(), &if *name == me {
+                        format!("{} (You)", data.username)
+                    } else {data.username.clone()}, &data.name(), None,
                     Some(Action::flow(flow)), false, None,
                 )
             }).collect();
         let mut display =
-            vec![Display::Avatar { content: details.photo.clone(), purpose: AvatarPurpose::None }];
+            vec![Display::Avatar { content: data.group_details().photo.clone(), purpose: AvatarPurpose::None }];
         if active {
             let invitations = invitations.clone();
             let add_room = room.clone();
-            let leave_room = room.clone();
 
             display.push(Display::DataList {
                 label: "Group members".into(),
@@ -197,20 +194,14 @@ impl Display {
                 actions: Some(vec![
                     ActionItem::new(
                         Action::custom(move |ctx: &mut Context, theme: &Theme| {
-                            let form = Form::add_members(&invitations, ctx, theme, add_room.clone());
-                            (Flow::from_form(form).build(ctx, theme))(ctx, theme);
+                            Flow::from_form(Form::add_members(
+                                &invitations, ctx, theme, add_room.clone(),
+                            )).show(ctx, theme);
                         }),
                         "Add Members", Icons::Add,
                     ),
                     ActionItem::mute(ctx, room.clone()),
-                    ActionItem::new(
-                        Action::deferred_flow(move |_: &mut Context, _: &Theme| {
-                            Flow::new(vec![Page::Static(Box::new(PageType::leave(
-                                leave_room.clone(),
-                            )))])
-                        }),
-                        "Leave Group", Icons::Leave,
-                    ),
+                    ActionItem::leave_group(room.clone()),
                 ]),
             });
         } else {
@@ -364,11 +355,10 @@ impl Display {
                 theme.text_view(instructions, TextSize::Md, TextStyle::Secondary, Align::Center),
             ],
             Display::Avatar { content, purpose } => {
-                let flair = match purpose {
+                vec![theme.avatar_display(content.clone(), match purpose {
                     AvatarPurpose::None => None,
                     AvatarPurpose::Custom { icon, style } => Some((*icon, *style)),
-                };
-                vec![theme.avatar_display(content.clone(), flair)]
+                })]
             }
             Display::Actions { actions, as_icons } if *as_icons => {
                 vec![theme.icon_actions(actions.iter().map(ActionItem::icon_action).collect())]

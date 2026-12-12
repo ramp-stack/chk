@@ -1,6 +1,5 @@
-use ::moderation::contracts::{
-    BanRegistry, ReportKind, ReportSubmission, UserReport,
-};
+pub use ::moderation::{contracts, ModerationConfig};
+use ::moderation::contracts::{BanRegistry, ReportKind, ReportSubmission, UserReport};
 use air::Contract;
 use prism::air::{Air, Id, Instance, Name};
 use prism::service::Service;
@@ -9,19 +8,15 @@ use uuid::Uuid;
 use std::{cell::{Cell, OnceCell}, rc::Rc};
 
 use crate::{
-    Action, ActionItem, Bumper, Context, ContractWatch, Display, Flow, Form, FormComplete,
-    App, FormItem, FormValidState, FormValues, Icons, State,
-    ListItem, Offset, Page, PageType, Review, Selector, Theme,
+    Action, ActionItem, App, Bumper, Context, ContractWatch, Display, Flow, Form, FormComplete,
+    FormItem, FormValidState, FormValues, Icons, ListItem, Offset, Page, PageType,
+    Review, Selector, State, Theme,
 };
 
-pub use ::moderation::contracts;
-pub use ::moderation::ModerationConfig;
 pub mod filtering;
 
 type ModerationFactory = Rc<dyn Fn(&Context) -> Option<Moderation>>;
 
-/// Opt-in reporting, appeals and signed messaging bans for an app's scope.
-/// Reports contain the reporter's explanation, never message content or media.
 #[derive(Clone, Debug)]
 pub struct Moderation {
     air: Air,
@@ -31,10 +26,9 @@ pub struct Moderation {
 impl Moderation {
     pub fn configure<A: App>(ctx: &mut Context) {
         let moderation = OnceCell::new();
-        let initialize: ModerationFactory = Rc::new(move |ctx| {
+        ctx.set_resource::<ModerationFactory>(Rc::new(move |ctx| {
             moderation.get_or_init(|| A::moderation().map(|config| Moderation::new(ctx, config))).clone()
-        });
-        ctx.set_resource(initialize);
+        }));
     }
 
     pub fn get(ctx: &Context) -> Option<Moderation> {
@@ -42,7 +36,9 @@ impl Moderation {
     }
 
     pub fn new(ctx: &Context, config: ModerationConfig) -> Self {
-        if let Some(authority) = config.authority {ctx.air.start::<ModerationDiscovery>((config.id, authority));}
+        if let Some(authority) = config.authority {
+            ctx.air.start::<ModerationDiscovery>((config.id, authority));
+        }
         Moderation {air: ctx.air.clone(), config}
     }
 
@@ -55,114 +51,126 @@ impl Moderation {
         })
     }
 
-    pub fn action(&self, subject: Name, kind: ReportKind, message: bool) -> ActionItem {
-        let config = self.config.clone();
-        let (label, icon) = if kind == ReportKind::Appeal {
-            ("Appeal ban", Icons::Info)
-        } else if message {
-            ("Report", Icons::Report)
-        } else {("Report user", Icons::Report)};
+    pub fn action(&self, subject: Name, kind: ReportKind, label: &str) -> ActionItem {
+        let moderation = self.clone();
         ActionItem::new(Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
-            let Some(authority) = config.authority else {
-                return Flow::new(vec![Page::Static(Box::new(PageType::display(
-                    "Moderation unavailable",
-                    vec![Display::instructions(&format!("{}’s moderation service is not configured in this build. Contact the {} moderation team for help.", config.app_name, config.app_name))],
-                    None, Bumper::Done, Offset::Center,
-                )))]);
-            };
-            Flow::from_form(Moderation::form(ctx, &config, authority, subject, kind))
-        }), label, icon)
+            moderation.flow(ctx, subject, kind)
+        }), label, match kind {ReportKind::Appeal => Icons::Info, ReportKind::User => Icons::Report})
     }
 
-    pub fn form(ctx: &mut Context, config: &ModerationConfig, authority: Name, subject: Name, kind: ReportKind) -> Form {
+    pub fn flow(&self, ctx: &Context, subject: Name, kind: ReportKind) -> Flow {
+        let config = &self.config;
+        let Some(authority) = config.authority else {
+            return Flow::from(Page::from(PageType::display(
+                "Moderation unavailable", vec![Display::instructions(&format!(
+                    "{}’s moderation service is not configured in this build. \
+                     Contact the {} moderation team for help.", config.app_name, config.app_name,
+                ))],
+                None, Bumper::Done, Offset::Center,
+            )));
+        };
         let owner = ctx.air.me();
-        let moderation = config.id;
-        let reasons = ["Spam or scam", "Bullying or harassment", "Hate or threats",
-            "Sexual content", "Graphic violence or gore", "Child safety", "Something else"];
-        let title = if kind == ReportKind::Appeal {"Submit appeal"} else {"Submit report"};
-        let (reason, details) = if kind == ReportKind::Appeal {
-            (
+        let reasons = [
+            "Spam or scam", "Bullying or harassment", "Hate or threats", "Sexual content",
+            "Graphic violence or gore", "Child safety", "Something else",
+        ];
+        let inputs = if kind == ReportKind::Appeal {
+            vec![
                 FormItem::text("Reason", "Briefly describe your appeal (up to 160 characters).", None,
                     |_: &mut Context, value: String| Moderation::validate_text(&value, 160)),
                 FormItem::text("Details", "Explain your appeal (up to 8,000 characters).", None,
                     |_: &mut Context, value: String| Moderation::validate_text(&value, 8000)),
-            )
+            ]
         } else {
-            let rows = reasons.into_iter().map(|reason| {
-                (ListItem::plain(reason, "", None, None, false, None), reason.to_string())
-            }).collect();
-            (
+            vec![
                 FormItem::selection("Why are you reporting this?", Selector::new(
-                    Uuid::new_v4(), "a reason", rows, 1, vec![], false, false,
+                    Uuid::new_v4(), "a reason", reasons.into_iter().map(|reason| {
+                        (ListItem::plain(reason, "", None, None, false, None), reason.to_string())
+                    }).collect(), 1, vec![], false, false,
                 )),
                 FormItem::text("Details (optional)", "Add anything else you’d like us to know.", None,
                     |_: &mut Context, value: String| {
                         if value.trim().is_empty() {FormValidState::Valid}
                         else {Moderation::validate_text(&value, 8000)}
                     }),
-            )
+            ]
         };
-        let inputs = vec![reason, details];
-        let app_name = config.app_name.clone();
-        let review = Review::new(title, move |values: &FormValues| {
-            let reason = if let Some(State::Text(reason)) = values.get(0) {
-                reason.as_str()
-            } else if let Some(State::Selection(selected)) = values.get(0) {
-                selected.first().map(String::as_str).unwrap_or_default()
-            } else {""};
-            let mut display = vec![
-                Display::text(&if kind == ReportKind::Appeal {
-                    format!("Your AirName and appeal details will be sent to the {app_name} moderation team.")
-                } else {
-                    format!("Your AirName, the reported AirName, and your report details will be sent to the {app_name} moderation team.")
-                }),
-                Display::cta("Reason", None, reason, vec![]),
-            ];
-            if let Some(State::Text(details)) = values.get(1) && !details.trim().is_empty() {
-                display.push(Display::cta("Details", None, details.trim(), vec![]));
-            }
-            display
-        });
-        let app_name = config.app_name.clone();
+        let disclosure = match kind {
+            ReportKind::Appeal => format!(
+                "Your AirName and appeal details will be sent to the {} moderation team.",
+                config.app_name,
+            ),
+            ReportKind::User => format!(
+                "Your AirName, the reported AirName, and your report details will be sent \
+                 to the {} moderation team.", config.app_name,
+            ),
+        };
+        let review = Review::new(
+            if kind == ReportKind::Appeal {"Submit appeal"} else {"Submit report"},
+            move |values: &FormValues| {
+                let mut display = vec![
+                    Display::text(&disclosure),
+                    Display::cta(
+                        "Reason", None, Moderation::reason(values, kind).unwrap_or_default(), vec![],
+                    ),
+                ];
+                if let Some(State::Text(details)) = values.get(1) && !details.trim().is_empty() {
+                    display.push(Display::cta("Details", None, details.trim(), vec![]));
+                }
+                display
+            },
+        );
+        let moderation = self.clone();
         let submitted = Rc::new(Cell::new(false));
         let submit = Box::new(move |ctx: &mut Context, values: &FormValues| {
             if submitted.get() {return FormComplete::Continue;}
             if ctx.air.me() != owner {
-                return FormComplete::Error("Your AirName changed. Open a new report before submitting.".into());
+                return FormComplete::Error(
+                    "Your AirName changed. Open a new report before submitting.".into(),
+                );
             }
-            let reason = if kind == ReportKind::Appeal {
-                let Some(State::Text(reason)) = values.get(0) else {return FormComplete::Stay;};
-                reason.trim().to_string()
-            } else {
-                let Some(State::Selection(selected)) = values.get(0) else {return FormComplete::Stay;};
-                let [reason] = selected.as_slice() else {return FormComplete::Stay;};
-                if !reasons.contains(&reason.as_str()) {return FormComplete::Stay;}
-                reason.clone()
-            };
+            let Some(reason) = Moderation::reason(values, kind) else {return FormComplete::Stay;};
+            if kind == ReportKind::User && !reasons.contains(&reason) {return FormComplete::Stay;}
             let Some(State::Text(details)) = values.get(1) else {return FormComplete::Stay;};
             let mut details = details.trim().to_string();
-            if reason.is_empty() || (kind == ReportKind::Appeal && details.is_empty()) {return FormComplete::Stay;}
+            if reason.is_empty() || (kind == ReportKind::Appeal && details.is_empty()) {
+                return FormComplete::Stay;
+            }
             if reason.chars().count() > 160 || details.chars().count() > 8000 {
-                return FormComplete::Error("Please provide a reason and details within the displayed limits.".into());
+                return FormComplete::Error(
+                    "Please provide a reason and details within the displayed limits.".into(),
+                );
             }
             if kind == ReportKind::Appeal && subject != ctx.air.me() {
-                return FormComplete::Error("You can only appeal a restriction on your own AirName.".into());
+                return FormComplete::Error(
+                    "You can only appeal a restriction on your own AirName.".into(),
+                );
             }
             if details.is_empty() {details = "No additional details provided.".into();}
-            let submission = ReportSubmission {
-                moderation, nonce: Id::random(), moderator: authority, subject, kind,
-                reason, details, evidence: Vec::new(),
-            };
-            let report = ctx.air.instances::<UserReport>().create(submission);
+            let report = ctx.air.instances::<UserReport>().create(ReportSubmission {
+                moderation: moderation.config.id, nonce: Id::random(), moderator: authority, subject, kind,
+                reason: reason.to_string(), details, evidence: Vec::new(),
+            });
             submitted.set(true);
             if authority != owner {report.share(authority);}
             if kind == ReportKind::Appeal {
                 FormComplete::Reset(Box::new(|_: &mut Context, _: &Theme| {}))
             } else {
-                FormComplete::Replace(Moderation::status(report, moderation, kind, authority, app_name.clone()))
+                FormComplete::Replace(moderation.status(report))
             }
         });
-        Form::flow(inputs, Some(review), None, submit)
+        Flow::from_form(Form::Flow {
+            inputs, review: Some(review), success: None, on_submit: submit,
+        })
+    }
+
+    pub fn reason(values: &FormValues, kind: ReportKind) -> Option<&str> {
+        if kind == ReportKind::Appeal && let Some(State::Text(reason)) = values.get(0) {
+            return Some(reason.trim());
+        }
+        if kind == ReportKind::User && let Some(State::Selection(reasons)) = values.get(0)
+            && let [reason] = reasons.as_slice() {return Some(reason);}
+        None
     }
 
     pub fn validate_text(value: &str, maximum: usize) -> FormValidState {
@@ -173,20 +181,34 @@ impl Moderation {
         } else {FormValidState::Valid}
     }
 
-    pub fn status(report: Instance<UserReport>, moderation: Id, kind: ReportKind, authority: Name, app_name: String) -> Page {
-        Page::watching(ContractWatch::new(report), move |_: &mut Context, _: &Theme, report: Instance<UserReport>| {
-            let received = report.confirmed()
-                .is_some_and(|report| report.valid(moderation, authority) && report.received);
-            let noun = if kind == ReportKind::Appeal {"Appeal"} else {"Report"};
+    pub fn status(&self, report: Instance<UserReport>) -> Page {
+        let config = self.config.clone();
+        let noun = match report.pending().submission.kind {
+            ReportKind::Appeal => "Appeal", ReportKind::User => "Report",
+        };
+        Page::watching(ContractWatch::new(report), move |
+            _: &mut Context, _: &Theme, report: Instance<UserReport>,
+        | {
+            let received = report.confirmed().is_some_and(|report| {
+                config.authority.is_some_and(|authority| report.valid(config.id, authority))
+                    && report.received
+            });
             let title = format!("{noun} {}", if received {"received"} else {"queued"});
             let (icon, message) = if received {
-                (Icons::Checkmark, format!("The {app_name} moderation team will review your submission."))
+                (Icons::Checkmark, format!(
+                    "The {} moderation team will review your submission.", config.app_name,
+                ))
             } else {
-                (Icons::Send, format!("Your submission is queued for the {app_name} moderation team."))
+                (Icons::Send, format!(
+                    "Your submission is queued for the {} moderation team.", config.app_name,
+                ))
             };
             let mut display = vec![Display::icon(icon), Display::confirmation_message(&message)];
             if !received {
-                display.push(Display::instructions("Delivery requires a connection. This page will update when your submission is received."));
+                display.push(Display::instructions(
+                    "Delivery requires a connection. \
+                     This page will update when your submission is received.",
+                ));
             }
             display.push(Display::cta("Reference", None, &report.id().to_string(), vec![]));
             PageType::display(&title, display, None, Bumper::Done, Offset::Center)
@@ -194,17 +216,15 @@ impl Moderation {
     }
 
     pub fn restriction(ctx: &Context) -> Option<String> {
-        let moderation = Moderation::get(ctx)?;
-        moderation.config.authority?;
-        let registry = moderation.registry()?;
-        let registry = registry.confirmed()?;
-        registry.bans.contains_key(&ctx.air.me()).then(|| "You have been banned".into())
+        Moderation::get(ctx)?.registry()?.confirmed()?.bans.contains_key(&ctx.air.me())
+            .then(|| "You have been banned".into())
     }
 
-    pub fn restriction_page(&self, _: &mut Context) -> Option<Page> {
-        let registry = self.registry()?;
+    pub fn restriction_page(&self) -> Option<Page> {
         let moderation = self.clone();
-        Some(Page::watching(ContractWatch::new(registry), move |ctx: &mut Context, _: &Theme, registry: Instance<BanRegistry>| {
+        Some(Page::watching(ContractWatch::new(self.registry()?), move |
+            ctx: &mut Context, _: &Theme, registry: Instance<BanRegistry>,
+        | {
             let reason = registry.confirmed().and_then(|registry| {
                 registry.bans.get(&ctx.air.me()).map(|ban| ban.reason.clone())
             });
@@ -213,11 +233,17 @@ impl Moderation {
                     Display::icon(Icons::Block),
                     Display::confirmation_message("You have been banned"),
                     Display::cta("Reason", None, &reason, vec![]),
-                    Display::text(&format!("You can still use {}, but you can’t send messages.", moderation.config.app_name)),
+                    Display::text(&format!(
+                        "You can still use {}, but you can’t send messages.",
+                        moderation.config.app_name,
+                    )),
                     Display::cta(
                         "Appeal", None,
-                        &format!("If you think this decision is a mistake, submit an appeal for the {} moderation team to review.", moderation.config.app_name),
-                        vec![moderation.action(ctx.air.me(), ReportKind::Appeal, false)],
+                        &format!(
+                            "If you think this decision is a mistake, submit an appeal for \
+                             the {} moderation team to review.", moderation.config.app_name,
+                        ),
+                        vec![moderation.action(ctx.air.me(), ReportKind::Appeal, "Appeal ban")],
                     ),
                 ]),
                 None => ("Messaging", vec![
@@ -230,11 +256,10 @@ impl Moderation {
         }))
     }
 
-    pub fn report_action(ctx: &mut Context, name: Name) -> Option<ActionItem> {
+    pub fn report_action(ctx: &Context, name: Name) -> Option<ActionItem> {
         let moderation = Moderation::get(ctx)?;
-        (name != ctx.air.me()).then(|| moderation.action(name, ReportKind::User, false))
+        (name != ctx.air.me()).then(|| moderation.action(name, ReportKind::User, "Report user"))
     }
-
 }
 
 struct ModerationDiscovery;
@@ -248,8 +273,8 @@ impl Service for ModerationDiscovery {
                 registry.moderation == moderation && registry.authority == authority
             })
         }) {
-            let client = crate::ContractDelivery::connect().await;
-            crate::ContractDelivery::receive_from::<BanRegistry>(air, client, authority,
+            crate::ContractDelivery::receive_from::<BanRegistry>(
+                air, crate::ContractDelivery::connect().await, authority,
                 BanRegistry::mailbox(moderation), move |location| {
                     location.contract == BanRegistry::id()
                         && location.instance == Id::hash(&(moderation, authority))

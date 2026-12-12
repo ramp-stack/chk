@@ -83,8 +83,7 @@ impl Message {
         let missing = data.is_left() && !data.messages(ctx.air.me()).any(|stored| stored.id == self.id);
         drop(data);
         if !allowed || missing {
-            let target = (!allowed).then_some(self.id);
-            return Page::messaging(ctx, invitations, room, target, features);
+            return Page::messaging(ctx, invitations, room, (!allowed).then_some(self.id), features);
         }
         Page::Static(Box::new(self.page(invitations, ctx, room, pops, receipt, features)))
     }
@@ -92,7 +91,7 @@ impl Message {
     pub fn report_action(&self, ctx: &Context) -> Option<ActionItem> {
         if self.author == ctx.air.me() || matches!(self.body, MessageContent::System(_)) {return None;}
         let moderation = crate::Moderation::get(ctx)?;
-        Some(moderation.action(self.author, crate::moderation::contracts::ReportKind::User, true))
+        Some(moderation.action(self.author, crate::moderation::contracts::ReportKind::User, "Report"))
     }
 
     pub fn open(
@@ -155,14 +154,13 @@ impl Message {
         &self, ctx: &mut Context, status: Option<String>, show_info: bool,
         on_click: impl FnMut(&mut Context, &Theme) + Clone + 'static,
     ) -> MessageView {
-        let display_author = match &self.body {
-            MessageContent::System(notice) => notice.member(),
-            _ => self.author,
-        };
         MessageView {
             id: self.id,
             body: self.body.clone(), timestamp: Timestamp::from_u64(self.timestamp),
-            author: Profile::from_name(ctx, display_author).pending().visible(ctx).to_view(),
+            author: Profile::from_name(ctx, match &self.body {
+                MessageContent::System(notice) => notice.member(),
+                _ => self.author,
+            }).pending().visible(ctx).to_view(),
             status, show_info,
             obscured: false,
             checking: false,
@@ -197,7 +195,6 @@ impl Message {
         &self, invitations: &ContactInvitations, ctx: &Context,
         room: Instance<ChatRoom>, pops: usize, receipt: Option<Pending<Option<Id>>>, features: Vec<ProfileFeature>,
     ) -> PageType {
-        let title = if self.author == ctx.air.me() {"Sent message"} else {"Received message"};
         let message = self.clone();
         let invitations = invitations.clone();
         let lifecycle = Box::new(move |ctx: &mut Context, theme: &Theme, _: Option<NavFn>, _: usize| -> PageCallbacks {
@@ -267,15 +264,11 @@ impl Message {
                                 (0..pops).for_each(|_| ctx.emit(NavigationEvent::Pop));
                             }));
                         });
-                        let confirmation = PageType::display(
-                            "Delete message",
-                            vec![Display::icon(Icons::Delete),
-                                Display::confirmation_message("Are you sure you want to delete this message?")],
-                            None, Bumper::double("Delete", delete, "Cancel", Action::None), Offset::Center,
-                        );
-                        actions.push(ActionItem::new(Action::flow(Flow::new(vec![
-                            Page::Static(Box::new(confirmation)),
-                        ])), "Delete", Icons::Delete));
+                        actions.push(ActionItem::new(Action::flow(Flow::action_target(
+                            ("Delete message", "Are you sure you want to delete this message?"),
+                            Display::icon(Icons::Delete), ("Delete", delete),
+                            ("Cancel", Action::None), None,
+                        )), "Delete", Icons::Delete));
                     }
                     let timestamp = Timestamp::from_u64(current_message.timestamp);
                     if !obscured {
@@ -387,7 +380,9 @@ impl Message {
             (Some(on_event), None, Some(on_create))
         });
         PageType::Content {
-            header: Header::stack(title, None), items: vec![], offset: Offset::Start,
+            header: Header::stack(
+                if self.author == ctx.air.me() {"Sent message"} else {"Received message"}, None,
+            ), items: vec![], offset: Offset::Start,
             bumper: Bumper::None, lifecycle: Some(lifecycle),
             identity: None, reveal_child: None, edge_to_edge: false,
         }

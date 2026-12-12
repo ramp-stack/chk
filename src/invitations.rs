@@ -84,17 +84,15 @@ impl ContractDelivery {
         while instance.confirmed().is_none() {instance.next().await;}
         let mailbox = ContractDelivery::mailbox(token);
         instance.share(mailbox.name());
-        let client = ContractDelivery::connect().await;
         let id = instance.id();
-        ContractDelivery::discover::<C>(client, publisher, mailbox,
+        ContractDelivery::discover::<C>(ContractDelivery::connect().await, publisher, mailbox,
             move |location| Id::hash(location) == id).await;
     }
 
     pub async fn receive_contract<C: Contract>(air: Air, sender: Name, token: Id, id: Id) -> Instance<C> {
         if let Some(instance) = air.instances::<C>().list().remove(&id) {return instance;}
         let delivery = async {
-            let client = ContractDelivery::connect().await;
-            ContractDelivery::receive_from::<C>(air.clone(), client, sender,
+            ContractDelivery::receive_from::<C>(air.clone(), ContractDelivery::connect().await, sender,
                 ContractDelivery::mailbox(token), move |location| Id::hash(location) == id).await
         };
         tokio::select! {
@@ -207,8 +205,7 @@ impl ContractDelivery {
                 let client = client.clone();
                 pending.push(async move {
                     let responses = client.send(request).await;
-                    let response = responses.recv().await.expect("Shared invitation relay transport stopped");
-                    (route, response)
+                    (route, responses.recv().await.expect("Shared invitation relay transport stopped"))
                 });
             }
             let Some((route, response)) = pending.next().await else {return;};
@@ -274,13 +271,11 @@ impl<T: Clone + std::fmt::Debug + 'static> Drawable for InvitationLinks<T> {
                 biased;
                 (_, payload) = received => Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
                     let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
-                    let action = (target.on_open)(ctx, payload);
-                    (action.get())(ctx, &target.theme);
+                    ((target.on_open)(ctx, payload).get())(ctx, &target.theme);
                 }) as ListenCallback,
                 callback = self.inner.as_mut().changed() => {
                     Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                        let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
-                        callback(target.inner.as_mut().as_any_mut(), ctx);
+                        callback(target.downcast_mut::<InvitationLinks<T>>().unwrap().inner.as_mut().as_any_mut(), ctx);
                     }) as ListenCallback
                 }
             }

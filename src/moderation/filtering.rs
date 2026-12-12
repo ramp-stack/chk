@@ -131,8 +131,7 @@ impl LocalFilter {
         let mut progress = self.progress.lock().unwrap();
         progress.retain(|_, handle| handle.upgrade().is_some());
         if let Some(current) = progress.get(key).and_then(MediaProgressWeak::upgrade) {
-            let state = current.snapshot();
-            if !state.failed {return current;}
+            if !current.snapshot().failed {return current;}
         }
         let current = MediaProgress::new();
         progress.insert(key.to_owned(), current.downgrade());
@@ -164,9 +163,8 @@ impl MediaModels {
                 Ok(models) => {
                     // Core ML specializes for this device on its first prediction.
                     // Warm both models on this worker before any real media scan.
-                    let warm = models.sexual.run(&[1, 224, 224, 3], &vec![0.5; 224 * 224 * 3])
-                        .and_then(|_| models.gore.run(&[1, 3, 224, 224], &vec![127.5; 224 * 224 * 3]));
-                    match warm {
+                    match models.sexual.run(&[1, 224, 224, 3], &vec![0.5; 224 * 224 * 3])
+                        .and_then(|_| models.gore.run(&[1, 3, 224, 224], &vec![127.5; 224 * 224 * 3])) {
                         Ok(_) => return Ok(models),
                         Err(error) => eprintln!("Native media checker could not warm up; using CPU: {error}"),
                     }
@@ -184,8 +182,7 @@ impl MediaModels {
         // MobileNet v2 140/224 from GantMan, converted by Fyko. Its five output
         // classes and RGB / 255 preprocessing follow the nsfw reference adapter.
         // Provenance, digest and license notices are in moderation/model-NOTICE.txt.
-        let bytes = Models::sexual_onnx();
-        tract_onnx::onnx().model_for_read(&mut Cursor::new(bytes))
+        tract_onnx::onnx().model_for_read(&mut Cursor::new(Models::sexual_onnx()))
             .and_then(|model| model.with_input_fact(0, f32::fact([1, 224, 224, 3]).into()))
             .and_then(|model| model.into_optimized())
             .and_then(|model| model.into_runnable())
@@ -197,8 +194,7 @@ impl MediaModels {
         // normalization and softmax; input is RGB 0..255, NCHW, not RGB / 255.
         // Concretize its named batch dimension throughout the graph, including
         // intermediate facts, before optimization. We scan one frame at a time.
-        let bytes = Models::gore_onnx();
-        tract_onnx::onnx().model_for_read(&mut Cursor::new(bytes))
+        tract_onnx::onnx().model_for_read(&mut Cursor::new(Models::gore_onnx()))
             .and_then(|model| {
                 let values = SymbolValues::default().with(&model.symbols.sym("batch_size"), 1);
                 model.into_typed()?.concretize_dims(&values)
@@ -211,9 +207,8 @@ impl MediaModels {
     pub fn check_image(&self, image: &Image, budget: &mut ScanBudget) -> Result<bool, String> {
         let (width, height) = image.dimensions;
         MediaModels::dimensions(width, height)?;
-        let image = RgbaImage::from_raw(width, height, image.as_ref().to_vec())
-            .ok_or_else(LocalFilter::unreadable)?;
-        self.check_pixels(&image, budget)
+        self.check_pixels(&RgbaImage::from_raw(width, height, image.as_ref().to_vec())
+            .ok_or_else(LocalFilter::unreadable)?, budget)
     }
 
     pub fn check_pixels(&self, pixels: &RgbaImage, budget: &mut ScanBudget) -> Result<bool, String> {
@@ -253,8 +248,9 @@ impl MediaModels {
                     pixel[channel] as f32 * alpha + background * (1.0 - alpha)
                 },
             );
-            let scores = self.gore.run(&[1, 3, 224, 224], input.as_slice().ok_or_else(LocalFilter::unreadable)?)?;
-            if MediaModels::gore_flag(&scores)? {return Ok(true);}
+            if MediaModels::gore_flag(&self.gore.run(
+                &[1, 3, 224, 224], input.as_slice().ok_or_else(LocalFilter::unreadable)?,
+            )?)? {return Ok(true);}
         }
         budget.next()?;
         Ok(false)
@@ -277,16 +273,14 @@ impl MediaModels {
         match image::guess_format(bytes).map_err(|_| LocalFilter::unreadable())? {
             image::ImageFormat::Gif => return self.check_video(Arc::from(bytes), budget, progress),
             image::ImageFormat::Png => {
-                let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))
-                    .map_err(|_| LocalFilter::unreadable())?;
-                if decoder.is_apng().map_err(|_| LocalFilter::unreadable())? {
+                if image::codecs::png::PngDecoder::new(Cursor::new(bytes))
+                    .map_err(|_| LocalFilter::unreadable())?.is_apng().map_err(|_| LocalFilter::unreadable())? {
                     return Err("This animated sticker's format cannot be fully checked. Choose a still sticker or a GIF.".into());
                 }
             }
             image::ImageFormat::WebP => {
-                let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
-                    .map_err(|_| LocalFilter::unreadable())?;
-                if decoder.has_animation() {
+                if image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+                    .map_err(|_| LocalFilter::unreadable())?.has_animation() {
                     return Err("This animated sticker's format cannot be fully checked. Choose a still sticker or a GIF.".into());
                 }
             }
@@ -345,11 +339,11 @@ impl MediaModel {
         match self {
             MediaModel::Native(model) => model.predict("image", shape, values, "scores"),
             MediaModel::Cpu(model) => {
-                let input = Tensor::from_shape(shape, values).map_err(|_| LocalFilter::unreadable())?;
-                let output = model.run(tvec!(input.into())).map_err(|_| LocalFilter::unreadable())?;
-                let scores = output.first().ok_or_else(LocalFilter::unreadable)?
-                    .to_array_view::<f32>().map_err(|_| LocalFilter::unreadable())?;
-                Ok(scores.iter().copied().collect())
+                let output = model.run(tvec!(Tensor::from_shape(shape, values)
+                    .map_err(|_| LocalFilter::unreadable())?.into()))
+                    .map_err(|_| LocalFilter::unreadable())?;
+                Ok(output.first().ok_or_else(LocalFilter::unreadable)?
+                    .to_array_view::<f32>().map_err(|_| LocalFilter::unreadable())?.iter().copied().collect())
             }
         }
     }
@@ -430,8 +424,7 @@ impl ScanMedia {
         }
         if let Ok(flagged) = &result {
             filter.remember(&key, *flagged);
-            let verdict = if *flagged {"flagged"} else {"clear"};
-            let _ = hardware.set_cache(&key, &Data::Text(verdict.into()));
+            let _ = hardware.set_cache(&key, &Data::Text((if *flagged {"flagged"} else {"clear"}).into()));
         }
         // Errors are retryable; never persist an incomplete scan as clear.
         let mut pending = filter.pending.lock().map_err(|_| LocalFilter::interrupted())?;

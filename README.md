@@ -431,6 +431,22 @@ identities still use `Air::with_identity` without push registration; that suppor
 remains deferred. These paths have been source-reviewed, not runtime-validated
 between devices.
 
+## Confirmation flows
+
+`Flow::action_target` takes the confirmation's `(title, message)`, a `Display`
+for its illustration, labeled confirm and cancel actions, and an optional completion
+`(title, message)`. Callers supply complete sentences; the preset does not infer
+verbs, capitalization, or wording. The illustration can be an avatar or icon.
+
+Block/unblock and mute/unmute include a completion page. Profile switching, message
+deletion, leaving a group, and the media warning use a single confirmation and retain
+their own navigation or asynchronous action handling. `ActionItem::leave_group`
+owns the group-leaving confirmation and its cancellation state.
+
+Completion is presentation, not an asynchronous success check. When provided, the
+preset advances after invoking the action. Operations that must wait before navigating
+keep their completion handling in the action and pass `None` here.
+
 ## Fields and saving
 
 Put `FormItem`s into a vector in their display order. Callbacks read values by the
@@ -734,6 +750,10 @@ typing drawable implementation in CHK.
 Apps opt in through `App::moderation() -> Option<ModerationConfig>`. Construct the
 configuration with `ModerationConfig::new(id, app_name, authority, recipient)`;
 `Moderation::get` uses it on first access. The default is `None`.
+`Moderation::flow(&self, ctx, subject, kind)` builds the report or appeal flow from
+that configuration. `action` adds a caller-supplied button label; message reports,
+profile reports and appeals share the same flow. `status(&self, report)` reads the
+report kind from the report and validates acknowledgement against the configured authority.
 One stable ID replaces the app's scope struct and its separate ban/report/discovery methods.
 Use different IDs for separate apps, even when one team moderates both.
 `ModerationConfig` belongs to the shared `moderation` crate and is re-exported by CHK.

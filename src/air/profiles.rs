@@ -44,8 +44,10 @@ pub struct Profile {
 // older builds whose final field is still a bool.
 impl Serialize for Profile {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let flags = u8::from(self.init) | (u8::from(self.terms_of_service_accepted) << 1);
-        (&self.name, &self.username, &self.notes, &self.avatar, flags).serialize(serializer)
+        (
+            &self.name, &self.username, &self.notes, &self.avatar,
+            u8::from(self.init) | (u8::from(self.terms_of_service_accepted) << 1),
+        ).serialize(serializer)
     }
 }
 
@@ -116,8 +118,7 @@ impl Profile {
                 }
             };
             let profile = Profile::from_name(ctx, name);
-            let profile = profile.pending();
-            let Some(row) = ListItem::recipient(ctx, &theme, &profile) else {
+            let Some(row) = ListItem::recipient(ctx, &theme, &profile.pending()) else {
                 return FormComplete::Continue;
             };
             FormComplete::Reset(Selector::select(selector_id, row, name.to_string()))
@@ -248,11 +249,6 @@ impl Profile {
                 if value.trim().is_empty() {FormValidState::Invalid} else {FormValidState::Valid}
             },
         );
-        let about = FormItem::text_with_preset(
-            "About me", &p.notes, None, None,
-            |_: &mut Context, _: String| FormValidState::Valid,
-        );
-        let items = vec![avatar, username, about];
         let closure = Box::new(move |ctx: &mut Context, objects: &FormValues| {
             let name = profile.pending().name.unwrap();
             if name != ctx.air.me() && PublicProfile::from_name(ctx, name).is_some() {
@@ -287,7 +283,10 @@ impl Profile {
         PageType::Edit {
             title: if is_me {"My profile"} else {"Edit profile"}.into(),
             header, header_badge,
-            items,
+            items: vec![avatar, username, FormItem::text_with_preset(
+                "About me", &p.notes, None, None,
+                |_: &mut Context, _: String| FormValidState::Valid,
+            )],
             display, on_save: closure,
         }
     }

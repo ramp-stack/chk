@@ -7,7 +7,7 @@ use std::{
     pin::Pin, rc::{Rc, Weak},
 };
 
-use crate::{Action, App, Bumper, Display, Flow, Icons, Offset, Page, PageType, Theme, Watcher};
+use crate::{Action, App, Display, Flow, Icons, Theme, Watcher};
 use crate::moderation::filtering::LocalFilter;
 use crate::design_system::{MediaProgress, MediaProgressWeak, MediaState, MessageView, VideoClip};
 use crate::messages::MessageContent;
@@ -40,10 +40,9 @@ pub struct ReceivedMedia {
 impl ReceivedMedia {
     pub fn configure<A: App>(ctx: &mut Context) {
         let media = OnceCell::new();
-        let initialize: ReceivedMediaFactory = Rc::new(move |ctx| {
+        ctx.set_resource::<ReceivedMediaFactory>(Rc::new(move |ctx| {
             media.get_or_init(|| ReceivedMedia::new(A::media_filter(ctx))).subscribe()
-        });
-        ctx.set_resource(initialize);
+        }));
     }
 
     pub fn protect_view(mut view: MessageView, ctx: &mut Context) -> MessageView {
@@ -81,17 +80,14 @@ impl ReceivedMedia {
                         open(ctx, &theme);
                     }));
                 });
-                let warning = PageType::display(
-                    "Media warning",
-                    vec![
-                        Display::icon(Icons::Info),
-                        Display::confirmation_message("This media may contain sensitive content."),
-                        Display::instructions("Only continue if you want to view it."),
-                    ],
-                    None, Bumper::double("View anyway", proceed, "Cancel", Action::None),
-                    Offset::Center,
-                );
-                (Flow::new(vec![Page::Static(Box::new(warning))]).build(ctx, theme))(ctx, theme);
+                Flow::action_target(
+                    ("Media warning", concat!(
+                        "This media may contain sensitive content.\n",
+                        "Only continue if you want to view it.",
+                    )),
+                    Display::icon(Icons::Info), ("View anyway", proceed),
+                    ("Cancel", Action::None), None,
+                ).show(ctx, theme);
             });
         }
         view

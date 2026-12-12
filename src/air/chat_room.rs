@@ -73,8 +73,7 @@ impl MessageRequest {
             Profile::from_name(ctx, contact);
             ctx.emit(ptsd::navigation::NavigationEvent::Pop);
         }) as Box<dyn Callback>;
-        let public = PublicProfile::from_name(ctx, contact);
-        let (avatar, heading) = public.as_ref().map(|profile| {
+        let (avatar, heading) = PublicProfile::from_name(ctx, contact).as_ref().map(|profile| {
             let profile = profile.pending();
             (profile.avatar.clone(), format!("You received a message request from {}", profile.username))
         }).unwrap_or_else(|| (
@@ -155,11 +154,9 @@ impl MessageRequests {
                 }).map(|message| message.author).collect::<HashSet<_>>();
                 if authors.contains(&owner) {known.extend(authors);}
             } else if let Some(contact) = room.direct_contact(owner) {
-                let initiated = room.members.first() == Some(&owner);
-                let replied = room.messages.iter().any(|message| {
+                if room.members.first() == Some(&owner) || room.messages.iter().any(|message| {
                     message.author == owner && !matches!(message.body, MessageContent::System(_))
-                });
-                if initiated || replied {known.insert(contact);}
+                }) {known.insert(contact);}
             }
         }
         MessageRequests {owner, decisions, known}
@@ -466,8 +463,7 @@ impl ChatRoom {
             false => *self.members.iter().find(|p| **p != ctx.air.me()).unwrap(),
         };
 
-        let profile = Profile::from_name(ctx, member);
-        let username = &profile.pending().visible(ctx).username;
+        let username = &Profile::from_name(ctx, member).pending().visible(ctx).username;
 
         match member == ctx.air.me() {
             true => format!("{username} (You)"), false => username.to_string(),
@@ -573,8 +569,9 @@ impl ChatRoom {
         let info_invitations = invitations.clone();
         let info_features = features.clone();
         let info = Some(Box::new(move |ctx: &mut Context, theme: &Theme| {
-            let page = Page::chat_info(&info_invitations, info_room.clone(), info_features.clone());
-            (Flow::new(vec![page]).build(ctx, theme))(ctx, theme);
+            Flow::new(vec![Page::chat_info(
+                &info_invitations, info_room.clone(), info_features.clone(),
+            )]).show(ctx, theme);
         }) as Box<dyn Callback>);
         let title = room_data.name(ctx);
         let avatar = is_group.then(|| room_data.group_details().photo);
@@ -768,8 +765,7 @@ impl ApprovedSend {
                     SendEvent::Photo(photo) => {receipts.send(&mut room, ChatRoomAction::SendPhoto(photo.clone()));}
                     SendEvent::Video(video) => {
                         let members = room.pending().members.clone();
-                        let video = video.share(ctx, &members);
-                        receipts.send(&mut room, ChatRoomAction::SendVideo(video));
+                        receipts.send(&mut room, ChatRoomAction::SendVideo(video.share(ctx, &members)));
                     }
                 }
             }

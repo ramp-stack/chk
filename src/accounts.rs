@@ -62,13 +62,12 @@ impl Accounts {
             }).collect();
             let app = state.app.clone();
             drop(state);
-            let create = Action::flow(Flow::new(vec![Accounts::create_page()]));
-            let link = Action::deferred_flow(move |_: &mut Context, theme: &Theme| {
-                Flow::new(vec![DeviceLink::scan(app.clone(), theme)])
-            });
             PageType::display("Profiles", vec![Display::list(None, items, None)], None,
                 Bumper::Footer(Footer::stack(
-                    Some("Create"), create.get(), Some(("Link".into(), link.get())),
+                    Some("Create"), Action::flow(Flow::new(vec![Accounts::create_page()])).get(),
+                    Some(("Link".into(), Action::deferred_flow(move |_: &mut Context, theme: &Theme| {
+                        Flow::new(vec![DeviceLink::scan(app.clone(), theme)])
+                    }).get())),
                 )), Offset::Start)
         })
     }
@@ -90,16 +89,6 @@ impl Accounts {
     }
 
     pub fn create_page() -> Page {
-        let item = FormItem::enumerator("New Profile", vec![
-            (
-                "Private",
-                "Your profile details stay private. Others can personalize how you appear to them.",
-            ),
-            (
-                "Public",
-                "Anyone can view your profile information. Updates are visible to other people.",
-            ),
-        ]);
         let submit = Box::new(move |_: &mut Context, values: &FormValues| {
             let Some(crate::State::Enumerator(index)) = values.get(0) else {
                 return FormComplete::Stay;
@@ -109,7 +98,16 @@ impl Accounts {
                 move |ctx: &mut Context, _: &Theme| ctx.emit(AccountEvent::Create(visibility)),
             ))
         });
-        Page::from(PageType::form(vec![item], Some(submit)))
+        Page::from(PageType::form(vec![FormItem::enumerator("New Profile", vec![
+            (
+                "Private",
+                "Your profile details stay private. Others can personalize how you appear to them.",
+            ),
+            (
+                "Public",
+                "Anyone can view your profile information. Updates are visible to other people.",
+            ),
+        ])], Some(submit)))
     }
 
     pub fn load(ctx: &Context, app: String) -> Accounts {
@@ -167,12 +165,10 @@ impl<A: App> AccountHost<A> {
         ctx.set_resource(accounts.clone());
         let loading = accounts.linking(ctx).then(|| ctx.air.clone());
         let (inner, theme) = if loading.is_some() {
-            let app = A::new(ctx);
-            let theme = app.theme();
+            let theme = A::new(ctx).theme();
             (DeviceLink::loading_page(&theme).build(ctx, &theme, None, 1), theme)
         } else {
-            let inner = A::new(ctx).build(ctx);
-            (inner, ctx.resource::<Theme>().unwrap())
+            (A::new(ctx).build(ctx), ctx.resource::<Theme>().unwrap())
         };
         AccountHost {inner, accounts, theme, link: None, loading, prepared: None, app: PhantomData}
     }
@@ -282,16 +278,15 @@ impl<A: App> Drawable for AccountHost<A> {
                         return;
                     };
                     target.inner = interface;
-                    let key = format!("{}.linking", target.accounts.0.borrow().key);
-                    ctx.hardware.set_cache(&key, &Data::Text(String::new()))
-                        .expect("Could not save completed profile link");
+                    ctx.hardware.set_cache(
+                        &format!("{}.linking", target.accounts.0.borrow().key), &Data::Text(String::new()),
+                    ).expect("Could not save completed profile link");
                     target.loading = None;
                 }) as ListenCallback;
             }
             let callback = self.inner.as_mut().changed().await;
             Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                let target = target.downcast_mut::<AccountHost<A>>().unwrap();
-                callback(target.inner.as_mut().as_any_mut(), ctx);
+                callback(target.downcast_mut::<AccountHost<A>>().unwrap().inner.as_mut().as_any_mut(), ctx);
             }) as ListenCallback
         })
     }
@@ -325,19 +320,18 @@ impl Account {
                 (profile.username.clone(), profile.avatar.clone())
             }
         };
-        let visibility = match self.visibility {
-            ProfileVisibility::Private => "Private", ProfileVisibility::Public => "Public",
-        };
         let action = (!current).then(|| {
-            let switch = Action::custom(move |ctx: &mut Context, _: &Theme| {
-                ctx.emit(AccountEvent::Switch(index));
-            });
-            Action::flow(Flow::from(Page::from(PageType::display("Switch profile", vec![
+            Action::flow(Flow::action_target(
+                ("Switch profile", &format!("Switch to {label}?")),
                 Display::avatar(avatar.clone(), AvatarPurpose::None),
-                Display::confirmation_message(&format!("Switch to {label}?")),
-            ], None, Bumper::double("Switch", switch, "Cancel", Action::None), Offset::Center))))
+                ("Switch", Action::custom(move |ctx: &mut Context, _: &Theme| {
+                    ctx.emit(AccountEvent::Switch(index));
+                })), ("Cancel", Action::None), None,
+            ))
         });
-        ListItem::avatar(avatar, &label, visibility,
+        ListItem::avatar(avatar, &label, match self.visibility {
+            ProfileVisibility::Private => "Private", ProfileVisibility::Public => "Public",
+        },
             current.then_some("Current"), action, badge, None)
     }
 }
@@ -357,8 +351,9 @@ impl AccountState {
             profiles.push((Some(secret.clone()), *visibility));
         }
         if selected >= profiles.len() {return Err("This profile is unavailable.".into());}
-        let stored = StoredAccounts {profiles, selected};
-        ctx.hardware.set_cache(&self.key, &Data::Text(serde_json::to_string(&stored).unwrap()))?;
+        ctx.hardware.set_cache(&self.key, &Data::Text(
+            serde_json::to_string(&StoredAccounts {profiles, selected}).unwrap(),
+        ))?;
         if let Some((secret, visibility)) = addition {
             let air = self.profiles[0].air.with_identity(secret.clone());
             self.profiles.push(Account {secret: Some(secret), visibility, air});
@@ -370,8 +365,7 @@ impl AccountState {
     pub fn insert(&mut self, ctx: &Context, secret: Secret, visibility: ProfileVisibility) -> Result<(), String> {
         let index = self.profiles.iter().position(|profile| profile.air.me() == secret.name())
             .unwrap_or(self.profiles.len());
-        let addition = (index == self.profiles.len()).then_some((secret, visibility));
-        self.save(ctx, index, addition)
+        self.save(ctx, index, (index == self.profiles.len()).then_some((secret, visibility)))
     }
 
     pub fn import(&mut self, ctx: &Context, secret: Secret, visibility: ProfileVisibility) -> Result<(), String> {
