@@ -1,15 +1,15 @@
 use prism::Context;
-use prism::air::{Metadata, Contract, Id, Name, Instance};
+use prism::air::{Air, Metadata, Contract, Id, Name, Instance};
+use prism::drawable::Drawable;
 use ptsd::layout::Offset;
 use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::closure::FormSubmit;
-use crate::design_system::{AvatarContent, Header, Icons, ProfileView, Theme};
+use crate::design_system::{AvatarContent, AvatarIconStyle, Header, Icons, ProfileView, Theme};
 use crate::form::{FormItem, FormValues};
-use crate::items::{Action, Display, Item};
-use crate::{ActionItem, Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Page, PageType};
+use crate::items::{Action, Display, Input, Item};
+use crate::{ActionItem, Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Number, Page, PageType};
 
 mod public;
 pub use public::{PublicProfile, PublicProfileAction};
@@ -92,6 +92,24 @@ impl Contract for Profile {
 }
 
 impl Profile {
+    pub fn submit_contact(invitations: ContactInvitations, contact: FormItem) -> Box<dyn FormSubmit> {
+        Box::new(move |ctx: &mut Context, values: &FormValues| {
+            let value = values.text(&contact).unwrap_or_default();
+            let name = match invitations.validate_contact(ctx, value, &[], false) {
+                Ok(name) => name,
+                Err(_) => {
+                    let Input::Text {id, ..} = &contact.input else {unreachable!()};
+                    ctx.emit(crate::design_system::TextInputEvent::Changed {
+                        id: *id, value: value.to_owned(),
+                    });
+                    return FormComplete::Stay;
+                }
+            };
+            let mut profile = Profile::from_name(ctx, name);
+            FormComplete::Replace(Page::profile(&invitations, ctx, &mut profile))
+        })
+    }
+
     pub fn create(ctx: &mut Context, name: Name) -> Instance<Profile> {
         let mut profile = ctx.air.instances::<Profile>().create(name);
         profile.send(ProfileAction::SetUsernameInit(Username::generate()));
@@ -104,7 +122,29 @@ impl Profile {
     }
 
     pub fn from_name(ctx: &mut Context, name: Name) -> Instance<Profile> {
-        Profile::try_from_name(ctx, name).unwrap_or_else(|| Profile::create(ctx, name))
+        if name != ctx.air.me() {PublicProfile::from_name(ctx, name);}
+        Profile::for_air(&ctx.air, name)
+    }
+
+    pub fn for_air(air: &Air, name: Name) -> Instance<Profile> {
+        air.instances::<Profile>().list().into_values()
+            .find(|profile| profile.pending().name == Some(name)).unwrap_or_else(|| {
+                let mut profile = air.instances::<Profile>().create(name);
+                profile.send(ProfileAction::SetUsernameInit(Username::generate()));
+                profile
+            })
+    }
+
+    /// Resolve public presentation without overwriting private contact notes or edits.
+    pub fn visible(&self, ctx: &mut Context) -> Profile {
+        let mut profile = self.clone();
+        if let Some(name) = self.name && let Some(public) = PublicProfile::from_name(ctx, name) {
+            let public = public.pending();
+            profile.username = public.username.clone();
+            profile.avatar = public.avatar.clone();
+            profile.notes = public.about.clone();
+        }
+        profile
     }
 
     pub fn try_from_name(ctx: &mut Context, name: Name) -> Option<Instance<Profile>> {
@@ -127,51 +167,84 @@ impl Profile {
         )
     }
 
-    pub fn profile_view(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, profile: Instance<Profile>) -> PageType {
+    pub fn profile_view(
+        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, profile: Instance<Profile>,
+        actions: Option<Vec<Display>>, contact: Option<Vec<Display>>, extra: Vec<Display>,
+    ) -> PageType {
         let name = profile.pending().name.unwrap();
-        let title = profile.pending().username.clone();
+        let title = profile.pending().visible(ctx).username;
         let is_me = name == ctx.air.me();
-        let items = Display::profile(invitations, ctx, theme, profile.clone())
+        let items = Display::profile(invitations, ctx, theme, profile.clone(), actions, contact, extra)
             .into_iter().map(Item::Display).collect();
-        let header = Some((Icons::Edit, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
-            Flow::new(vec![Page::Static(Box::new(Profile::editing(
-                is_me, profile.clone(), ctx.window.is_mobile, None,
-            )))])
-        })));
+        let header = (is_me || PublicProfile::find(&ctx.air, name).is_none()).then(|| {
+            let invitations = invitations.clone();
+            (Icons::Edit, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
+                let mut profile = profile.clone();
+                let page = if PublicProfile::from_name(ctx, name).is_some() {
+                    Page::profile(&invitations, ctx, &mut profile)
+                } else {
+                    Page::from(Profile::editing(is_me, profile, ctx.window.is_mobile, None, None, 0.0.into()))
+                };
+                Flow::new(vec![page])
+            }))
+        });
         PageType::Content {
             header: Header::stack(
                 &title, header.map(|(icon, action)| (icon, action.get())),
             ),
             items, bumper: Bumper::None, offset: Offset::Start,
-            flow_len: 1, next: None, lifecycle: None, identity: None, reveal_child: None,
+            lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
         }
     }
 
-    pub fn editing(is_me: bool, profile: Instance<Profile>, is_mobile: bool, contact_actions: Option<Vec<ActionItem>>) -> PageType {
+    pub fn editing(
+        is_me: bool, profile: Instance<Profile>, is_mobile: bool, display: Option<Vec<Display>>,
+        header: Option<(Icons, Action)>, header_badge: Number,
+    ) -> PageType {
         let p = (*profile.pending()).clone();
         let mut saved = p.clone();
         let mut profile = profile;
-        let closure = Box::new(move |_ctx: &mut Context, objects: &FormValues| {
-            if let Some(result) = objects.text("username") && result != saved.username {
+        let avatar = FormItem::new("Avatar", Input::avatar_picker(
+            p.avatar.clone(), Some((Icons::Edit, AvatarIconStyle::Secondary)),
+        ), Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true));
+        let username = FormItem::text_with_preset(
+            "Username", &p.username, None, None,
+            |_: &mut Context, value: String| {
+                if value.trim().is_empty() {FormValidState::Invalid} else {FormValidState::Valid}
+            },
+        );
+        let about = FormItem::text_with_preset(
+            "About me", &p.notes, None, None,
+            |_: &mut Context, _: String| FormValidState::Valid,
+        );
+        let items = vec![avatar.clone(), username.clone(), about.clone()];
+        let closure = Box::new(move |ctx: &mut Context, objects: &FormValues| {
+            let name = profile.pending().name.unwrap();
+            if name != ctx.air.me() && PublicProfile::from_name(ctx, name).is_some() {
+                return FormComplete::Error(
+                    "Only the profile owner can edit this public profile.".into(),
+                );
+            }
+            if let Some(result) = objects.text(&username) && result != saved.username {
                 profile.send(ProfileAction::ChangeUsername(result.to_string()));
                 saved.username = result.to_string();
             }
-            if let Some(result) = objects.text("about") && result != saved.notes {
+            if let Some(result) = objects.text(&about) && result != saved.notes {
                 profile.send(ProfileAction::ChangeNotes(result.to_string()));
                 saved.notes = result.to_string();
             }
-            if let Some(result) = objects.avatar("avatar") && *result != saved.avatar {
+            if let Some(result) = objects.avatar(&avatar) && *result != saved.avatar {
                 profile.send(ProfileAction::ChangeAvatar(result.clone()));
                 saved.avatar = result.clone();
             }
-            FormComplete::None
+            FormComplete::Continue
         }) as Box<dyn FormSubmit>;
 
         let my_name = p.name.unwrap();
-        let display = if is_me {
+        let display = display.unwrap_or_else(|| if is_me {
             vec![Display::cta(
                 "AirName", None, &my_name.to_string(),
-                contact_actions.unwrap_or_else(|| vec![
+                vec![
                     ActionItem::new_with_active(
                         Action::copy(&my_name.to_string()), "Copy", "Copied", Icons::Copy,
                     ),
@@ -181,35 +254,16 @@ impl Profile {
                             is_mobile,
                         )))])), "Display QR Code", Icons::QrCode,
                     ),
-                ]),
+                ],
             )]
         } else {
             vec![]
-        };
+        });
 
         PageType::Edit {
             title: if is_me {"My profile"} else {"Edit profile"}.into(),
-            header: None,
-            items: vec![
-                FormItem::avatar_with_preset(
-                    "avatar", "Avatar", p.avatar.clone(), Action::PickPhoto,
-                    |_ctx: &mut Context, _: String| FormValidState::Valid,
-                ),
-                FormItem::text_with_preset(
-                    "username", Uuid::new_v4(), "Username", &p.username, None,
-                    |_ctx: &mut Context, value: String| {
-                        if value.trim().is_empty() {
-                            FormValidState::InvalidWithData("Username cannot be empty".to_string())
-                        } else {
-                            FormValidState::Valid
-                        }
-                    },
-                ),
-                FormItem::text_with_preset(
-                    "about", Uuid::new_v4(), "About me", &p.notes, None,
-                    |_ctx: &mut Context, _: String| FormValidState::Valid,
-                ),
-            ],
+            header, header_badge,
+            items,
             display, on_save: closure,
         }
     }

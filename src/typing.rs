@@ -57,39 +57,20 @@ pub struct TypingPanel {
 }
 impl TypingPanel {
     pub fn new(ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>) -> Self {
-        let mut panel = Self {
-            layout: Column::start(12.0), indicators: vec![],
-            watch: ListWatch::default(), expiry: Timer::default(),
-            room, theme: theme.clone(), shown: vec![],
-        };
-        panel.refresh(ctx);
-        panel
+        let mut watch = ListWatch::new(ctx.air.instances::<TypingState>());
+        let (group, shown) = TypingPanel::snapshot(ctx, &room, &mut watch);
+        let indicators = shown.iter()
+            .map(|(_, name)| theme.typing_indicator(group.then_some(name.as_str()))).collect();
+        let expiry = if shown.is_empty() {Timer::default()}
+            else {Timer::new(Duration::from_millis(250))};
+        TypingPanel {
+            layout: Column::start(12.0), indicators, watch, expiry,
+            room, theme: theme.clone(), shown,
+        }
     }
 
     pub fn refresh(&mut self, ctx: &mut Context) {
-        let room = self.room.pending();
-        let me = ctx.air.me();
-        let group = room.is_group();
-        let now = TypingState::now();
-        let mut sent = HashMap::<Name, u64>::new();
-        for message in room.messages(me) {
-            if matches!(message.body, crate::messages::MessageContent::System(_)) {continue;}
-            // AIR message timestamps are nanoseconds; typing timestamps are milliseconds.
-            let timestamp = message.timestamp / 1_000_000;
-            sent.entry(message.author).and_modify(|latest| *latest = (*latest).max(timestamp))
-                .or_insert(timestamp);
-        }
-        let mut shown = self.watch.get(ctx).into_iter().filter_map(|instance| {
-            let state = instance.pending();
-            if state.room != self.room.id() || state.author == me
-                || !room.members.contains(&state.author) || Block::did_i_block(ctx, state.author)
-                || Block::am_i_blocked(ctx, state.author) {return None;}
-            state.is_typing(now, sent.get(&state.author).copied()).then(|| {
-                (state.author, Profile::from_name(ctx, state.author).pending().username.clone())
-            })
-        }).collect::<Vec<_>>();
-        shown.sort_by_key(|(name, _)| *name);
-        shown.dedup_by_key(|(name, _)| *name);
+        let (group, shown) = TypingPanel::snapshot(ctx, &self.room, &mut self.watch);
         if shown != self.shown {
             self.indicators = shown.iter()
                 .map(|(_, name)| self.theme.typing_indicator(group.then_some(name.as_str())))
@@ -98,6 +79,40 @@ impl TypingPanel {
         }
         if self.shown.is_empty() {self.expiry.cancel();}
         else {self.expiry.reset(Duration::from_millis(250));}
+    }
+
+    pub fn snapshot(
+        ctx: &mut Context, room: &Instance<ChatRoom>, watch: &mut ListWatch<TypingState>,
+    ) -> (bool, Vec<(Name, String)>) {
+        let id = room.id();
+        let room = room.pending();
+        let me = ctx.air.me();
+        let group = room.is_group();
+        let now = TypingState::now();
+        let active = watch.get(ctx).into_iter().filter(|instance| {
+            let state = instance.pending();
+            state.room == id && state.author != me && room.members.contains(&state.author)
+                && state.is_typing(now, None) && !Block::did_i_block(ctx, state.author)
+                && !Block::am_i_blocked(ctx, state.author)
+        }).collect::<Vec<_>>();
+        let mut sent = HashMap::<Name, u64>::new();
+        for message in room.messages(me).rev() {
+            if active.iter().all(|instance| sent.contains_key(&instance.pending().author)) {break;}
+            if matches!(message.body, crate::messages::MessageContent::System(_)) {continue;}
+            if active.iter().any(|instance| instance.pending().author == message.author) {
+                // AIR timestamps are nanoseconds; typing timestamps are milliseconds.
+                sent.entry(message.author).or_insert(message.timestamp / 1_000_000);
+            }
+        }
+        let mut shown = active.into_iter().filter_map(|instance| {
+            let state = instance.pending();
+            state.is_typing(now, sent.get(&state.author).copied()).then(|| {
+                (state.author, Profile::from_name(ctx, state.author).pending().visible(ctx).username)
+            })
+        }).collect::<Vec<_>>();
+        shown.sort_by_key(|(name, _)| *name);
+        shown.dedup_by_key(|(name, _)| *name);
+        (group, shown)
     }
 }
 

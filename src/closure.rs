@@ -1,7 +1,7 @@
 use prism::Context;
 use ptsd::Validate;
 
-use std::{rc::Rc, cell::RefCell};
+use std::{rc::Rc, cell::RefCell, future::Future, pin::Pin};
 
 use crate::design_system::{Icons, Theme};
 use crate::Display;
@@ -12,6 +12,15 @@ pub type NavFnInner = Rc<RefCell<dyn FnMut(&mut Context, &Theme)>>;
 pub trait ValidityFn: Validate<String, FormValidState> {}
 impl<V: Validate<String, FormValidState>> ValidityFn for V {}
 dyn_clone::clone_trait_object!(ValidityFn);
+
+impl Validate<String, FormValidState> for Box<dyn ValidityFn> {
+    fn validate(&mut self, ctx: &mut Context, value: String) -> FormValidState {
+        self.as_mut().validate(ctx, value)
+    }
+    fn change(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
+        self.as_mut().change()
+    }
+}
 
 impl std::fmt::Debug for dyn ValidityFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {write!(f, "Validity check...")}

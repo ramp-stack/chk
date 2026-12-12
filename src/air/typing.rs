@@ -25,7 +25,7 @@ impl Contract for TypingState {
     type Result = ();
     fn id() -> Id {Id::hash("CHK.TypingState.v1")}
     fn init(room: Id, metadata: Metadata) -> Self {
-        Self {room, author: metadata.signer, shared_with: vec![], active: false, updated_at: 0}
+        TypingState {room, author: metadata.signer, shared_with: vec![], active: false, updated_at: 0}
     }
     fn apply(&mut self, action: TypingAction, metadata: Metadata) {
         if metadata.signer != self.author {return;}

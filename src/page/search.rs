@@ -1,22 +1,13 @@
 use prism::air::{Id, Instance, Name};
-use prism::events::{DynEvent, ListenCallback};
 use prism::Context;
-use ptsd::layout::Offset;
-use ptsd::navigation::NavigationChanged;
-use uuid::Uuid;
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::Rc};
 
-use crate::design_system::{AvatarContent, Header, PageCallbacks, PageView, TextInputEvent, Theme};
-use crate::items::{Action, Display, Input, Item, ListItem};
+use crate::design_system::{AvatarContent, Theme};
+use crate::items::{Action, Display, ListItem};
 use crate::messages::{ChatRoom, LeftGroup, MessageRequest, MessageRequestStatus, MessageRequests, RoomReadState};
-use crate::profiles::Profile;
-use crate::{Bumper, ContactInvitations, Flow, ListWatch, NavFn, Page, PageType, State, Watcher};
-
-type MessageLists = (
-    Vec<Instance<ChatRoom>>, Vec<Instance<Profile>>, Vec<Instance<RoomReadState>>,
-    Vec<Instance<MessageRequest>>,
-);
+use crate::profiles::{Profile, PublicProfile};
+use crate::{ContactInvitations, Flow, ListWatch, Page};
 
 #[derive(Debug, Clone)]
 pub enum SearchSource {
@@ -41,87 +32,20 @@ impl SearchSource {
             .map(|entry| entry.item).collect()
     }
 
-    pub fn page(self, invitations: &ContactInvitations) -> PageType {
-        let input_id = Uuid::new_v4();
-        let label = self.label().to_lowercase();
-        let input = Item::Input(Input::Text {
-            id: input_id, label: self.label().into(), actions: None, show_label: false,
-            preset: None, placeholder: format!("Search {label}..."),
-        });
+    pub fn page(self, invitations: &ContactInvitations) -> Page {
         let invitations = invitations.clone();
-        let lifecycle = Box::new(move |_: &mut Context, theme: &Theme, _: Option<NavFn>, _: usize| -> PageCallbacks {
-            let source = self.clone();
-            let contacts = matches!(&self, SearchSource::Contacts(_));
-            let entries = Rc::new(RefCell::new((Vec::new(), Vec::new())));
-            let current = entries.clone();
-            let style = theme.clone();
-            let live_invitations = invitations.clone();
-            let on_create: ListenCallback<PageView> = Box::new(move |page, ctx| {
-                let invitations = live_invitations;
-                page.watch(ctx, source, move |ctx, page, (rooms, profiles, reads, _)| {
-                    let mut entries = current.borrow_mut();
-                    *entries = if contacts {
-                        (SearchEntry::contacts(&invitations, ctx, profiles), vec![])
-                    } else {
-                        let history = SearchMessage::history(ctx, &style, &rooms, &profiles);
-                        (SearchEntry::messages(&invitations, ctx, &style, rooms, profiles, reads), history)
-                    };
-                    let query = page.content().children().first()
-                        .and_then(|input| Input::state(&**input));
-                    let query = match &query {Some(State::Text(query)) => query.as_str(), _ => ""};
-                    let results = SearchEntry::filter(
-                        &invitations, &entries.0, &entries.1, contacts, query,
-                    );
-                    let children = page.content_mut().children_mut();
-                    children.truncate(1);
-                    children.extend(results.into_iter().flat_map(|item| item.build(ctx, &style)));
-                });
-            });
-            let event_theme = theme.clone();
-            let mut focus_on_open = true;
-            let mut query = String::new();
-            let invitations = invitations.clone();
-            let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
-                if let Some(TextInputEvent::Changed {id, value} | TextInputEvent::Set {id, value}) =
-                    event.downcast_ref() && *id == input_id && *value != query {
-                    query.clone_from(value);
-                    let entries = entries.borrow();
-                    let results = SearchEntry::filter(
-                        &invitations, &entries.0, &entries.1, contacts, &query,
-                    );
-                    let children = page.content_mut().children_mut();
-                    children.truncate(1);
-                    children.extend(results.into_iter().flat_map(|item| item.build(ctx, &event_theme)));
-                    page.content_mut().children.set_scroll(0.0);
-                }
-                if event.downcast_ref::<NavigationChanged>().is_some() && focus_on_open {
-                    focus_on_open = false;
-                    ctx.emit(TextInputEvent::Focus {id: input_id});
-                }
-                false
-            });
-            (Some(on_event), None, Some(on_create))
-        });
-        PageType::Content {
-            header: Header::stack(&format!("Search {label}"), None), items: vec![input],
-            bumper: Bumper::None, offset: Offset::Start, next: None, flow_len: 1,
-            lifecycle: Some(lifecycle), identity: None, reveal_child: None,
-        }
-    }
-}
-impl Watcher for SearchSource {
-    type Output = MessageLists;
-
-    async fn next(&mut self) -> Option<()> {
         match self {
-            SearchSource::Contacts(watch) => watch.next().await,
-            SearchSource::Messages(watch) => watch.next().await,
-        }
-    }
-    fn get(&mut self, ctx: &mut Context) -> MessageLists {
-        match self {
-            SearchSource::Contacts(watch) => (vec![], watch.get(ctx), vec![], vec![]),
-            SearchSource::Messages(watch) => watch.get(ctx),
+            SearchSource::Contacts(watch) => Page::search("Contacts", (watch, ListWatch::<PublicProfile>::default()),
+                move |ctx, _, (profiles, _), query| {
+                    let entries = SearchEntry::contacts(&invitations, ctx, profiles);
+                    SearchEntry::filter(&invitations, &entries, &[], true, query)
+                }),
+            SearchSource::Messages(watch) => Page::search("Messages", (watch, ListWatch::<PublicProfile>::default()),
+                move |ctx, theme, ((rooms, profiles, reads, _), _), query| {
+                    let history = SearchMessage::history(ctx, theme, &rooms, &profiles);
+                    let entries = SearchEntry::messages(&invitations, ctx, theme, rooms, profiles, reads);
+                    SearchEntry::filter(&invitations, &entries, &history, false, query)
+                }),
         }
     }
 }
@@ -162,7 +86,7 @@ impl SearchEntry {
             let name = instance.pending().name?;
             if name == me {return None;}
             let view = Flow::new(vec![Page::profile(invitations, ctx, &mut instance)]);
-            let profile = instance.pending();
+            let profile = instance.pending().visible(ctx);
             Some((name, SearchEntry {
                 text: format!("{} {}", profile.username, name).to_lowercase(),
                 item: ListItem::avatar(profile.avatar.clone(), &profile.username,
@@ -180,7 +104,7 @@ impl SearchEntry {
         let me = ctx.air.me();
         let requests = MessageRequests::new(&ctx.air, &ctx.hardware);
         let profiles = profiles.into_iter().filter_map(|instance| {
-            let profile = instance.pending();
+            let profile = instance.pending().visible(ctx);
             Some((profile.name?, profile.username.clone()))
         }).collect::<HashMap<Name, String>>();
         let reads = reads.into_iter().filter_map(|instance| {
@@ -189,17 +113,22 @@ impl SearchEntry {
         }).collect::<HashMap<_, _>>();
         let mut entries = rooms.into_iter().filter_map(|instance| {
                 let id = instance.id();
-                let room = LeftGroup::view(ctx, theme, &instance);
+                let room = LeftGroup::view(ctx, &instance);
                 if !room.visible(me) {return None;}
                 let status = requests.status(&room);
                 if status == MessageRequestStatus::Declined {return None;}
                 let chat = Flow::new(vec![Page::messaging(invitations, instance.clone(), None)]);
                 if status == MessageRequestStatus::Pending {
-                    let name = room.direct_contact(me)?.to_string();
+                    let name = room.direct_contact(me)?;
+                    let public = PublicProfile::from_name(ctx, name);
+                    let (username, avatar) = public.as_ref().map(|profile| {
+                        let profile = profile.pending();
+                        (profile.username.clone(), profile.avatar.clone())
+                    }).unwrap_or_default();
                     let timestamp = room.messages(me).last().map_or(0, |message| message.timestamp);
                     return Some((timestamp, id, SearchEntry {
-                        text: format!("message request tap to preview {name}").to_lowercase(),
-                        item: ListItem::avatar(AvatarContent::default(), "Message request", "Tap to preview",
+                        text: format!("message request tap to preview {name} {username}").to_lowercase(),
+                        item: ListItem::avatar(avatar, "Message request", "Tap to preview",
                             None, Some(Action::flow(chat)), true, None),
                     }));
                 }
@@ -210,7 +139,7 @@ impl SearchEntry {
                     room.group_details().photo
                 } else {
                     let profile = Profile::from_name(ctx, members.first().copied().unwrap_or(me));
-                    profile.pending().avatar.clone()
+                    profile.pending().visible(ctx).avatar
                 };
                 let (timestamp, last) = match room.messages(me).last() {
                     Some(last) => (last.timestamp, last.preview(ctx, room.is_group())),
@@ -250,19 +179,19 @@ impl SearchMessage {
         let me = ctx.air.me();
         let requests = MessageRequests::new(&ctx.air, &ctx.hardware);
         let profiles = profiles.iter().filter_map(|instance| {
-            let profile = instance.pending();
+            let profile = instance.pending().visible(ctx);
             Some((profile.name?, profile.username.clone()))
         }).collect::<HashMap<_, _>>();
         let mut entries = Vec::new();
         for instance in rooms {
-            let room = LeftGroup::view(ctx, theme, instance);
+            let room = LeftGroup::view(ctx, instance);
             if !room.visible(me) || requests.status(&room) != MessageRequestStatus::Accepted {
                 continue;
             }
             let title = room.name(ctx);
             let avatar = if room.is_group() {room.group_details().photo} else {
                 let name = room.direct_contact(me).unwrap_or(me);
-                Profile::from_name(ctx, name).pending().avatar.clone()
+                Profile::from_name(ctx, name).pending().visible(ctx).avatar
             };
             let instance = Rc::new(instance.clone());
             for message in room.messages(me) {
@@ -311,7 +240,7 @@ impl SearchMessage {
         let action = Action::custom(move |ctx: &mut Context, theme: &Theme| {
             // A result can become stale between its last refresh and the tap.
             let visible = {
-                let data = LeftGroup::view(ctx, theme, room.as_ref());
+                let data = LeftGroup::view(ctx, room.as_ref());
                 let me = ctx.air.me();
                 if !data.visible(me)
                     || MessageRequests::state(ctx, &data) != MessageRequestStatus::Accepted {return;}

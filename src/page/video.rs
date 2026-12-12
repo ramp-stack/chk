@@ -27,43 +27,88 @@ pub struct VideoPlayback {
     #[skip]
     state: State,
     #[skip]
-    shown: Option<Shown>,
+    shown: Shown,
 }
 
 impl VideoPlayback {
     pub fn new(ctx: &mut Context, theme: &Theme, video: Video) -> Self {
         let token = Uuid::new_v4();
-        let mut playback = Self {
-            layout: Stack::fill(),
-            view: theme.video_poster(&video.poster,
-                Box::new(move |ctx: &mut Context, action: Action| {
-                    ctx.emit(VideoEvent(token, action));
-                })),
-            video: Some(video), theme: theme.clone(), token,
-            state: State::Waiting, shown: None, clips: Some(ctx.air.instances::<VideoClip>()),
+        let action = Box::new(move |ctx: &mut Context, action: Action| {
+            ctx.emit(VideoEvent(token, action));
+        });
+        let loaded = VideoClip::find(ctx, video.clip).map(|bytes| {
+            Media::read(std::io::Cursor::new(bytes)).and_then(|media| {
+                let size = media.video.dimensions().ok_or("Media has no video track")?;
+                ctx.hardware.player(media.player()).map(|player| (player, size))
+            })
+        });
+        let (view, state, shown, clips) = match loaded {
+            Some(Ok((player, size))) => {
+                player.start();
+                let position = player.position();
+                let duration = player.duration().unwrap();
+                let playing = player.error().is_none() && player.is_playing();
+                let badge = if player.error().is_some() {BadgeKind::Unplayable}
+                    else if playing {BadgeKind::None} else {BadgeKind::Play};
+                let shown = Shown {
+                    badge, playing, second: position.as_secs(),
+                    duration: duration.as_secs_f64().round() as u64,
+                };
+                let progress = if duration.is_zero() {0.0} else {
+                    (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
+                };
+                let view = theme.video_player(player.clone(), size, badge, playing,
+                    shown.second, shown.duration, progress, action);
+                (view, State::Ready {player, scrubbing: None}, shown, None)
+            }
+            unavailable => {
+                let (state, badge, clips) = if unavailable.is_some() {
+                    (State::Unplayable, BadgeKind::Unplayable, None)
+                } else {
+                    (State::Waiting, BadgeKind::Loading, Some(ctx.air.instances::<VideoClip>()))
+                };
+                let shown = Shown {
+                    badge, playing: false, second: 0,
+                    duration: (video.duration_ms as f64 / 1000.0).round() as u64,
+                };
+                let view = theme.video_poster(&video.poster, badge, false, 0, shown.duration, 0.0, action);
+                (view, state, shown, clips)
+            }
         };
-        playback.load(ctx);
-        playback.update(None);
-        playback
+        VideoPlayback {
+            layout: Stack::fill(), view,
+            video: Some(video), theme: theme.clone(), token,
+            state, shown, clips,
+        }
     }
 
     /// Reuse the standard controls without encoding or uploading a derived video.
     pub fn from_player(theme: &Theme, player: Player, size: (u32, u32)) -> Self {
         let token = Uuid::new_v4();
-        let mut playback = Self {
+        player.start();
+        let position = player.position();
+        let duration = player.duration().unwrap();
+        let playing = player.error().is_none() && player.is_playing();
+        let badge = if player.error().is_some() {BadgeKind::Unplayable}
+            else if playing {BadgeKind::None} else {BadgeKind::Play};
+        let shown = Shown {
+            badge, playing, second: position.as_secs(),
+            duration: duration.as_secs_f64().round() as u64,
+        };
+        let progress = if duration.is_zero() {0.0} else {
+            (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
+        };
+        VideoPlayback {
             layout: Stack::fill(),
-            view: theme.video_player(player.clone(), size,
+            view: theme.video_player(player.clone(), size, badge, playing,
+                shown.second, shown.duration, progress,
                 Box::new(move |ctx: &mut Context, action: Action| {
                     ctx.emit(VideoEvent(token, action));
                 })),
             video: None, clips: None,
             theme: theme.clone(), token,
-            state: State::Ready {player: player.clone(), scrubbing: None},
-            shown: None,
-        };
-        player.start();
-        playback.update(None);
-        playback
+            state: State::Ready {player, scrubbing: None}, shown,
+        }
     }
 
     pub fn load(&mut self, ctx: &mut Context) {
@@ -119,19 +164,19 @@ impl VideoPlayback {
             badge, playing, second: position.as_secs(),
             duration: duration.as_secs_f64().round() as u64,
         };
-        if self.shown.as_ref().is_none_or(|old| old.badge != shown.badge) {
+        if self.shown.badge != shown.badge {
             self.view.badge(&self.theme, badge);
         }
-        if self.shown.as_ref().is_none_or(|old| old.playing != shown.playing) {
+        if self.shown.playing != shown.playing {
             self.view.playing(&self.theme, playing);
         }
-        if self.shown.as_ref().is_none_or(|old| old.second != shown.second) {
+        if self.shown.second != shown.second {
             self.view.position(&self.theme, shown.second);
         }
-        if self.shown.as_ref().is_none_or(|old| old.duration != shown.duration) {
+        if self.shown.duration != shown.duration {
             self.view.duration(&self.theme, shown.duration);
         }
-        self.shown = Some(shown);
+        self.shown = shown;
     }
 
     pub fn act(&mut self, action: Action) {

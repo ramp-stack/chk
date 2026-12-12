@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use std::{collections::HashSet, ops::Deref, rc::Rc};
 
-use crate::design_system::{MessageContent, Task, Theme};
+use crate::design_system::{MessageContent, Task};
 use crate::messages::ChatRoom;
 
 /// A private device snapshot, separate from the shared group's evolving state.
@@ -79,17 +79,17 @@ impl LeftGroup {
         authors
     }
 
-    pub fn view<'a>(ctx: &Context, theme: &Theme, room: &'a Instance<ChatRoom>) -> RoomView<'a> {
+    pub fn view<'a>(ctx: &Context, room: &'a Instance<ChatRoom>) -> RoomView<'a> {
         let state = room.pending();
         if state.members.contains(&ctx.air.me()) {return RoomView::Live(state);}
-        if let Some(snapshot) = theme.left_group(ctx, room.id()) {
+        if let Some(snapshot) = crate::Messaging::get(ctx).left_group(ctx, room.id()) {
             return RoomView::Left(snapshot);
         }
         RoomView::Live(state)
     }
 
-    fn key(owner: Name, room: Id) -> String {format!("chk.left-group.v1.{owner}.{room}")}
-    fn authors_key(owner: Name, room: Id) -> String {format!("chk.left-group-authors.v1.{owner}.{room}")}
+    pub fn key(owner: Name, room: Id) -> String {format!("chk.left-group.v1.{owner}.{room}")}
+    pub fn authors_key(owner: Name, room: Id) -> String {format!("chk.left-group-authors.v1.{owner}.{room}")}
 }
 
 #[derive(Debug)]

@@ -3,6 +3,7 @@ use air_server::Client;
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use prism::Context;
 use prism::air::{Air, Contract, Id, Instance, Instances, Metadata, Name};
+use prism::drawable::Drawable;
 use prism::service::Service;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -10,11 +11,11 @@ use uuid::Uuid;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::closure::FormSubmit;
-use crate::design_system::{AvatarContent, ProfileView};
+use crate::closure::{FormSubmit, ValidityFn};
+use crate::design_system::{AvatarContent, AvatarIconStyle, Icons, Number, ProfileView};
 use crate::form::{FormItem, FormValues};
-use crate::items::Action;
-use crate::{FormComplete, FormValidState, Invitations, PageType};
+use crate::items::{Action, Input};
+use crate::{Display, FormComplete, FormValidState, PageType};
 use super::Username;
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
@@ -76,13 +77,13 @@ impl Contract for PublicProfile {
 impl PublicProfile {
     pub fn me(ctx: &mut Context) -> Instance<PublicProfile> {
         let profile = PublicProfile::own(&ctx.air);
-        PublicProfile::request(&ctx.air, None);
+        PublicProfileRequest::request(&ctx.air, None);
         profile
     }
 
     pub fn from_name(ctx: &mut Context, name: Name) -> Option<Instance<PublicProfile>> {
         if let Some(profile) = PublicProfile::find(&ctx.air, name) {return Some(profile);}
-        PublicProfile::request(&ctx.air, Some(name));
+        PublicProfileRequest::request(&ctx.air, Some(name));
         None
     }
 
@@ -90,31 +91,58 @@ impl PublicProfile {
         ProfileView {name: self.name, username: self.username.clone(), pfp: self.avatar.clone()}
     }
 
-    pub fn editing(mut profile: Instance<PublicProfile>) -> PageType {
+    pub fn editing(
+        mut profile: Instance<PublicProfile>, mut display: Vec<Display>,
+        username_validation: Option<Box<dyn ValidityFn>>, avatar: Option<(Uuid, Action)>,
+        header: Option<(Icons, Action)>, header_badge: Number,
+    ) -> PageType {
         let initial = profile.pending().clone();
         let mut saved = initial.clone();
+        let (avatar_id, avatar_action) = avatar.unwrap_or_else(|| {
+            let id = Uuid::new_v4();
+            (id, Action::pick_photo(id))
+        });
+        let username_validation = username_validation.unwrap_or_else(|| Box::new(
+            |_: &mut Context, username: String| {
+                if username.trim().is_empty() {
+                    FormValidState::Invalid
+                } else {FormValidState::Valid}
+            },
+        ));
+        let avatar = FormItem::new("Avatar", Input::avatar_with_id(
+            avatar_id, initial.avatar, Some((Icons::Edit, AvatarIconStyle::Secondary)),
+            Some(avatar_action),
+        ), Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true));
+        let username = FormItem::text_with_preset(
+            "Username", &initial.username, None, None, username_validation,
+        );
+        let about = FormItem::text_with_preset(
+            "About me", &initial.about, None, None,
+            |_: &mut Context, _: String| FormValidState::Valid,
+        );
+        let items = vec![avatar.clone(), username.clone(), about.clone()];
         let save = Box::new(move |ctx: &mut Context, values: &FormValues| {
             if profile.pending().name != ctx.air.me() {
                 return FormComplete::Error("Only the profile owner can edit this profile.".into());
             }
-            if values.text("username").is_some_and(|value| value.trim().is_empty()) {
-                return FormComplete::Error("Username cannot be empty".into());
+            if values.text(&username).is_some_and(|value| value.trim().is_empty()) {
+                return FormComplete::Stay;
             }
             let mut updates = Vec::new();
             let mut draft = saved.clone();
-            if let Some(username) = values.text("username") && username.trim() != saved.username {
+            if let Some(username) = values.text(&username) && username.trim() != saved.username {
                 updates.push(profile.send(PublicProfileAction::ChangeUsername(username.into())));
                 draft.username = username.trim().into();
             }
-            if let Some(about) = values.text("about") && about != saved.about {
+            if let Some(about) = values.text(&about) && about != saved.about {
                 updates.push(profile.send(PublicProfileAction::ChangeAbout(about.into())));
                 draft.about = about.into();
             }
-            if let Some(avatar) = values.avatar("avatar") && *avatar != saved.avatar {
+            if let Some(avatar) = values.avatar(&avatar) && *avatar != saved.avatar {
                 updates.push(profile.send(PublicProfileAction::ChangeAvatar(avatar.clone())));
                 draft.avatar = avatar.clone();
             }
-            if updates.is_empty() {return FormComplete::None;}
+            if updates.is_empty() {return FormComplete::Continue;}
             for update in &updates {
                 if let Err(error) = &*update.pending() {return FormComplete::Error(error.clone());}
             }
@@ -123,41 +151,27 @@ impl PublicProfile {
                 for update in updates {
                     if let Err(error) = update.confirmed().await {return FormComplete::Error(error);}
                 }
-                FormComplete::None
+                FormComplete::Continue
             })
         }) as Box<dyn FormSubmit>;
+        display.push(Display::instructions(
+            "This is a public profile. All information can be viewed by anyone.",
+        ));
         PageType::Edit {
-            title: "My profile".into(), header: None,
-            items: vec![
-                FormItem::avatar_with_preset(
-                    "avatar", "Avatar", initial.avatar, Action::PickPhoto,
-                    |_: &mut Context, _: String| FormValidState::Valid,
-                ),
-                FormItem::text_with_preset(
-                    "username", Uuid::new_v4(), "Username", &initial.username, None,
-                    |_: &mut Context, username: String| {
-                        if username.trim().is_empty() {
-                            FormValidState::InvalidWithData("Username cannot be empty".into())
-                        } else {FormValidState::Valid}
-                    },
-                ),
-                FormItem::text_with_preset(
-                    "about", Uuid::new_v4(), "About me", &initial.about, None,
-                    |_: &mut Context, _: String| FormValidState::Valid,
-                ),
-            ],
-            display: Vec::new(), on_save: save,
+            title: "My profile".into(), header, header_badge,
+            items,
+            display, on_save: save,
         }
     }
 
-    fn find(air: &Air, name: Name) -> Option<Instance<PublicProfile>> {
+    pub fn find(air: &Air, name: Name) -> Option<Instance<PublicProfile>> {
         air.instances::<PublicProfile>().list().into_values().find(|profile| {
             let profile = profile.pending();
             profile.name == name && profile.initialized
         })
     }
 
-    fn own(air: &Air) -> Instance<PublicProfile> {
+    pub fn own(air: &Air) -> Instance<PublicProfile> {
         let mut profile = PublicProfile::find(air, air.me())
             .unwrap_or_else(|| air.instances::<PublicProfile>().create(()));
         if !profile.pending().initialized {
@@ -165,8 +179,16 @@ impl PublicProfile {
         }
         profile
     }
+}
 
-    fn request(air: &Air, owner: Option<Name>) {
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
+struct PublicProfileRequest {
+    owner: Option<Name>,
+    requester: Name,
+}
+
+impl PublicProfileRequest {
+    pub fn request(air: &Air, owner: Option<Name>) {
         let requests = air.instances::<PublicProfileRequest>();
         let requested = requests.list().into_values().any(|request| {
             let request = request.pending();
@@ -175,12 +197,6 @@ impl PublicProfile {
         if !requested {requests.create(owner);}
         air.start::<PublicProfiles>(());
     }
-}
-
-#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
-struct PublicProfileRequest {
-    owner: Option<Name>,
-    requester: Name,
 }
 
 impl Contract for PublicProfileRequest {
@@ -209,7 +225,7 @@ impl Service for PublicProfiles {
 
     async fn init(air: Air, _: ()) -> PublicProfiles {
         let requests = air.instances::<PublicProfileRequest>();
-        let client = Invitations::<Name>::connect().await;
+        let client = crate::ContractDelivery::connect().await;
         let mut service = PublicProfiles {
             requests, air, client, pending: FuturesUnordered::new(), requested: HashSet::new(),
         };
@@ -229,7 +245,7 @@ impl Service for PublicProfiles {
 }
 
 impl PublicProfiles {
-    fn mailbox() -> Secret {
+    pub fn mailbox() -> Secret {
         // This identity is deliberately public. It discovers only explicitly shared public profiles.
         serde_json::from_str(concat!(
             "{\"name\":\"021c6dec9cb7762fb0ae6b8fcc920e7fc94c6737e9091030c2eef42d47153ff4b8\",",
@@ -238,7 +254,7 @@ impl PublicProfiles {
         )).unwrap()
     }
 
-    fn request(&mut self, request: &Instance<PublicProfileRequest>) {
+    pub fn request(&mut self, request: &Instance<PublicProfileRequest>) {
         let request = request.pending();
         if request.requester != self.air.me() || !self.requested.insert(request.owner) {return;}
         match request.owner {
@@ -252,7 +268,7 @@ impl PublicProfiles {
         }
     }
 
-    async fn publish(air: Air) {
+    pub async fn publish(air: Air) {
         let mut profile = PublicProfile::own(&air);
         loop {
             if profile.confirmed().is_some_and(|profile| profile.initialized) {
@@ -263,9 +279,9 @@ impl PublicProfiles {
         }
     }
 
-    async fn lookup(air: Air, client: Arc<Client>, owner: Name) {
+    pub async fn lookup(air: Air, client: Arc<Client>, owner: Name) {
         let transfer = async {
-            let mut profile = Invitations::<Name>::receive_from::<PublicProfile>(
+            let mut profile = crate::ContractDelivery::receive_from::<PublicProfile>(
                 air.clone(), client, owner, PublicProfiles::mailbox(),
                 move |location| location.instance == Id::hash(&((), owner)),
             ).await;
@@ -277,7 +293,7 @@ impl PublicProfiles {
         }
     }
 
-    async fn observed(air: &Air, owner: Name) {
+    pub async fn observed(air: &Air, owner: Name) {
         let mut profiles = air.instances::<PublicProfile>();
         loop {
             if let Some(mut profile) = profiles.list().into_values()

@@ -1,7 +1,4 @@
 use ::moderation::models::Models;
-use crate::design_system::Task;
-use crate::design_system::{MediaProgress, MediaProgressWeak};
-use crate::messages::{MessageContent, Photo, Sticker, VideoClip};
 use image::RgbaImage;
 use prism::air::Id;
 use prism::hardware::{Data, Image, Media, Model, ModelLoader};
@@ -12,6 +9,9 @@ use std::{
     collections::{HashMap, HashSet}, fmt, io::Cursor, sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+use crate::design_system::{MediaProgress, MediaProgressWeak, Task};
+use crate::messages::{MessageContent, Photo, Sticker, VideoClip};
 
 type PendingMediaCheck = Shared<BoxFuture<'static, Result<bool, String>>>;
 
@@ -26,31 +26,6 @@ pub struct LocalFilter {
     pending: Arc<Mutex<HashMap<String, PendingMediaCheck>>>,
     progress: Arc<Mutex<HashMap<String, MediaProgressWeak>>>,
     loader: Option<ModelLoader>,
-}
-
-struct MediaModels {
-    sexual: MediaModel,
-    gore: MediaModel,
-}
-
-enum MediaModel {
-    Native(Model),
-    Cpu(Box<TypedRunnableModel<TypedModel>>),
-}
-
-impl MediaModel {
-    fn run(&self, shape: &[usize], values: &[f32]) -> Result<Vec<f32>, String> {
-        match self {
-            Self::Native(model) => model.predict("image", shape, values, "scores"),
-            Self::Cpu(model) => {
-                let input = Tensor::from_shape(shape, values).map_err(|_| LocalFilter::unreadable())?;
-                let output = model.run(tvec!(input.into())).map_err(|_| LocalFilter::unreadable())?;
-                let scores = output.first().ok_or_else(LocalFilter::unreadable)?
-                    .to_array_view::<f32>().map_err(|_| LocalFilter::unreadable())?;
-                Ok(scores.iter().copied().collect())
-            }
-        }
-    }
 }
 
 impl fmt::Debug for LocalFilter {
@@ -77,18 +52,18 @@ impl LocalFilter {
         filter
     }
 
-    fn warm(&self) -> Result<(), String> {
-        let mut stored = self.model.lock().map_err(|_| Self::interrupted())?;
-        if stored.is_none() {*stored = Some(self.load_model()?);}
+    pub fn warm(&self) -> Result<(), String> {
+        let mut stored = self.model.lock().map_err(|_| LocalFilter::interrupted())?;
+        if stored.is_none() {*stored = Some(MediaModels::load(self.loader.as_ref())?);}
         Ok(())
     }
 
     /// Only a positive model result requests a warning. A failed download or
     /// unsupported format is not evidence that an ordinary image is explicit.
     pub fn check_received(
-        &self, ctx: &mut crate::Context, theme: &crate::Theme, body: &MessageContent,
+        &self, ctx: &mut crate::Context, body: &MessageContent,
     ) -> Option<crate::messaging::MediaCheck> {
-        let prepared = self.prepare_received(ctx, theme, body)?;
+        let prepared = self.prepare_received(ctx, body)?;
         Some(Box::pin(async move {
             match prepared.await {
                 crate::messaging::PreparedMediaCheck::Ready(flagged) => flagged,
@@ -99,21 +74,21 @@ impl LocalFilter {
     }
 
     pub fn prepare_received(
-        &self, ctx: &mut crate::Context, theme: &crate::Theme, body: &MessageContent,
+        &self, ctx: &mut crate::Context, body: &MessageContent,
     ) -> Option<crate::messaging::MediaPreparation> {
         if matches!(body, MessageContent::Text(_) | MessageContent::System(_)) {return None;}
         let video_bytes = match body {
             MessageContent::Video(video) => VideoClip::find(ctx, video.clip),
             _ => None,
         };
-        let (filter, theme, body) = (self.clone(), theme.clone(), body.clone());
+        let (filter, gifs, body) = (self.clone(), ptsd::media::Gifs::get(ctx), body.clone());
         let hardware = ctx.hardware.clone();
         Some(Box::pin(async move {
             use crate::messaging::PreparedMediaCheck;
             let prepared = match body {
                 MessageContent::Photo(photo) => ScanMedia::Photo(photo),
                 MessageContent::Sticker(sticker) => ScanMedia::Sticker(sticker),
-                MessageContent::Gif(gif) => match theme.gif_bytes(&gif).await {
+                MessageContent::Gif(gif) => match gifs.bytes(&gif).await {
                     Ok(bytes) => ScanMedia::Gif(bytes),
                     Err(_) => return PreparedMediaCheck::Ready(false),
                 },
@@ -122,7 +97,7 @@ impl LocalFilter {
             };
             // Hash on a worker; only the tiny verdict enters the device cache.
             // No AirName, room, media bytes, or viewing choice is stored here.
-            let Ok((key, prepared)) = filter.identify(prepared).await else {
+            let Ok((key, prepared)) = prepared.identify(&filter).await else {
                 return PreparedMediaCheck::Ready(false);
             };
             if let Some(flagged) = filter.cached(&key, &hardware) {
@@ -142,7 +117,7 @@ impl LocalFilter {
             let progress = prepared.animated().then(|| filter.progress(&key));
             let checking = progress.clone();
             let check = Box::pin(async move {
-                filter.scan_cached(key, prepared, hardware, checking).await.unwrap_or(false)
+                prepared.scan_cached(&filter, key, hardware, checking).await.unwrap_or(false)
             });
             match progress {
                 Some(progress) => PreparedMediaCheck::Progressive {check, progress},
@@ -151,13 +126,7 @@ impl LocalFilter {
         }))
     }
 
-    async fn identify(&self, media: ScanMedia) -> Result<(String, ScanMedia), String> {
-        let filter = self.clone();
-        Task::spawn(move || filter.cache_key(&media).map(|key| (key, media)))
-            .next().await.ok_or_else(Self::interrupted)?
-    }
-
-    fn cached(&self, key: &str, hardware: &prism::hardware::Hardware) -> Option<bool> {
+    pub fn cached(&self, key: &str, hardware: &prism::hardware::Hardware) -> Option<bool> {
         if let Some(flagged) = self.results.lock().ok()?.get(key) {return Some(*flagged);}
         let Some(Data::Text(value)) = hardware.get_cache(key) else {return None;};
         let flagged = match value.as_str() {"clear" => false, "flagged" => true, _ => return None};
@@ -165,7 +134,7 @@ impl LocalFilter {
         Some(flagged)
     }
 
-    fn remember(&self, key: &str, flagged: bool) {
+    pub fn remember(&self, key: &str, flagged: bool) {
         if let Ok(mut results) = self.results.lock() {
             // Disk remains authoritative when an older in-memory entry is evicted.
             if results.len() >= 1_024 {results.clear();}
@@ -173,7 +142,7 @@ impl LocalFilter {
         }
     }
 
-    fn progress(&self, key: &str) -> MediaProgress {
+    pub fn progress(&self, key: &str) -> MediaProgress {
         let mut progress = self.progress.lock().unwrap();
         progress.retain(|_, handle| handle.upgrade().is_some());
         if let Some(current) = progress.get(key).and_then(MediaProgressWeak::upgrade) {
@@ -185,109 +154,24 @@ impl LocalFilter {
         current
     }
 
-    async fn scan_cached(&self, key: String, media: ScanMedia, hardware: prism::hardware::Hardware, progress: Option<MediaProgress>) -> Result<bool, String> {
-        // Recheck after queueing: another view may have
-        // completed this exact content while it was waiting for the scanner.
-        if let Some(flagged) = self.cached(&key, &hardware) {
-            if let Some(progress) = progress {progress.finish(flagged);}
-            return Ok(flagged);
-        }
-        let observing = progress.clone();
-        let shared = {
-            let mut pending = self.pending.lock().map_err(|_| Self::interrupted())?;
-            pending.entry(key.clone()).or_insert_with(|| {
-                let filter = self.clone();
-                let mut task = Task::spawn(move || {
-                    let result = match &progress {
-                        Some(progress) => filter.check_media_progress(vec![media], Some(progress)),
-                        None => filter.check_media(vec![media]),
-                    };
-                    if let Some(progress) = progress {
-                        match &result {Ok(flagged) => progress.finish(*flagged), Err(_) => progress.fail()}
-                    }
-                    result
-                });
-                async move {task.next().await.ok_or_else(Self::interrupted)?}.boxed().shared()
-            }).clone()
-        };
-        let result = shared.clone().await;
-        // A joined worker may belong to a just-failed earlier attempt. Resolve
-        // this observer too instead of leaving its preview pending forever.
-        if let Some(progress) = observing {
-            match &result {Ok(flagged) => progress.finish(*flagged), Err(_) => progress.fail()}
-        }
-        if let Ok(flagged) = &result {
-            self.remember(&key, *flagged);
-            let verdict = if *flagged {"flagged"} else {"clear"};
-            let _ = hardware.set_cache(&key, &Data::Text(verdict.into()));
-        }
-        // Errors are retryable; never persist an incomplete scan as clear.
-        let mut pending = self.pending.lock().map_err(|_| Self::interrupted())?;
-        if pending.get(&key).is_some_and(|check| Shared::ptr_eq(check, &shared)) {
-            pending.remove(&key);
-        }
-        result
+    pub fn unreadable() -> String {
+        "This media could not be fully checked. Try another file or remove it before sending.".into()
     }
 
-    fn cache_key(&self, media: &ScanMedia) -> Result<String, String> {
-        let revision = {
-            let mut revision = self.revision.lock().map_err(|_| Self::interrupted())?;
-            // Change this policy revision when thresholds or preprocessing
-            // change. UI edits and unrelated dependency updates must not erase
-            // completed checks. Model changes invalidate results automatically.
-            *revision.get_or_insert_with(|| Id::hash(&(
-                Models::fingerprints(),
-                "rgb224-triangle-alpha-black-white-media-decoder-sexual-0.60-suggestive-0.85-gore-0.65-v3",
-            )))
-        };
-        Ok(format!("{}.{revision}.{}", self.cache_namespace, media.cache_id()))
+    pub fn interrupted() -> String {
+        "The content check could not finish. Please try again.".into()
     }
+}
 
-    fn check_media(&self, attachments: Vec<ScanMedia>) -> Result<bool, String> {
-        self.check_media_progress(attachments, None)
-    }
+struct MediaModels {
+    sexual: MediaModel,
+    gore: MediaModel,
+}
 
-    fn check_media_progress(&self, attachments: Vec<ScanMedia>, progress: Option<&MediaProgress>) -> Result<bool, String> {
-        let mut stored = self.model.lock().map_err(|_| Self::interrupted())?;
-        if stored.is_none() {*stored = Some(self.load_model()?);}
-        let model = stored.as_ref().ok_or_else(Self::interrupted)?;
-        let mut budget = ScanBudget {started: Instant::now(), frames: 0, bytes: 0, seen: HashSet::new()};
-        for attachment in attachments {
-            budget.next()?;
-            let flagged = match attachment {
-                ScanMedia::Photo(photo) => {
-                    budget.bytes(photo.jpeg().len())?;
-                    Self::check_image(model, &photo.image(), &mut budget)?
-                }
-                ScanMedia::Sticker(sticker) => {
-                    budget.bytes(sticker.bytes().len())?;
-                    Self::check_sticker(model, sticker.bytes(), &sticker.image(), &mut budget, progress)?
-                }
-                ScanMedia::Video {poster, bytes} => {
-                    if Self::check_image(model, &poster.image(), &mut budget)? {return Ok(true);}
-                    if let Some(bytes) = bytes {
-                        budget.bytes(bytes.len())?;
-                        Self::check_video(model, bytes, &mut budget, progress)?
-                    } else {false}
-                }
-                ScanMedia::Gif(bytes) => {
-                    budget.bytes(bytes.len())?;
-                    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
-                        || bytes.get(4..8) == Some(b"ftyp") {
-                        Self::check_video(model, bytes, &mut budget, progress)?
-                    } else {
-                        return Err("This GIF's format cannot be checked. Choose another GIF.".into());
-                    }
-                }
-            };
-            if flagged {return Ok(true);}
-        }
-        budget.next()?;
-        Ok(false)
-    }
 
-    fn load_model(&self) -> Result<MediaModels, String> {
-        if let Some(loader) = &self.loader {
+impl MediaModels {
+    pub fn load(loader: Option<&ModelLoader>) -> Result<MediaModels, String> {
+        if let Some(loader) = loader {
             let native = loader.load("sexual.mlpackage", Models::native_sexual_files())
                 .and_then(|sexual| loader.load("gore.mlpackage", Models::native_gore_files())
                     .map(|gore| MediaModels {sexual: MediaModel::Native(sexual), gore: MediaModel::Native(gore)}));
@@ -306,12 +190,12 @@ impl LocalFilter {
             }
         }
         Ok(MediaModels {
-            sexual: MediaModel::Cpu(Box::new(Self::load_sexual_model()?)),
-            gore: MediaModel::Cpu(Box::new(Self::load_gore_model()?)),
+            sexual: MediaModel::Cpu(Box::new(MediaModels::load_sexual_model()?)),
+            gore: MediaModel::Cpu(Box::new(MediaModels::load_gore_model()?)),
         })
     }
 
-    fn load_sexual_model() -> Result<TypedRunnableModel<TypedModel>, String> {
+    pub fn load_sexual_model() -> Result<TypedRunnableModel<TypedModel>, String> {
         // MobileNet v2 140/224 from GantMan, converted by Fyko. Its five output
         // classes and RGB / 255 preprocessing follow the nsfw reference adapter.
         // Provenance, digest and license notices are in moderation/model-NOTICE.txt.
@@ -323,7 +207,7 @@ impl LocalFilter {
             .map_err(|_| "Media checking is unavailable. Restart the app and try again.".to_string())
     }
 
-    fn load_gore_model() -> Result<TypedRunnableModel<TypedModel>, String> {
+    pub fn load_gore_model() -> Result<TypedRunnableModel<TypedModel>, String> {
         // Pinned SwiftFormer XS safety model. Its ONNX graph includes ImageNet
         // normalization and softmax; input is RGB 0..255, NCHW, not RGB / 255.
         // Concretize its named batch dimension throughout the graph, including
@@ -339,16 +223,16 @@ impl LocalFilter {
             .map_err(|_| "Media checking is unavailable. Restart the app and try again.".to_string())
     }
 
-    fn check_image(model: &MediaModels, image: &Image, budget: &mut ScanBudget) -> Result<bool, String> {
+    pub fn check_image(&self, image: &Image, budget: &mut ScanBudget) -> Result<bool, String> {
         let (width, height) = image.dimensions;
-        Self::dimensions(width, height)?;
+        MediaModels::dimensions(width, height)?;
         let image = RgbaImage::from_raw(width, height, image.as_ref().to_vec())
-            .ok_or_else(Self::unreadable)?;
-        Self::check_pixels(model, &image, budget)
+            .ok_or_else(LocalFilter::unreadable)?;
+        self.check_pixels(&image, budget)
     }
 
-    fn check_pixels(model: &MediaModels, pixels: &RgbaImage, budget: &mut ScanBudget) -> Result<bool, String> {
-        Self::dimensions(pixels.width(), pixels.height())?;
+    pub fn check_pixels(&self, pixels: &RgbaImage, budget: &mut ScanBudget) -> Result<bool, String> {
+        MediaModels::dimensions(pixels.width(), pixels.height())?;
         budget.frame()?;
         let resized = image::imageops::resize(pixels, 224, 224, image::imageops::FilterType::Triangle);
         // Identical model inputs share one verdict within an animation, even
@@ -366,9 +250,9 @@ impl LocalFilter {
                     (pixel[channel] as f32 * alpha + background * (1.0 - alpha)) / 255.0
                 },
             );
-            let scores = model.sexual.run(&[1, 224, 224, 3], input.as_slice().ok_or_else(Self::unreadable)?)?;
+            let scores = self.sexual.run(&[1, 224, 224, 3], input.as_slice().ok_or_else(LocalFilter::unreadable)?)?;
             if scores.len() != 5 || scores.iter().any(|score| !score.is_finite() || !(0.0..=1.0).contains(score)) {
-                return Err(Self::unreadable());
+                return Err(LocalFilter::unreadable());
             }
             // [drawing, hentai, neutral, pornography, sexually suggestive].
             // These are conservative product thresholds, not a claim that the
@@ -384,17 +268,17 @@ impl LocalFilter {
                     pixel[channel] as f32 * alpha + background * (1.0 - alpha)
                 },
             );
-            let scores = model.gore.run(&[1, 3, 224, 224], input.as_slice().ok_or_else(Self::unreadable)?)?;
-            if Self::gore_flag(&scores)? {return Ok(true);}
+            let scores = self.gore.run(&[1, 3, 224, 224], input.as_slice().ok_or_else(LocalFilter::unreadable)?)?;
+            if MediaModels::gore_flag(&scores)? {return Ok(true);}
         }
         budget.next()?;
         Ok(false)
     }
 
-    fn gore_flag(scores: &[f32]) -> Result<bool, String> {
+    pub fn gore_flag(scores: &[f32]) -> Result<bool, String> {
         if scores.len() != 3 || scores.iter().any(|score| !score.is_finite() || !(0.0..=1.0).contains(score))
             || (scores.iter().sum::<f32>() - 1.0).abs() > 0.01 {
-            return Err(Self::unreadable());
+            return Err(LocalFilter::unreadable());
         }
         // [NSFL (gore), NSFW, SFW]. Use only NSFL from this model so adding it
         // does not change the existing sexual-content thresholds. This initial
@@ -402,21 +286,21 @@ impl LocalFilter {
         Ok(scores[0] >= 0.65)
     }
 
-    fn check_sticker(model: &MediaModels, bytes: &[u8], image: &Image, budget: &mut ScanBudget, progress: Option<&MediaProgress>) -> Result<bool, String> {
+    pub fn check_sticker(&self, bytes: &[u8], image: &Image, budget: &mut ScanBudget, progress: Option<&MediaProgress>) -> Result<bool, String> {
         // Imported stickers retain their original bytes. Their cached Image is
         // only the first frame, so never approve an animation from that alone.
-        match image::guess_format(bytes).map_err(|_| Self::unreadable())? {
-            image::ImageFormat::Gif => return Self::check_video(model, Arc::from(bytes), budget, progress),
+        match image::guess_format(bytes).map_err(|_| LocalFilter::unreadable())? {
+            image::ImageFormat::Gif => return self.check_video(Arc::from(bytes), budget, progress),
             image::ImageFormat::Png => {
                 let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))
-                    .map_err(|_| Self::unreadable())?;
-                if decoder.is_apng().map_err(|_| Self::unreadable())? {
+                    .map_err(|_| LocalFilter::unreadable())?;
+                if decoder.is_apng().map_err(|_| LocalFilter::unreadable())? {
                     return Err("This animated sticker's format cannot be fully checked. Choose a still sticker or a GIF.".into());
                 }
             }
             image::ImageFormat::WebP => {
                 let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
-                    .map_err(|_| Self::unreadable())?;
+                    .map_err(|_| LocalFilter::unreadable())?;
                 if decoder.has_animation() {
                     return Err("This animated sticker's format cannot be fully checked. Choose a still sticker or a GIF.".into());
                 }
@@ -424,15 +308,15 @@ impl LocalFilter {
             image::ImageFormat::Jpeg => {},
             _ => return Err("This sticker's format cannot be checked. Choose another sticker.".into()),
         }
-        Self::check_image(model, image, budget)
+        self.check_image(image, budget)
     }
 
-    fn check_video(model: &MediaModels, bytes: Arc<[u8]>, budget: &mut ScanBudget, progress: Option<&MediaProgress>) -> Result<bool, String> {
-        let media = Media::read(Cursor::new(bytes)).map_err(|_| Self::unreadable())?;
-        let (width, height) = media.video.dimensions().ok_or_else(Self::unreadable)?;
-        Self::dimensions(width, height)?;
+    pub fn check_video(&self, bytes: Arc<[u8]>, budget: &mut ScanBudget, progress: Option<&MediaProgress>) -> Result<bool, String> {
+        let media = Media::read(Cursor::new(bytes)).map_err(|_| LocalFilter::unreadable())?;
+        let (width, height) = media.video.dimensions().ok_or_else(LocalFilter::unreadable)?;
+        MediaModels::dimensions(width, height)?;
         let duration = media.video.duration();
-        if duration.is_zero() {return Err(Self::unreadable());}
+        if duration.is_zero() {return Err(LocalFilter::unreadable());}
         if duration > Duration::from_secs(120) {return Err(ScanBudget::too_long());}
         // Playback follows this exact immutable source and its timestamps.
         // The UI only renders frames within the approved prefix.
@@ -443,11 +327,11 @@ impl LocalFilter {
         while position < duration {
             budget.next()?;
             cursor.seek(position);
-            let frame = cursor.video().ok_or_else(Self::unreadable)?;
-            if frame.corrupted || frame.duration.is_zero() {return Err(Self::unreadable());}
-            let end = frame.timestamp.checked_add(frame.duration).ok_or_else(Self::unreadable)?;
-            if end <= position {return Err(Self::unreadable());}
-            if Self::check_image(model, &frame.image, budget)? {return Ok(true);}
+            let frame = cursor.video().ok_or_else(LocalFilter::unreadable)?;
+            if frame.corrupted || frame.duration.is_zero() {return Err(LocalFilter::unreadable());}
+            let end = frame.timestamp.checked_add(frame.duration).ok_or_else(LocalFilter::unreadable)?;
+            if end <= position {return Err(LocalFilter::unreadable());}
+            if self.check_image(&frame.image, budget)? {return Ok(true);}
             position = end;
             if let Some(progress) = progress {progress.approve(end);}
         }
@@ -457,20 +341,32 @@ impl LocalFilter {
         Ok(false)
     }
 
-    fn dimensions(width: u32, height: u32) -> Result<(), String> {
-        if width == 0 || height == 0 {return Err(Self::unreadable());}
+    pub fn dimensions(width: u32, height: u32) -> Result<(), String> {
+        if width == 0 || height == 0 {return Err(LocalFilter::unreadable());}
         if u64::from(width) * u64::from(height) > 20_000_000 {
             return Err("This media is too large to check. Choose a smaller image or video.".into());
         }
         Ok(())
     }
+}
 
-    fn unreadable() -> String {
-        "This media could not be fully checked. Try another file or remove it before sending.".into()
-    }
+enum MediaModel {
+    Native(Model),
+    Cpu(Box<TypedRunnableModel<TypedModel>>),
+}
 
-    fn interrupted() -> String {
-        "The content check could not finish. Please try again.".into()
+impl MediaModel {
+    pub fn run(&self, shape: &[usize], values: &[f32]) -> Result<Vec<f32>, String> {
+        match self {
+            MediaModel::Native(model) => model.predict("image", shape, values, "scores"),
+            MediaModel::Cpu(model) => {
+                let input = Tensor::from_shape(shape, values).map_err(|_| LocalFilter::unreadable())?;
+                let output = model.run(tvec!(input.into())).map_err(|_| LocalFilter::unreadable())?;
+                let scores = output.first().ok_or_else(LocalFilter::unreadable)?
+                    .to_array_view::<f32>().map_err(|_| LocalFilter::unreadable())?;
+                Ok(scores.iter().copied().collect())
+            }
+        }
     }
 }
 
@@ -482,35 +378,134 @@ enum ScanMedia {
 }
 
 impl ScanMedia {
-    fn video(&self) -> Result<prism::hardware::Video, String> {
+    pub fn video(&self) -> Result<prism::hardware::Video, String> {
         let bytes = match self {
-            Self::Gif(bytes) | Self::Video {bytes: Some(bytes), ..} => bytes.clone(),
-            Self::Sticker(sticker) => Arc::from(sticker.bytes()),
+            ScanMedia::Gif(bytes) | ScanMedia::Video {bytes: Some(bytes), ..} => bytes.clone(),
+            ScanMedia::Sticker(sticker) => Arc::from(sticker.bytes()),
             _ => return Err(LocalFilter::unreadable()),
         };
         Media::read(Cursor::new(bytes)).map(|media| media.video).map_err(|_| LocalFilter::unreadable())
     }
 
-    fn animated(&self) -> bool {
+    pub fn animated(&self) -> bool {
         match self {
-            Self::Gif(_) | Self::Video {bytes: Some(_), ..} => true,
-            Self::Sticker(sticker) => sticker.bytes().starts_with(b"GIF87a") || sticker.bytes().starts_with(b"GIF89a"),
+            ScanMedia::Gif(_) | ScanMedia::Video {bytes: Some(_), ..} => true,
+            ScanMedia::Sticker(sticker) => sticker.bytes().starts_with(b"GIF87a") || sticker.bytes().starts_with(b"GIF89a"),
             _ => false,
         }
     }
 
-    fn cache_id(&self) -> Id {
+    pub fn cache_id(&self) -> Id {
         match self {
-            Self::Photo(photo) => Id::hash(&("photo", photo.jpeg())),
-            Self::Sticker(sticker) => Id::hash(&("sticker", sticker.bytes())),
+            ScanMedia::Photo(photo) => Id::hash(&("photo", photo.jpeg())),
+            ScanMedia::Sticker(sticker) => Id::hash(&("sticker", sticker.bytes())),
             // Hash fetched bytes, never the URL: remote GIF content can change.
-            Self::Gif(bytes) => Id::hash(&("gif", bytes.as_ref())),
+            ScanMedia::Gif(bytes) => Id::hash(&("gif", bytes.as_ref())),
             // None is a poster-only check, distinct from every complete clip.
-            Self::Video {poster, bytes} => Id::hash(&("video", poster.jpeg(), bytes.as_deref())),
+            ScanMedia::Video {poster, bytes} => Id::hash(&("video", poster.jpeg(), bytes.as_deref())),
         }
     }
 
+    pub async fn identify(self, filter: &LocalFilter) -> Result<(String, ScanMedia), String> {
+        let filter = filter.clone();
+        Task::spawn(move || self.cache_key(&filter).map(|key| (key, self)))
+            .next().await.ok_or_else(LocalFilter::interrupted)?
+    }
 
+    pub async fn scan_cached(
+        self, filter: &LocalFilter, key: String,
+        hardware: prism::hardware::Hardware, progress: Option<MediaProgress>,
+    ) -> Result<bool, String> {
+        // Recheck after queueing: another view may have
+        // completed this exact content while it was waiting for the scanner.
+        if let Some(flagged) = filter.cached(&key, &hardware) {
+            if let Some(progress) = progress {progress.finish(flagged);}
+            return Ok(flagged);
+        }
+        let observing = progress.clone();
+        let shared = {
+            let mut pending = filter.pending.lock().map_err(|_| LocalFilter::interrupted())?;
+            pending.entry(key.clone()).or_insert_with(|| {
+                let filter = filter.clone();
+                let mut task = Task::spawn(move || {
+                    let result = self.check(&filter, progress.as_ref());
+                    if let Some(progress) = progress {
+                        match &result {Ok(flagged) => progress.finish(*flagged), Err(_) => progress.fail()}
+                    }
+                    result
+                });
+                async move {task.next().await.ok_or_else(LocalFilter::interrupted)?}.boxed().shared()
+            }).clone()
+        };
+        let result = shared.clone().await;
+        // A joined worker may belong to a just-failed earlier attempt. Resolve
+        // this observer too instead of leaving its preview pending forever.
+        if let Some(progress) = observing {
+            match &result {Ok(flagged) => progress.finish(*flagged), Err(_) => progress.fail()}
+        }
+        if let Ok(flagged) = &result {
+            filter.remember(&key, *flagged);
+            let verdict = if *flagged {"flagged"} else {"clear"};
+            let _ = hardware.set_cache(&key, &Data::Text(verdict.into()));
+        }
+        // Errors are retryable; never persist an incomplete scan as clear.
+        let mut pending = filter.pending.lock().map_err(|_| LocalFilter::interrupted())?;
+        if pending.get(&key).is_some_and(|check| Shared::ptr_eq(check, &shared)) {
+            pending.remove(&key);
+        }
+        result
+    }
+
+    pub fn cache_key(&self, filter: &LocalFilter) -> Result<String, String> {
+        let revision = {
+            let mut revision = filter.revision.lock().map_err(|_| LocalFilter::interrupted())?;
+            // Change this policy revision when thresholds or preprocessing
+            // change. UI edits and unrelated dependency updates must not erase
+            // completed checks. Model changes invalidate results automatically.
+            *revision.get_or_insert_with(|| Id::hash(&(
+                Models::fingerprints(),
+                "rgb224-triangle-alpha-black-white-media-decoder-sexual-0.60-suggestive-0.85-gore-0.65-v3",
+            )))
+        };
+        Ok(format!("{}.{revision}.{}", filter.cache_namespace, self.cache_id()))
+    }
+
+    pub fn check(self, filter: &LocalFilter, progress: Option<&MediaProgress>) -> Result<bool, String> {
+        let mut stored = filter.model.lock().map_err(|_| LocalFilter::interrupted())?;
+        if stored.is_none() {*stored = Some(MediaModels::load(filter.loader.as_ref())?);}
+        let model = stored.as_ref().ok_or_else(LocalFilter::interrupted)?;
+        let mut budget = ScanBudget {started: Instant::now(), frames: 0, bytes: 0, seen: HashSet::new()};
+        budget.next()?;
+        let flagged = match self {
+            ScanMedia::Photo(photo) => {
+                budget.bytes(photo.jpeg().len())?;
+                model.check_image(&photo.image(), &mut budget)?
+            }
+            ScanMedia::Sticker(sticker) => {
+                budget.bytes(sticker.bytes().len())?;
+                model.check_sticker(sticker.bytes(), &sticker.image(), &mut budget, progress)?
+            }
+            ScanMedia::Video {poster, bytes} => {
+                if model.check_image(&poster.image(), &mut budget)? {return Ok(true);}
+                if let Some(bytes) = bytes {
+                    budget.bytes(bytes.len())?;
+                    model.check_video(bytes, &mut budget, progress)?
+                } else {false}
+            }
+            ScanMedia::Gif(bytes) => {
+                budget.bytes(bytes.len())?;
+                if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+                    || bytes.get(4..8) == Some(b"ftyp") {
+                    model.check_video(bytes, &mut budget, progress)?
+                } else {
+                    return Err("This GIF's format cannot be checked. Choose another GIF.".into());
+                }
+            }
+        };
+        if flagged {return Ok(true);}
+        budget.next()?;
+        Ok(false)
+    }
 }
 
 struct ScanBudget {
@@ -521,17 +516,17 @@ struct ScanBudget {
 }
 
 impl ScanBudget {
-    fn next(&self) -> Result<(), String> {
-        if self.started.elapsed() > Duration::from_secs(60) {Err(Self::too_long())} else {Ok(())}
+    pub fn next(&self) -> Result<(), String> {
+        if self.started.elapsed() > Duration::from_secs(60) {Err(ScanBudget::too_long())} else {Ok(())}
     }
 
-    fn frame(&mut self) -> Result<(), String> {
+    pub fn frame(&mut self) -> Result<(), String> {
         self.frames += 1;
-        if self.frames > 1_800 {return Err(Self::too_long());}
+        if self.frames > 1_800 {return Err(ScanBudget::too_long());}
         self.next()
     }
 
-    fn bytes(&mut self, bytes: usize) -> Result<(), String> {
+    pub fn bytes(&mut self, bytes: usize) -> Result<(), String> {
         self.bytes = self.bytes.saturating_add(bytes);
         if bytes > 64 * 1024 * 1024 || self.bytes > 128 * 1024 * 1024 {
             return Err("These attachments are too large to check. Send smaller files or fewer attachments.".into());
@@ -539,7 +534,7 @@ impl ScanBudget {
         self.next()
     }
 
-    fn too_long() -> String {
+    pub fn too_long() -> String {
         "This media takes too long to check. Use a shorter clip or remove it before sending.".into()
     }
 }

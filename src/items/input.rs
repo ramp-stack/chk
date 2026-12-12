@@ -3,19 +3,16 @@ use prism::drawable::{Drawable, text::Align};
 use ptsd::layout::Offset;
 use ptsd::utils::ValidationFn;
 use ptsd::Validate;
-use ptsd::selection::{SelectionChange, SelectionEvent, SelectorItem};
 use uuid::Uuid;
 
-use std::{collections::HashSet, future::Future, pin::Pin};
+use std::{future::Future, pin::Pin};
 
 use crate::design_system::{
     AvatarContent, AvatarIconStyle, Callback, Context, Icons, QrCodeFound, TextSize, TextStyle,
     Theme,
 };
-use crate::items::{Action, ActionItem, AvatarInput, ListItem, ValueItem};
-use crate::form::{FormComplete, FormValues};
-use crate::profiles::Profile;
-use crate::closure::{FormSubmit, ValidityFn};
+use crate::items::{Action, ActionItem, AvatarInput, Selector, ValueItem};
+use crate::closure::ValidityFn;
 use crate::{ContactInvitations, Control};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,73 +26,12 @@ pub enum State {
     ScanCode(Option<String>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum NumberVariant {
     Currency,
     Date,
     Time,
     Number,
-}
-
-/// Data for a selectable list. Clones refer to the same input.
-#[derive(Clone, Debug)]
-pub struct Selector {
-    pub id: Uuid,
-    pub label: String,
-    pub items: Vec<(SelectorItem, String)>,
-    pub limit: usize,
-    pub actions: Vec<FormAction>,
-    pub chip_subtitles: bool,
-    pub sort_by_title: bool,
-}
-
-impl PartialEq for Selector {
-    fn eq(&self, other: &Self) -> bool {self.id == other.id}
-}
-
-impl Selector {
-    pub fn new<I: Into<SelectorItem>>(
-        id: Uuid, label: &str, items: Vec<(I, String)>, limit: usize,
-        actions: Vec<FormAction>, chip_subtitles: bool, sort_by_title: bool,
-    ) -> Selector {
-        Selector {
-            id, label: label.into(),
-            items: items.into_iter().map(|(item, key)| (item.into(), key)).collect(),
-            limit, actions, chip_subtitles, sort_by_title,
-        }
-    }
-
-    pub fn contact_submit(
-        selector_id: Uuid, invitations: &ContactInvitations, theme: &Theme,
-        excluded: Vec<Name>, input_id: Uuid,
-    ) -> Box<dyn FormSubmit> {
-        let invitations = invitations.clone();
-        let theme = theme.clone();
-        Box::new(move |ctx: &mut Context, values: &FormValues| {
-            let value = values.text("airname").unwrap_or_default();
-            let name = match invitations.validate_contact(ctx, value, &excluded, true) {
-                Ok(name) => name,
-                Err(_) => {
-                    ctx.emit(crate::design_system::TextInputEvent::Changed {
-                        id: input_id, value: value.to_string(),
-                    });
-                    return FormComplete::Action(Action::None);
-                }
-            };
-            let profile = Profile::from_name(ctx, name);
-            let profile = profile.pending();
-            let Some(row) = ListItem::recipient(ctx, &theme, &profile) else {
-                return FormComplete::None;
-            };
-            FormComplete::Return(Selector::select(selector_id, row, name.to_string()))
-        })
-    }
-
-    /// Add or update a row and select it without deselecting an existing choice.
-    pub fn select(id: Uuid, item: impl Into<SelectorItem>, key: impl Into<String>) -> Box<dyn Callback> {
-        let event = SelectionEvent(id, SelectionChange::Select(item.into(), key.into()));
-        Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(event.clone()))
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,18 +45,18 @@ pub enum Input {
         show_label: bool,
         preset: Option<String>,
     },
-    Currency {instructions: String},
-    Number {instructions: String},
-    Date {instructions: String},
-    Time {instructions: String},
-    Enumerator {items: Vec<ValueItem>},
+    Number {kind: NumberVariant, instructions: String, preset: Option<String>},
+    Enumerator {items: Vec<ValueItem>, index: usize},
     Avatar {
+        id: Uuid,
         content: AvatarContent,
         flair: Option<(Icons, AvatarIconStyle)>,
         action: Option<Action>,
     },
     Selection(Selector),
+    Camera {on_capture: Box<dyn crate::PhotoCaptured>},
     QRCodeScanner {
+        preset: Option<String>,
         instructions: String,
         alt: Option<(String, Icons, Action)>,
         on_find: Box<dyn QrCodeFound>,
@@ -135,53 +71,99 @@ impl Input {
     }
 
     pub fn currency(instructions: &str) -> Self {
-        Input::Currency { instructions: instructions.to_string() }
+        Input::Number {
+            kind: NumberVariant::Currency, instructions: instructions.into(),
+            preset: None,
+        }
     }
 
-    pub fn date(instructions: &str) -> Self {Input::Date { instructions: instructions.to_string() }}
+    pub fn date(instructions: &str) -> Self {
+        Input::Number {
+            kind: NumberVariant::Date, instructions: instructions.into(),
+            preset: None,
+        }
+    }
 
-    pub fn time(instructions: &str) -> Self {Input::Time { instructions: instructions.to_string() }}
+    pub fn time(instructions: &str) -> Self {
+        Input::Number {
+            kind: NumberVariant::Time, instructions: instructions.into(),
+            preset: None,
+        }
+    }
 
     pub fn number(instructions: &str) -> Self {
-        Input::Number { instructions: instructions.to_string() }
+        Input::Number {
+            kind: NumberVariant::Number, instructions: instructions.into(),
+            preset: None,
+        }
     }
 
-    pub fn enumerator(items: Vec<ValueItem>) -> Self {Input::Enumerator { items }}
+    pub fn number_with_preset(kind: NumberVariant, instructions: &str, preset: Option<&str>) -> Self {
+        Input::Number {
+            kind, instructions: instructions.into(), preset: preset.map(str::to_owned),
+        }
+    }
 
-    pub fn text(id: Uuid, label: &str, show_label: bool, preset: Option<String>, actions: Option<Vec<ActionItem>>) -> Self {
-        let text = label.trim();
-        let first_word = text.split_whitespace().next().unwrap_or_default();
-        // Keep acronyms and mixed-case names such as AirName in the placeholder.
-        let mut chars = text.chars();
-        let text = match chars.next() {
-            Some(first) if !first_word.chars().skip(1).any(char::is_uppercase) => {
-                first.to_lowercase().chain(chars).collect()
-            }
-            _ => text.to_string(),
-        };
+    pub fn enumerator(items: Vec<ValueItem>) -> Self {Input::Enumerator {items, index: 0}}
+
+    pub fn enumerator_with_preset(items: Vec<ValueItem>, index: usize) -> Self {
+        assert!(index < items.len(), "Enumerator preset must address an item");
+        Input::Enumerator {items, index}
+    }
+
+    pub fn text(
+        id: Uuid, label: &str, placeholder: Option<&str>, show_label: bool,
+        preset: Option<String>, actions: Option<Vec<ActionItem>>,
+    ) -> Self {
+        let placeholder = placeholder.map(str::to_owned).unwrap_or_else(|| {
+            let text = label.trim();
+            let first_word = text.split_whitespace().next().unwrap_or_default();
+            // Keep acronyms and mixed-case names such as AirName in the placeholder.
+            let mut chars = text.chars();
+            let text = match chars.next() {
+                Some(first) if !first_word.chars().skip(1).any(char::is_uppercase) => {
+                    first.to_lowercase().chain(chars).collect()
+                }
+                _ => text.to_string(),
+            };
+            format!("Enter {text}...")
+        });
         Input::Text {
-            id, label: label.to_string(), placeholder: format!("Enter {text}..."), show_label,
-            preset, actions,
+            id, label: label.to_string(), placeholder, show_label, preset, actions,
         }
     }
 
     pub fn avatar(content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Action>) -> Self {
-        Input::Avatar { content, flair, action }
+        Input::Avatar {id: Uuid::new_v4(), content, flair, action}
+    }
+
+    pub fn avatar_picker(content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>) -> Self {
+        let id = Uuid::new_v4();
+        Input::Avatar {id, content, flair, action: Some(Action::pick_photo(id))}
+    }
+
+    pub fn avatar_with_id(id: Uuid, content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Action>) -> Self {
+        Input::Avatar {id, content, flair, action}
     }
 
     pub fn selection(selector: Selector) -> Self {Input::Selection(selector)}
 
-    pub fn qr_code_scanner(instructions: &str, alt: Option<(String, Icons, Action)>, on_find: Box<dyn QrCodeFound>) -> Self {
-        Input::QRCodeScanner { instructions: instructions.to_string(), alt, on_find }
+    pub fn camera(on_capture: impl crate::PhotoCaptured + 'static) -> Self {
+        Input::Camera {on_capture: Box::new(on_capture)}
     }
 
-    pub fn build(&self, theme: &Theme, is_mobile: bool) -> Vec<Box<dyn Drawable>> {
+    pub fn qr_code_scanner(instructions: &str, alt: Option<(String, Icons, Action)>, on_find: Box<dyn QrCodeFound>) -> Self {
+        Input::QRCodeScanner {preset: None, instructions: instructions.to_string(), alt, on_find}
+    }
+
+    pub fn build(&self, theme: &Theme, is_mobile: bool, focused: bool, field: Option<&FormItem>) -> Vec<Box<dyn Drawable>> {
+        let control = |control| Box::new(Control::field(control, field)) as Box<dyn Drawable>;
         let mut children: Vec<Box<dyn Drawable>> = match self {
             Input::Slider { start, label, description } => {
-                vec![Box::new(theme.slider_input(*start, label.as_deref(), description.as_deref()))]
+                vec![control(theme.slider_input(*start, label.as_deref(), description.as_deref()))]
             }
             Input::Text { id, label, placeholder, actions, show_label, preset } => {
-                let mut children: Vec<Box<dyn Drawable>> = vec![Box::new(theme.text_input(
+                let mut children: Vec<Box<dyn Drawable>> = vec![control(theme.text_input(
                     *id, preset.as_deref(), show_label.then_some(label.as_str()), placeholder,
                 ))];
                 if let Some(actions) = actions.as_ref().filter(|actions| !actions.is_empty()) {
@@ -191,9 +173,9 @@ impl Input {
                 }
                 children
             }
-            Input::Enumerator { items } => vec![
-                Box::new(theme.choice_input(
-                    0,
+            Input::Enumerator { items, index } => vec![
+                control(theme.choice_input(
+                    *index,
                     items.iter().map(|item| {
                             (
                                 item.title.as_str(), item.data.as_str(),
@@ -202,17 +184,19 @@ impl Input {
                         }).collect(),
                 )),
             ],
-            Input::Currency { instructions } => vec![Box::new(theme.currency_input(instructions))],
-            Input::Number { instructions } => vec![Box::new(theme.number_input(instructions))],
-            Input::Date { instructions } => vec![Box::new(theme.date_input(instructions))],
-            Input::Time { instructions } => vec![Box::new(theme.time_input(instructions))],
-            Input::Avatar { content, flair, action } => vec![Box::new(Control::new(
-                AvatarInput::new(theme, content.clone(), *flair, action.clone()),
-            )) as Box<dyn Drawable>],
-            Input::Selection(selector) => vec![Box::new(theme.selection_input(selector.clone()))],
-            Input::QRCodeScanner { instructions, alt, on_find } => {
+            Input::Number {kind, instructions, preset} => vec![control(
+                theme.number_input(*kind, instructions, preset.as_deref(), focused),
+            )],
+            Input::Avatar {id, content, flair, action} => vec![control(Control::new(
+                AvatarInput::new(theme, *id, content.clone(), *flair, action.clone()),
+            ))],
+            Input::Selection(selector) => vec![control(theme.selection_input(selector.clone()))],
+            Input::Camera {on_capture} => vec![Box::new(
+                crate::CameraCapture::new(theme, on_capture.clone()),
+            )],
+            Input::QRCodeScanner { preset, instructions, alt, on_find } => {
                 let mut children: Vec<Box<dyn Drawable>> = vec![
-                    Box::new(theme.scanner_input(on_find.clone())),
+                    control(theme.scanner_input(preset.clone(), on_find.clone())),
                     theme.text_view(
                         instructions, TextSize::Md, TextStyle::Secondary, Align::Center,
                     ),
@@ -229,15 +213,7 @@ impl Input {
                 children
             }
         };
-        if is_mobile
-            && matches!(
-                self,
-                Input::Currency { .. }
-                    | Input::Number { .. }
-                    | Input::Date { .. }
-                    | Input::Time { .. }
-            )
-        {children.push(theme.keypad());}
+        if is_mobile && matches!(self, Input::Number {..}) {children.push(theme.keypad());}
         children
     }
 
@@ -247,12 +223,22 @@ impl Input {
             | Input::Text { .. }
             | Input::Number { .. }
             | Input::Enumerator { .. }
-            | Input::Currency { .. }
-            | Input::Date { .. }
-            | Input::Time { .. }
             | Input::Avatar { .. }
             | Input::Selection(..) => Offset::Start,
-            Input::QRCodeScanner { .. } => Offset::Center,
+            Input::QRCodeScanner { .. } | Input::Camera { .. } => Offset::Center,
+        }
+    }
+
+    pub fn restore(&mut self, state: &State) {
+        match (self, state) {
+            (Input::Slider {start, ..}, State::Slider(value)) => *start = *value,
+            (Input::Text {preset, ..}, State::Text(value))
+            | (Input::Number {preset, ..}, State::Number(value)) => *preset = Some(value.clone()),
+            (Input::Enumerator {index, ..}, State::Enumerator(value)) => *index = *value,
+            (Input::Avatar {content, ..}, State::Avatar(value)) => *content = value.clone(),
+            (Input::Selection(selector), State::Selection(value)) => selector.selected = value.clone(),
+            (Input::QRCodeScanner {preset, ..}, State::ScanCode(value)) => *preset = value.clone(),
+            _ => panic!("Saved form state must match its input"),
         }
     }
 
@@ -315,14 +301,24 @@ impl FormAction {
 }
 #[derive(Debug, Clone)]
 pub struct FormItem {
-    pub id: String,
+    identity: Uuid,
     pub title: String,
     pub input: Input,
     pub validation: Box<dyn ValidationFn>,
 }
 
+impl PartialEq for FormItem {
+    fn eq(&self, other: &Self) -> bool {self.identity == other.identity}
+}
+impl Eq for FormItem {}
+
 impl FormItem {
-    pub fn contact(invitations: &ContactInvitations, excluded: Vec<Name>, allow_self: bool, input_id: Uuid) -> Self {
+    pub fn new(title: &str, input: Input, validation: Box<dyn ValidationFn>) -> Self {
+        FormItem {identity: Uuid::new_v4(), title: title.into(), input, validation}
+    }
+
+    pub fn contact(invitations: &ContactInvitations, excluded: Vec<Name>, allow_self: bool) -> Self {
+        let input_id = Uuid::new_v4();
         let invitations = invitations.clone();
         let valid = Box::new(move |ctx: &mut Context, value: String| {
             if value.trim().is_empty() {return FormValidState::Invalid;}
@@ -335,49 +331,40 @@ impl FormItem {
             FormAction::Paste, FormAction::ScanQRCode("Scan an AirName QR code".into()),
         ].into_iter().map(|action| action.get(input_id)).collect();
         FormItem {
-            id: "airname".into(), title: "New contact".into(),
-            input: Input::text(input_id, "AirName", false, None, Some(actions)),
+            identity: input_id, title: "New contact".into(),
+            input: Input::text(input_id, "AirName", None, false, None, Some(actions)),
             validation: Box::new(InputValidation(valid)),
         }
     }
 
-    pub fn ids(items: &[Self]) -> Vec<String> {
-        let mut seen = HashSet::new();
-        items.iter().map(|item| {
-            assert!(
-                !item.id.trim().is_empty() && seen.insert(item.id.clone()),
-                "Empty or duplicate form field ID: {}", item.id,
-            );
-            item.id.clone()
-        }).collect()
-    }
-
-    pub fn text(id: &str, input_id: Uuid, title: &str, request: &str, actions: Option<Vec<FormAction>>, valid: impl ValidityFn + 'static) -> Self {
+    pub fn text(title: &str, request: &str, actions: Option<Vec<FormAction>>, valid: impl ValidityFn + 'static) -> Self {
+        let input_id = Uuid::new_v4();
         let actions = actions.map(|actions| {
             actions.into_iter().map(|action| action.get(input_id)).collect()
         });
         FormItem {
-            id: id.into(), title: title.into(),
-            input: Input::text(input_id, request, false, None, actions),
+            identity: input_id, title: title.into(),
+            input: Input::text(input_id, request, None, false, None, actions),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
 
     pub fn text_with_preset(
-        id: &str, input_id: Uuid, title: &str, preset: &str,
+        title: &str, preset: &str, placeholder: Option<&str>,
         actions: Option<Vec<FormAction>>, valid: impl ValidityFn + 'static,
     ) -> Self {
+        let input_id = Uuid::new_v4();
         let actions = actions.map(|actions| {
             actions.into_iter().map(|action| action.get(input_id)).collect()
         });
         FormItem {
-            id: id.into(), title: title.into(),
-            input: Input::text(input_id, title, true, Some(preset.into()), actions),
+            identity: input_id, title: title.into(),
+            input: Input::text(input_id, title, placeholder, true, Some(preset.into()), actions),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
 
-    pub fn number(id: &str, title: &str, number: NumberVariant, valid: impl ValidityFn + 'static) -> Self {
+    pub fn number(title: &str, number: NumberVariant, valid: impl ValidityFn + 'static) -> Self {
         let input = match number {
             NumberVariant::Currency => Input::currency("Enter dollar amount"),
             NumberVariant::Date => Input::date("Enter date"),
@@ -385,22 +372,43 @@ impl FormItem {
             NumberVariant::Number => Input::number("Enter number"),
         };
         FormItem {
-            id: id.into(), title: title.into(), input,
+            identity: Uuid::new_v4(), title: title.into(), input,
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
 
-    pub fn enumerator(id: &str, title: &str, items: Vec<(&str, &str)>) -> Self {
+    pub fn number_with_preset(
+        title: &str, kind: NumberVariant, instructions: &str,
+        preset: Option<&str>, valid: impl ValidityFn + 'static,
+    ) -> Self {
         FormItem {
-            id: id.into(), title: title.into(),
+            identity: Uuid::new_v4(), title: title.into(),
+            input: Input::number_with_preset(kind, instructions, preset),
+            validation: Box::new(InputValidation(Box::new(valid))),
+        }
+    }
+
+    pub fn enumerator(title: &str, items: Vec<(&str, &str)>) -> Self {
+        FormItem {
+            identity: Uuid::new_v4(), title: title.into(),
             input: Input::enumerator(items.into_iter().map(|(a, b)| ValueItem::new(a, b)).collect()),
             validation: Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true),
         }
     }
 
-    pub fn selection(id: &str, title: &str, selector: Selector) -> Self {
+    pub fn enumerator_with_preset(title: &str, items: Vec<(&str, &str)>, index: usize) -> Self {
         FormItem {
-            id: id.into(), title: title.into(), input: Input::selection(selector),
+            identity: Uuid::new_v4(), title: title.into(),
+            input: Input::enumerator_with_preset(
+                items.into_iter().map(|(title, data)| ValueItem::new(title, data)).collect(), index,
+            ),
+            validation: Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true),
+        }
+    }
+
+    pub fn selection(title: &str, selector: Selector) -> Self {
+        FormItem {
+            identity: Uuid::new_v4(), title: title.into(), input: Input::selection(selector),
             validation: Box::new(|_: &mut Context, children: Vec<&mut Box<dyn Drawable>>| {
                 children.first().and_then(|child| Input::state(child.as_ref())).is_some_and(
                     |state| matches!(state, State::Selection(keys) if !keys.is_empty()),
@@ -409,27 +417,27 @@ impl FormItem {
         }
     }
 
-    pub fn avatar(id: &str, title: &str, action: Action, valid: impl ValidityFn + 'static) -> Self {
+    pub fn avatar(title: &str, valid: impl ValidityFn + 'static) -> Self {
         FormItem {
-            id: id.into(), title: title.into(),
-            input: Input::avatar(
-                AvatarContent::default(), Some((Icons::Edit, AvatarIconStyle::Secondary)), Some(action),
+            identity: Uuid::new_v4(), title: title.into(),
+            input: Input::avatar_picker(
+                AvatarContent::default(), Some((Icons::Edit, AvatarIconStyle::Secondary)),
             ),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
 
-    pub fn avatar_with_preset(id: &str, title: &str, avatar: AvatarContent, action: Action, valid: impl ValidityFn + 'static) -> Self {
+    pub fn avatar_with_preset(title: &str, avatar: AvatarContent, valid: impl ValidityFn + 'static) -> Self {
         FormItem {
-            id: id.into(), title: title.into(),
-            input: Input::avatar(avatar, Some((Icons::Edit, AvatarIconStyle::Secondary)), Some(action)),
+            identity: Uuid::new_v4(), title: title.into(),
+            input: Input::avatar_picker(avatar, Some((Icons::Edit, AvatarIconStyle::Secondary))),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
 
-    pub fn scan_qr_code(id: &str, title: &str, instructions: &str, alt: Option<(String, Icons, Action)>) -> Self {
+    pub fn scan_qr_code(title: &str, instructions: &str, alt: Option<(String, Icons, Action)>) -> Self {
         FormItem {
-            id: id.into(), title: title.into(),
+            identity: Uuid::new_v4(), title: title.into(),
             input: Input::qr_code_scanner(
                 instructions, alt, Box::new(|_: &mut Context, _: String| {}),
             ),
@@ -453,8 +461,11 @@ impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for InputValidation {
             State::Avatar(value) => value.get_image().unwrap_or_default().to_string(),
             _ => panic!("This validator requires text, number, or avatar input"),
         };
+        let empty = value.trim().is_empty();
         let result = self.0.validate(ctx, value);
-        control.0.feedback(&result);
+        if empty && matches!(result, FormValidState::Invalid | FormValidState::InvalidWithData(_)) {
+            control.feedback(&FormValidState::Valid);
+        } else {control.feedback(&result);}
 
         matches!(result, FormValidState::Valid | FormValidState::ValidWithData(_))
     }

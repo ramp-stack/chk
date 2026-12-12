@@ -1,3 +1,4 @@
+use futures::FutureExt;
 use prism::Context;
 use prism::drawable::Component;
 use prism::events::{
@@ -8,7 +9,7 @@ use ptsd::layout::Stack;
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
-use std::{future::Future, pin::pin, task::{Context as TaskContext, Poll, Waker}, time::Duration};
+use std::time::Duration;
 
 use crate::design_system::{CameraView, Photo, Task, Theme};
 
@@ -86,9 +87,8 @@ impl OnChange<()> for CameraCapture {
     let mut frame = camera.next().await?;
     // Use recent frames without letting a stalled preview monopolize the UI.
     for _ in 0..8 {
-        let mut next = pin!(camera.next());
-        match next.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())) {
-            Poll::Ready(Some(next)) => frame = next, _ => break,
+        match camera.next().now_or_never() {
+            Some(Some(next)) => frame = next, _ => break,
         }
     }
     Some(frame)
@@ -121,9 +121,25 @@ impl OnEvent<CapturePhoto> for CameraCapture {
         }
         if self.failed {self.open(ctx);}
         else if let Some(image) = self.latest.take() {
+            let zoom = self.view.zoom();
+            assert!(zoom.is_finite() && zoom >= 1.0, "Camera zoom must be finite and at least one");
             self.camera = None;
             self.view.disable(true);
-            self.encoding = Some(Task::spawn(move || Photo::from_image(&image)));
+            self.encoding = Some(Task::spawn(move || {
+                let image = if zoom > 1.0 {
+                    let (source_width, source_height) = image.dimensions;
+                    let width = ((source_width as f32 / zoom).round() as u32).max(1);
+                    let height = ((source_height as f32 / zoom).round() as u32).max(1);
+                    let left = ((source_width - width) / 2) as usize;
+                    let top = ((source_height - height) / 2) as usize;
+                    let mut pixels = Vec::with_capacity(width as usize * height as usize);
+                    for row in image.chunks_exact(source_width as usize).skip(top).take(height as usize) {
+                        pixels.extend_from_slice(&row[left..left + width as usize]);
+                    }
+                    Image::new((width, height), pixels)
+                } else {image};
+                Photo::from_image(&image)
+            }));
         }
         vec![]
     }

@@ -1,12 +1,12 @@
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use prism::Context;
 use prism::air::{Contract, Id, Instance, Instances};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::future::{Future, poll_fn, ready};
+use std::future::{Future, ready};
 use std::pin::Pin;
-use std::task::{Context as TaskContext, Poll, Waker};
 
 use crate::design_system::Theme;
 use crate::{PageBuilder, PageType};
@@ -24,15 +24,15 @@ pub trait Watcher: Debug + Clone + 'static {
         // Prime deferred subscriptions before the final snapshot and retain them while hidden.
         let mut pending = Box::pin(async move {(watcher.next().await, watcher)});
         let pending: WatchUpdate<Self> =
-            match pending.as_mut().poll(&mut TaskContext::from_waker(Waker::noop())) {
-                Poll::Ready(update) => Box::pin(ready(update)), Poll::Pending => pending,
+            match pending.as_mut().now_or_never() {
+                Some(update) => Box::pin(ready(update)), None => pending,
             };
         (self.get(ctx), pending)
     }
 }
 impl<C: Contract> Watcher for ContractWatch<C> {
     type Output = Instance<C>;
-    async fn next(&mut self) -> Option<()> {self.0.next().await; Some(())}
+    async fn next(&mut self) -> Option<()> {self.0.next_snapshot().await; Some(())}
     fn get(&mut self, _ctx: &mut Context) -> Instance<C> {
         drop(self.0.pending());
         self.0.clone()
@@ -43,18 +43,11 @@ impl<C: Contract> Watcher for ListWatch<C> {
     async fn next(&mut self) -> Option<()> {
         let instances = self.instances.as_mut()?;
         let added = {
-            let mut waits: Vec<ContractUpdate<'_, C>> = self.current.get_mut().values_mut()
-                .map(|instance| Box::pin(async move {instance.next().await; None})
+            let waits: FuturesUnordered<ContractUpdate<'_, C>> = self.current.get_mut().values_mut()
+                .map(|instance| Box::pin(async move {instance.next_snapshot().await; None})
                     as ContractUpdate<'_, C>).collect();
             waits.push(Box::pin(async move {Some(instances.next().await)}));
-            poll_fn(|cx| {
-                for wait in &mut waits {
-                    if let Poll::Ready(update) = wait.as_mut().poll(cx) {
-                        return Poll::Ready(update);
-                    }
-                }
-                Poll::Pending
-            }).await
+            waits.into_future().await.0.unwrap()
         };
         if let Some(instance) = added {self.current.get_mut().entry(instance.id()).or_insert(instance);}
         Some(())
@@ -76,20 +69,14 @@ macro_rules! impl_watcher_for_tuple {
             type Output = ($($w::Output,)+);
             async fn next(&mut self) -> Option<()> {
                 let ($($value,)+) = self;
-                let mut waits: Vec<Pin<Box<dyn Future<Output = Option<()>> + '_>>> = vec![
+                let waits: Vec<Pin<Box<dyn Future<Output = Option<()>> + '_>>> = vec![
                     $(Box::pin($value.next()),)+
                 ];
-                poll_fn(|cx| {
-                    let mut index = 0;
-                    while index < waits.len() {
-                        match waits[index].as_mut().poll(cx) {
-                            Poll::Ready(Some(())) => return Poll::Ready(Some(())),
-                            Poll::Ready(None) => {drop(waits.swap_remove(index));}
-                            Poll::Pending => {index += 1;}
-                        }
-                    }
-                    if waits.is_empty() {Poll::Ready(None)} else {Poll::Pending}
-                }).await
+                let mut waits: FuturesUnordered<_> = waits.into_iter().collect();
+                while let Some(update) = waits.next().await {
+                    if update.is_some() {return update;}
+                }
+                None
             }
             fn get(&mut self, ctx: &mut Context) -> ($($w::Output,)+) {
                 let ($($value,)+) = self;
@@ -103,7 +90,7 @@ impl_watcher_for_tuple!(A => a, B => b, C => c, D => d);
 #[derive(Debug, Clone)]
 pub struct ContractWatch<C: Contract>(Instance<C>);
 impl<C: Contract> ContractWatch<C> {
-    pub fn new(instance: Instance<C>) -> Self {Self(instance)}
+    pub fn new(instance: Instance<C>) -> Self {ContractWatch(instance.coalesced())}
 }
 
 #[derive(Debug)]
@@ -126,7 +113,7 @@ impl<C: Contract> ListWatch<C> {
         for (id, instance) in instances {current.entry(id).or_insert(instance);}
         current.values().map(|instance| {
             drop(instance.pending());
-            instance.clone()
+            instance.coalesced()
         }).collect()
     }
 }

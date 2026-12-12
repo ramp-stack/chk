@@ -41,16 +41,24 @@ adapter. Explicit theme creation uses `ChkTheme::build::<MyDesignSystem>(assets)
 `DesignSystem` maps prepared descriptions to native constructors. For example,
 its `list_item` method reads CHK's public `ListItem` fields and constructs the
 native row. The Pelican mappings live in `src/pelican_ui.rs`. Controls implement
-ordinary Rust traits such as `chk::Slider::value`, `TextField`, and `InputControl`.
+`InputControl::state` and the page/avatar/camera/playback surface traits.
 `Control::boxed` preserves their state interface inside a drawable tree.
 
 `src/pelican_ui.rs` is the complete Pelican adapter template: widget construction,
-callback translation, control/surface implementations, and the legacy
-`ChkTheme::to_pelican` convenience method all live there. Other adapters can copy
+callback translation, and control/surface implementations all live there. Other adapters can copy
 its structure and supply their own widgets. Adapters in other crates use `chk::`
 for CHK types and wrap foreign widgets in owned newtypes to implement CHK's traits
-where Rust's orphan rules require it. Outside that file, Pelican implementation
-references appear only in the optional dependency/feature and module/export declarations.
+where Rust's orphan rules require it. Wrapped drawables forward `viewport` and `retain`
+as well as drawing and events, so shared collections receive visibility and refresh state.
+List and table constructors receive `ContentChildren`; adapters supply visual spacing and
+map `table_row` and `list_item` to their native rows. They do not implement batch loading.
+Page surfaces also provide `set_header` and `set_footer` for runtime changes. Conversation
+refreshes replace their scrollable content inside the existing page, preserving the actual
+composer, drafts, attachments, focus, and pending send tasks. An input footer is replaced
+only when messaging becomes unavailable; lifting that restriction restores an input footer.
+Typing indicators keep their own watcher and update without rebuilding the conversation.
+Outside that file, Pelican implementation references appear only in the optional
+dependency/feature and module/export declarations.
 
 CHK owns page assembly, labels, validation, filtering, navigation, submission,
 read receipts, typing, and media lifecycles. Page composition stays alongside
@@ -60,10 +68,72 @@ layout and pointer handling.
 
 CHK functions are public associated methods on their owning types; trait implementations
 use Rust's required visibility syntax. Inline one-use glue instead of adding private
-helpers. Constructors initialize their own types directly. Do not add tests to CHK.
+helpers. Use concrete type names instead of `Self::` calls, except associated types.
+Constructors initialize their own types directly without chaining constructors of the same type.
+Supply initial configuration through direct arguments or the initial struct literal; setters
+are for runtime changes. Do not add tests to CHK.
 Follow Ramp's `STYLE_GUIDE.md`.
-CHK's UI state uses standard-library futures and wakers. Public-profile discovery
-reuses AIR's client and concurrent futures through its existing service runtime.
+CHK uses standard futures and the existing runtime for asynchronous work. Shared completion
+results and dynamic concurrent waits use the existing `futures` library instead of custom
+waker machinery. CHK does not enable the library's executor feature. There is no
+`async_channel` dependency.
+
+## App integration and initial values
+
+`App::build` creates the interface and calls `App::wrap(ctx, theme, interface)` with
+the same theme used by its pages. Apps with call, file, or media runtime wrappers
+use this hook. Optional terms are accepted before the normal interface, messaging
+policy, and wrapper are created. `App::theme() -> Theme` is the single app theming
+method, used during normal startup, terms acceptance and resumed device linking.
+Construct the backend, load assets and configure visual resources together in this method.
+For standard styling, use `ChkTheme::Dark(color).build::<Self::DesignSystem>(assets)`.
+For custom Pelican icons, use `Theme::new(PelicanUi::branded(config, assets, icons, width))`.
+CHK discovers built-in avatar images from `resources/avatars/`, sorted by asset name.
+Adding or removing an image in that folder updates the choices without a theme setting.
+For device-link artwork, include `resources/device-linking.png` in the theme's assets.
+CHK displays the `device-linking` image when present and omits it when absent;
+there is no separate illustration setting.
+`ChkTheme` remains the Dark/Light/Auto and accent-color configuration for the backend;
+there are no separate app hooks for assets, backend construction or theme assembly.
+
+Numeric inputs share `NumberVariant` while retaining currency, date, time and
+number constructors. `Input::number_with_preset` and `FormItem::number_with_preset`
+accept the format, instructions, and initial value. `None`
+retains the normal zero/default value; `Some("")` represents an empty optional field.
+Pages initially focus their first numeric field, including preset values, so typing
+works immediately. Selecting another field transfers focus to it. Enumerator preset
+constructors accept the selected index, and
+`Selector::with_preset` accepts initially selected keys.
+
+Avatar fields provide photo picking automatically. For a custom hardware-event workflow,
+`AvatarEvent::Set(input_id, avatar)` updates a specific raw input and refreshes its form.
+Use `Input::avatar_with_id` inside `FormItem::new` for that advanced case; normal form
+constructors need no identifiers. `AvatarEvent::Pick` opens the configured photo choices,
+and `Upload` opens the device picker.
+Built-in avatar choices include all images under the `avatars/` resource path.
+Their labels come from the filename,
+with directories and extensions removed and hyphens, underscores, dots and whitespace turned
+into word spacing; each word starts with a capital letter. Separate labels are not configured.
+
+Profile display constructors accept app-provided action and identity sections,
+plus additional displays. `None` selects the standard section and `Some(vec![])`
+omits it. `Profile::editing` accepts a complete display section. Public-profile
+editing also accepts optional username validation and an avatar ID/action pair. Both editors
+accept their header action and badge during construction. `Root::profile` and
+`RootInfo::profile` take a `ProfileMode` constructor argument. `ProfileMode::Multiple`
+enables profile switching, linking and unread badges for other profiles;
+`ProfileMode::Single` omits these controls.
+Applications supply their data and actions directly rather than parsing labels
+or changing the constructed widget tree.
+
+`Theme` contains the design-system implementation. Avatar choices and device-link artwork
+are discovered through its existing image resources. Design-system adapters expose loaded
+image keys through `DesignSystem::image_names`; CHK owns the avatar-folder convention and labels.
+Messaging, account management, and GIF retrieval are context-owned capabilities.
+`Messaging::get(ctx)` retrieves the current messaging policy and its media-consent work.
+`Accounts::get(ctx)` retrieves account management inside a running `Application`.
+`ptsd::media::Gifs::get(ctx)`
+provides GIF search and downloads independently of the selected design system.
 
 ## Frontend development setup
 
@@ -83,8 +153,9 @@ CHK currently supplies a **Pelican UI** adapter; its public `DesignSystem` trait
 
 `Item::Input(Input::...)` and `Item::Display(Display::...)` explicitly distinguish
 editable controls from presentation. `PageType::content` accepts an ordered list
-of these items. The typed `PageType::input` and `PageType::display` constructors
-remain conveniences; both now produce the same `Content` variant.
+of these items. `PageType::display` is a convenience for display-only content; it produces the same
+`Content` variant. Supply lifecycle, identity, and reveal settings directly in a
+`PageType::Content` value when the page needs them.
 
 ```rust
 let page = PageType::content("Details", vec![
@@ -96,21 +167,46 @@ let page = PageType::content("Details", vec![
 Use `FormItem` for fields requiring validation and submission. `PageType::edit`
 accepts those fields directly with optional display content and a header action;
 there is no separate `EditAndDisplay` variant. `Form::page` uses the same editor.
-`Form::flow` still provides one field per step, with optional `Review` and `Success`.
+`Form::flow` provides one field per step, with optional `Review` and `Success`.
+`Review::with_label(title, primary_label, getter)` supplies labels such as Publish
+at construction; review and success are ordinary content-page presets.
+Success is a presentation choice, independent of whether the flow's operation has succeeded.
+`Page::from(page_type)`, `Flow::from(page)`, and `flow.show(ctx, theme)` handle the
+standard conversions and navigation.
+Flows pass their next action and length into page construction. A standalone page can use
+`page_type.build(ctx, theme, None, 1)`; navigation state is not stored in `PageType`.
 
-`PageType::edge_to_edge(title, content, action)` builds a page whose content fills the
-available area, with the header overlaid above it. The Pelican adapter uses
-`pelican_ui::interface::general::FullScreen` for this layout. Camera, photo, video,
-and app-provided playback use the same edge-to-edge builder.
+`PageType` has three representations: `Content`, `Form`, and `Edit`.
+`PageType::edge_to_edge(title, items, action)` creates ordinary `Content` with an
+edge-to-edge presentation flag. It accepts `Vec<Item>`, with the same `Display`/`Input`
+composition, page state, lifecycle, validation and refresh behavior as other content pages.
+The design system decides its spacing and width. Photos, videos and prepared playback
+are `Display` items; camera capture is an `Input` item. Raw custom drawables are not page content.
 
-Messages and search use `StackPage` with the ordinary page shell. Messages build the entire
-visible history as ordinary `Content` children. `PageView` handles page events, activation,
-and draft retention; `Content` retains scrolling and reveals selected children. There is no
-message-specific history loader. Search is represented by `PageType::Search` and follows
-normal CHK flows.
+Messages and search use `StackPage` with the ordinary page shell. Shared `ContentChildren`
+keeps a window of at most 20 logical rows, constructing display rows as they are needed. Start-anchored
+pages load forward; end-anchored pages start with the newest items and load earlier items
+when scrolling upward. Lists and tables use the same collection inside their existing
+headings and actions. This is the normal content behavior, not a messaging-specific loader.
+Form controls retain their values and validation while complete fields enter and leave the
+visible window. Lists, tables, selectors and enumerator options use that same window. Scrolling constructs nearby
+options and releases rows outside the window; the selected index and callbacks remain
+owned by the selector, including when the selected option is off-screen.
+`Display::Deferred` describes a logical item count and a callback that returns only the
+requested range of displays. Message pages use this general mechanism to defer profile,
+media and widget preparation until their rows are needed.
+`PageView` retains the visible window, scrolling, drafts and pending work across live refreshes;
+`Content` can reveal a selected item beyond the current batch. `Page::search(label, watcher, renderer)` uses a normal
+content page. Its renderer receives context, theme, the current watched value, and
+query text, and returns `Vec<Display>`. It retains the search input while updating
+results and introduces no result limit. Contacts and messages use this same composition.
 
 Standard screens are associated functions on `Root`, `Page`, `PageType`, and `Form`. Chat applications can construct
 their navigation directly, including the user's avatar on the Profile tab.
+`Header::Home`, `Header::Stack`, and `Header::Leading` accept a live `badge: Number`
+for their action icon; the standard constructors default to zero. Edit pages forward
+their `header_badge` through the same design-system interface. Badge updates are
+independent of form rebuilding and preserve unsaved edits.
 The Profile tab watches the saved avatar, including synced changes, and refreshes
 when shown if changes arrived while navigation was hidden:
 
@@ -118,14 +214,23 @@ when shown if changes arrived while navigation was hidden:
 vec![
     RootInfo::messages(ctx, theme, invitations),
     RootInfo::contacts(ctx, theme, invitations),
-    RootInfo::profile(ctx, theme, invitations),
+    RootInfo::profile(ctx, theme, invitations, chk::ProfileMode::Multiple),
 ]
 ```
 
 `RootInfo::messages` starts CHK's membership-aware notification subscription service.
 `Root::{messages, contacts, profile}` supplies the underlying root pages.
+Group conversations support `ChatRoomAction::Announce { id, text }` for system messages.
+Only existing room members can submit them. Supply a stable event ID; repeated submissions
+with that ID do not add another message. Announcements use the normal system-message
+presentation and cannot be deleted like ordinary chat messages.
 `Form::{new_message, new_contact, select_contact}` supplies the individual flows,
 with a `ContactInvitations` argument for contact link parsing.
+`ContactInvitations::with_features(invitations, message, mute, block)` selects which
+actions native contact profiles show. `new` and `default` enable all three.
+Pass the configured value to `Root::contacts`, contact forms, and `Page::profile`;
+use `RootInfo::icon` to place that configured root in a tab. Disabling Message also
+omits the messaging report action. Explicit custom profile actions remain app-owned.
 The message list watches rooms, profiles, and per-reader read state. Contacts and
 messages retain their existing navigation, sorting, unread badges, and previews.
 All contact identity labels use **AirName**. Apps provide their invitation URL,
@@ -133,9 +238,12 @@ parser, and receive action through `App::invitations`; no Orange URLs or brandin
 are embedded in these screens. `ContactInvitations::default()` supports raw AirNames
 without requiring an invitation configuration. `select_contact` also supports
 an exclusion list, used by the group-member picker.
+Construct the invitation service directly in `App::invitations` when the app does not
+otherwise need to retain it. CHK calls this once during setup and retains the shared
+instance for incoming links and root actions, including across terms acceptance.
 
-Apps keep their own payload type in `Invitations<T>`. Its existing link routing now
-also offers AIR-backed invitation delivery: `publish(instance, publisher, token)`
+Apps keep their own payload type and link routing in `Invitations<T>`.
+`ContractDelivery` owns AIR transport: `publish(instance, publisher, token)`
 waits for confirmed initialization and a stored, authenticated invitation before
 returning; `receive_contract(air, sender, token, id)` receives that exact contract
 through the reader's normal AIR inbox. Run these asynchronous operations in an AIR
@@ -193,21 +301,106 @@ not publish private profiles, migrate their fields, or change Orange's profile
 behavior. Keep this feature within CHK using existing dependencies; do not modify
 crates below PTSD to implement it.
 
-## Named fields and saving
+## Profiles and device linking
 
-Give each form field a stable key with `.named("username")`. Without an explicit
-key, the field's title is used. Keys must be nonempty and unique across the form.
-Read values using typed accessors such as `values.text("username")`,
-`values.avatar("avatar")`, or `values.selection("members")`; `values.get(key)`
-returns the underlying `State` when needed. Reordering fields or translating
-labels does not change callbacks when fields have explicit keys.
+Enable profile management with `ProfileMode::Multiple` in the profile root constructor.
+Pass `ProfileMode::Single` for a root without switching or linking controls. There is no separate
+app method for this setting. `Application` restores the selected identity and resumes unfinished
+device linking before constructing the app, independently of which roots it displays.
+The terms screen offers profile switching only when more than one profile is already saved,
+so users can return to another profile before accepting terms for the selected one.
+The Profiles page lists the device's profiles and provides **Create** and **Link** bumper actions.
+Selecting another profile shows its avatar and name with **Switch** and **Cancel** actions.
+The current profile is labeled **Current** and does not open a switch confirmation.
+Each profile row shows an unread dot beside its name, including the current profile.
+The Profile tab and profile selector button show a notification dot only when another
+saved profile has unread messages or a pending message request. Switching to that
+profile clears those navigation dots if no other profile has unread activity; its
+row and Messages tab keep their unread state until the messages are read.
+Indicators update as messages arrive or are read, excluding declined requests and
+groups already left. They use the same unread rules as the Messages tab; opening
+Profiles or switching accounts does not mark messages read. This does not change push registration.
+**Create** opens the New Profile enumerator with **Private** and **Public** options.
+Creating a profile generates a new AirName; **Link** opens the scanner to import an existing identity.
 
-Return `FormComplete::None` on success to continue normally, or
+The standard My Profile page includes a **Link to device** action beneath the
+AirName to show a linking QR code. On the receiving device, open **Profiles → Link**
+to scan it. Scanning the source device's code opens **Linking profile...**.
+This uses `PageType::loading(title, text)`, a
+standalone page with a plain header and centered text, no header buttons, bumper,
+or navigation tabs. No approval, code comparison, or Continue step is required.
+Showing and scanning codes use the same flows on all hardware targets.
+The source shows its locally generated QR immediately while AIR publishes the session in the
+background. Scanning can begin before publication completes; session authentication and the
+encrypted transfer still wait for confirmed AIR data on the receiving device. Linking watches
+the session's live updates directly, without waiting for coalesced history snapshots or
+subscription acknowledgement. The receiving device then keeps its loading page while account
+data catches up.
+
+The linking QR contains only the AIR session's 32-byte channel key and 32-byte
+instance hash. URL-safe Base64 plus the `chk-link-v3:` prefix makes it 98 text bytes.
+There is no expiry or separate invitation token. App matching and a fresh session
+nonce stay in the authenticated AIR record, outside the QR. Linking uses one
+`CHK.ProfileLink.Session.v3` contract. The receiver signs `Join` with a fresh public
+encryption key, locking both its AirName and that key. The source signs `Deliver`
+with the session ID, root credentials, and visibility encrypted to that recipient
+using AIR's existing encryption API. Only that receiver holds the decryption key;
+other holders of the QR cannot decrypt the credentials. There is no separate
+Transfer contract, transfer sharing, or transfer watcher. The initial session still
+enters the receiving account through AIR's inbox discovery.
+Going Back cancels an unfinished link; cancelled and completed sessions cannot be reused.
+Both devices must use the current linking format; older QR prefixes are rejected.
+The receiver deduplicates by AirName and saves the imported credentials before
+signing `Complete`, which returns the source to My Profile. The receiving key stays
+in memory for the active link; an interrupted link before credentials are saved needs
+a fresh source code. The receiver keeps the loading page until AIR discovery and
+the registered profile, message, read-state,
+block, request, notification-preference, typing, and video-clip histories catch up.
+Only then does it construct the app and check the synchronized terms acceptance.
+Already accepted terms are not shown again; an account that never accepted still
+needs to accept. A separate local linking marker resumes this loading step after
+an interrupted import without changing the saved accounts format.
+
+The loading barrier covers AIR-backed records, including inline images and video
+posters. External GIF downloads and device-local caches, including left-group
+snapshots, are separate from this synchronization step.
+
+Both devices then use the same AirName and load its AIR-backed data. Device-local
+caches and settings are not automatically copied. My Profile refreshes username,
+About me, and avatar changes received from the other device; unsaved local edits
+are preserved until saved or discarded. Linking transfers the full
+identity; there is no per-device revocation mechanism in this flow. Additional
+identities still use `Air::with_identity` without push registration; that support
+remains deferred. These paths have been source-reviewed, not runtime-validated
+between devices.
+
+## Fields and saving
+
+Keep the `FormItem` returned by its constructor and pass that field to value accessors:
+`values.text(&username)`, `values.avatar(&avatar)`, or `values.selection(&members)`.
+`values.get(&field)` returns its underlying `State`. Constructors generate identity internally;
+callers never assign string keys or look fields up by labels or positions. Cloning a field
+keeps its identity, so one clone goes into the page and another into its submit callback.
+Renaming a label or reordering fields does not change which value is read.
+
+Empty fields never display validation errors or error styling, including whitespace-only
+values and fields cleared after an error. CHK still runs their validators: required
+fields can keep Continue or Save disabled, while optional empty fields remain valid.
+This rule applies to every design-system adapter through shared input validation.
+
+Return `FormComplete::Continue` on success to advance to the next flow step, or
 `FormComplete::Error(message)` to show a failure and retain the draft. Return
 `FormComplete::pending(future)` for asynchronous work; the future returns another
 `FormComplete`. CHK disables submission and blocks navigation while it is pending.
-Return a completion action instead of navigating from inside the submit callback,
-so CHK can finish save bookkeeping before navigation.
+Use `Stay` to remain on the current page, `Replace(page)` to replace the flow, and
+`Reset(callback)` to return to the root and run a callback. Return a completion outcome
+instead of navigating from inside the submit callback, so CHK finishes save bookkeeping first.
+Page-owned submissions, watches and delays use `PageView::spawn`; independent action
+submissions use the form host. Both resolve the same `FormComplete` outcomes.
+Form values are collected using their `FormItem` handles through `Control`, not by downcasting page wrappers
+or indexing their children. Discard restores saved values instead of a saved widget tree.
+`Bumper::Custom` runs a synchronous action before continuing. Work that must finish before
+navigation returns `FormComplete::pending` through a form submission or review callback.
 
 Edit pages enable Save only for valid changes. Successful saves update the
 baseline to the submitted values; failed saves keep the draft dirty. Edits made
@@ -298,11 +491,12 @@ selector does not create identities, load profiles, or access AIR. Each handle h
 its own event scope, and clones refer to that same input.
 
 ```rust
-let selector = Selector::new("passwords", vec![
-    (ListItem::plain("Amazon", "family@example.test", None, None), "login-123".into()),
-]).with_limit(32).with_chip_subtitles(true);
-let field = FormItem::selection("Choose passwords", selector.clone()).named("passwords");
-// Submit reads values.selection("passwords").
+let selector_id = uuid::Uuid::new_v4();
+let selector = Selector::new(selector_id, "passwords", vec![
+    (ListItem::plain("Amazon", "family@example.test", None, None, false, None), "login-123".into()),
+], 32, vec![], true, true);
+let field = FormItem::selection("Choose passwords", selector);
+// Keep a clone of field for the submit callback: values.selection(&field).
 ```
 
 The standard form supplies searchable rows, removable selected chips, and Continue
@@ -312,14 +506,10 @@ ignored. Selected chips show titles by default; opt into subtitles when they hel
 distinguish records. Applications must still validate returned keys against their
 current data and permissions before performing an action.
 
-Attach `FormAction`s with `selector.with_actions(...)`. When a nested flow creates a
-record, return `FormComplete::Return(selector.select(item, key).get())` to add and
-select its row in the original selector. Repeating this action updates the row and
+Pass `FormAction`s in the selector constructor. When a nested flow creates a
+record, return `FormComplete::Reset(Selector::select(selector_id, item, key))` to add
+and select its row in the original selector. Repeating this action updates the row and
 keeps it selected. Create a fresh `Selector` for each independent input.
-
-Legacy `FormItem::search` and `Input::search` use this same control and continue to
-return `State::Search(Vec<Name>)`, available through `values.search(key)`.
-Use the scoped `Selector::select` action to add a choice from a nested flow.
 
 ## Application events
 
@@ -334,6 +524,15 @@ returns the events that should continue to the interface.
 `Page::watching` subscribes to Air changes through Prism's `OnChange`. `ContractWatch::new`
 watches one instance; `ListWatch::default` watches both new instances and changes to existing
 members. Tuples combine sources, for example a chat room and the block list.
+
+These watchers use published contract snapshots. AIR still applies every historical
+action in order, and each applied update becomes available immediately, including during
+catch-up. Snapshot readers combine already-applied changes into one refresh instead of
+replaying queued notifications; they do not wait for the contract's final subscription
+response. Changes arriving in separate refreshes can still appear progressively.
+Local sends remain immediate. A new contract can show its initial shell while its history
+loads; separate rooms are still discovered independently. Newly linked profiles retain
+their separate `Air::loaded()` gate. No timer is added and no messages are skipped.
 
 `Listener::new` receives navigation information before building its initial page, so
 construction builds once. Subsequent notifications rebuild the page with the same
@@ -456,30 +655,42 @@ Only the typing portion updates as activity changes, preserving the composer dra
 
 ## Optional moderation
 
-`Moderation<S>` implements `MessagingPolicy` with shared reporting forms,
-selected-message evidence, acknowledgements, messaging-ban alerts, and appeals.
-Apps opt in through `App::messaging`; moderation and acceptance of terms are not
-required for other CHK apps. The app supplies `ModerationConfig::new(app_name,
-authority)` and a `ModerationScope` with stable ban, report, and discovery IDs.
-Use different scope IDs for separate apps, even when one team moderates both.
+`Moderation` implements `MessagingPolicy` with shared reporting forms,
+acknowledgements, messaging-ban alerts, and appeals.
+Apps opt in through `App::moderation() -> Option<ModerationConfig>`. Construct the
+configuration with `ModerationConfig::new(id, app_name, authority, recipient)`;
+the default messaging policy uses it automatically. The default is `None`.
+One stable ID replaces the app's scope struct and its separate ban/report/discovery methods.
+Use different IDs for separate apps, even when one team moderates both.
+`ModerationConfig` belongs to the shared `moderation` crate and is re-exported by CHK.
+Its `export(path)` method writes public JSON settings for that crate's standalone
+`moderation --config APP.json` executable. Signing keys and mail credentials stay on the server.
+The new protocol requires migration of previously deployed scope-based state before rollout.
 
-Enable `media-filtering` to add `moderation::filtering::LocalFilter`, then attach
-it with `Moderation::with_filter`. `LocalFilter::new(&ctx.hardware, cache_namespace)`
+Enable `media-filtering` to add `moderation::filtering::LocalFilter`, then construct
+the policy in `App::messaging` with `Moderation::new(ctx, AppType::moderation()?, Some(filter))`.
+`LocalFilter::new(&ctx.hardware, cache_namespace)`
 takes a stable, app-owned namespace. CHK handles scanning, native-model loading,
 progressive previews, and persistent verdict caching. The separate `moderation`
 crate owns the shared protocol contracts and bundled model assets.
 Without that feature CHK does not compile or bundle these classifier dependencies.
 See [model notices](../moderation/moderation/model-NOTICE.txt) for licenses and limitations.
 
-Normal conversation content stays on-device. A report copies only the selected
-message and its attached bytes; profile reports contain no conversation history.
+Reports contain the reporter's and subject's AirNames, the selected reason, and
+reporter-written details. Reporting from a message identifies the reported user
+without copying the message's text, media, attachments, or metadata into the report.
+Profile reports and appeals also contain no conversation content or room access.
+Normal on-device filtering is unchanged.
 Only a confirmed signed ban restricts sending. Apps retain their own terms,
 moderator identity, and service deployment configuration.
 
-The separate [moderation crate](../moderation) provides the AIR
-receiver, selected-evidence review, SES/SMTP forwarding, and manual ban/unban
-commands without bringing CHK's UI dependencies into the service. Its app wrapper
+The separate [moderation crate](../moderation) provides the AIR receiver,
+SES/SMTP forwarding, and manual ban/unban commands without bringing CHK's UI
+dependencies into the service. Its app wrapper
 supplies branding, environment prefix, recipient, storage path, and protocol scope.
+The existing report schema is unchanged; CHK submits an empty evidence vector.
+The service retains evidence review for older clients and stored reports, but
+reports from updated CHK apps have no attached content to classify.
 
 `App::terms()` optionally returns `Vec<(String, String)>` sections, each containing
 a title and terms text. CHK builds the terms page and waits for the current

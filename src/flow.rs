@@ -1,4 +1,4 @@
-use prism::drawable::Component;
+use prism::drawable::{Component, Drawable, LayoutTree};
 use prism::events::{DynEvent, OnChange, OnEvent, on_change, on_event};
 use ptsd::layout::Stack;
 use ptsd::navigation::{
@@ -7,16 +7,20 @@ use ptsd::navigation::{
 
 use std::{cell::RefCell, fmt::Debug, rc::Rc};
 
-use crate::design_system::{Callback, Context, FormEvent, PageView, Theme};
-use crate::form::{Form, FormValues, Review, Success};
-use crate::page::{Page, PageType, StackPage};
+use crate::design_system::{Callback, Context, FormEvent, Theme};
+use crate::form::{Form, FormQuery, Review, Success};
+use crate::page::{Page, PageType};
 use crate::closure::NavFn;
 use crate::{
-    Action, AvatarContent, AvatarPurpose, Bumper, Display, Listener, Offset, PageChanged,
+    Action, AvatarContent, AvatarPurpose, Bumper, Display, Offset, PageChanged,
 };
 
 #[derive(Debug, Clone)]
 pub struct Flow(pub Vec<Page>);
+impl From<Page> for Flow {
+    fn from(page: Page) -> Self {Flow(vec![page])}
+}
+
 impl Flow {
     pub fn new(builders: Vec<Page>) -> Self {
         assert!(!builders.is_empty(), "A flow must contain at least one page");
@@ -69,14 +73,12 @@ impl Flow {
 
                 inputs.into_iter().rev().map(|input| {
                     let submit = submit.take();
-                    Page::Static(Box::new(PageType::form(
-                        &input.id, &input.title, input.input, input.validation, submit,
-                    )))
+                    Page::Static(Box::new(PageType::form(input, submit)))
                 }).collect::<Vec<Page>>().into_iter().rev().for_each(|s| pages.push(s));
 
                 if let Some(review) = review {
                     pages.push(Page::Static(Box::new(Review::page(
-                        &review.title, review.getter, on_submit.clone(),
+                        &review.title, review.primary_label.as_deref(), review.getter, on_submit.clone(),
                     ))));
                 }
 
@@ -105,6 +107,11 @@ impl Flow {
         })
     }
 
+    pub fn show(&mut self, ctx: &mut Context, theme: &Theme) {
+        let flow = self.build_as_flow(ctx, theme);
+        ctx.emit(NavigationEvent::push(flow));
+    }
+
     pub fn build_as_flow(&mut self, ctx: &mut Context, theme: &Theme) -> FlowWrapper {
         assert!(!self.0.is_empty(), "A flow must contain at least one page");
         let length = self.0.len();
@@ -121,27 +128,15 @@ impl Flow {
 #[derive(Debug, Component, Clone)]
 pub struct FlowWrapper(Stack, NavigationFlow, #[skip] bool);
 impl FlowWrapper {
-    pub fn new(flow: NavigationFlow) -> Self {Self(Stack::default(), flow, true)}
+    pub fn new(flow: NavigationFlow) -> Self {FlowWrapper(Stack::default(), flow, true)}
 
     pub fn refresh(&mut self, ctx: &mut Context) {
-        let mut inputs = FormValues::default();
-        for page in self.1.stored.iter().take(self.1.index).chain(self.1.current.iter()) {
-            let mut page = page.as_ref();
-            while let Some(listener) = page.downcast_ref::<Listener>() {
-                page = listener.page.as_ref();
-            }
-            if let Some(page) = page.downcast_ref::<StackPage<PageView>>() {
-                inputs.extend(page.values());
-            }
+        let query = FormQuery::default();
+        for page in self.1.stored.iter_mut().take(self.1.index).chain(self.1.current.iter_mut()) {
+            page.event(ctx, &LayoutTree::default(), Box::new(query.clone()));
         }
         if let Some(current) = &mut self.1.current {
-            let mut page = current.as_mut();
-            while page.downcast_ref::<Listener>().is_some() {
-                page = page.downcast_mut::<Listener>().unwrap().page.as_mut();
-            }
-            if let Some(page) = page.downcast_mut::<StackPage<PageView>>() {
-                page.handle_event(ctx, &inputs);
-            }
+            current.event(ctx, &LayoutTree::default(), Box::new(query.values()));
         }
     }
 }
@@ -157,14 +152,7 @@ impl OnChange<()> for FlowWrapper {
 #[on_event]
 impl OnEvent<FormEvent> for FlowWrapper {
     fn on(&mut self, ctx: &mut Context, event: FormEvent) -> Vec<Box<dyn DynEvent>> {
-        if let FormEvent::Changed(id) = event && let Some(page) = &self.1.current {
-            let mut page = page.as_ref();
-            while let Some(listener) = page.downcast_ref::<Listener>() {
-                page = listener.page.as_ref();
-            }
-            let content = page.downcast_ref::<StackPage<PageView>>().map(|page| page.content());
-            if content.is_some_and(|content| content.id() == id) {self.refresh(ctx);}
-        }
+        if matches!(event, FormEvent::Changed(_)) {self.refresh(ctx);}
         prism::events![event]
     }
 }
@@ -180,10 +168,7 @@ impl OnEvent<NavigationChanged> for FlowWrapper {
 #[on_event]
 impl OnEvent<PageChanged> for FlowWrapper {
     fn on(&mut self, ctx: &mut Context, event: PageChanged) -> Vec<Box<dyn DynEvent>> {
-        if let Some(page) = &self.1.current
-            && let Some(listener) = page.downcast_ref::<Listener>() && listener.id() == event.0 {
-            self.refresh(ctx);
-        }
+        self.refresh(ctx);
         prism::events![event]
     }
 }

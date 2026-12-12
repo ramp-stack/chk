@@ -3,15 +3,19 @@ use prism::hardware::Data;
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
+use std::{cell::Cell, rc::Rc};
+
 use crate::blocking::{Block, BlockAction};
 use crate::design_system::{
     AvatarIconStyle, Callback, Context, Icons, TextInputEvent, Theme,
 };
 use crate::flow::Flow;
 use crate::items::AvatarPurpose;
-use crate::messages::{ChatRoom, ContactNotificationState, MessageContent, RoomNotificationState};
+use crate::messages::{
+    ChatRoom, ChatRoomAction, ContactNotificationState, LeftGroup, MessageContent, RoomNotificationState,
+};
 use crate::profiles::Profile;
-use crate::{ContactInvitations, Page};
+use crate::{ContactInvitations, FormComplete, Page};
 
 /// Ready-to-render action data; CHK owns labels and callbacks.
 #[derive(Clone, Debug)]
@@ -31,10 +35,15 @@ pub enum Action {
     Paste { id: Uuid },
     SetText { id: Uuid, value: String },
     Copy { data: String },
-    PickPhoto,
 }
 
 impl Action {
+    pub fn pick_photo(id: Uuid) -> Self {
+        Action::Custom {
+            action: Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(crate::AvatarEvent::Pick(id))),
+        }
+    }
+
     pub fn set_text(id: Uuid, value: impl Into<String>) -> Self {
         Action::SetText { id, value: value.into() }
     }
@@ -71,40 +80,44 @@ impl Action {
     }
 
     pub fn block(profile: Instance<Profile>) -> Action {
-        let profile = profile.pending();
-        let name = profile.name.unwrap();
-        Action::Flow {
-            flow: Flow::action_target(
-                (
-                    "block",
-                    Action::Custom {
-                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                            Block::create(ctx, name).send(BlockAction::Block);
-                        }),
-                    },
-                ),
-                "blocked", "user", &profile.username, profile.avatar.clone(),
-                AvatarPurpose::new(Icons::Block, AvatarIconStyle::Danger),
-            ),
+        Action::Custom {
+            action: Box::new(move |ctx: &mut Context, theme: &Theme| {
+                let profile = profile.pending().visible(ctx);
+                let name = profile.name.unwrap();
+                Flow::action_target(
+                    (
+                        "block",
+                        Action::Custom {
+                            action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                                Block::create(ctx, name).send(BlockAction::Block);
+                            }),
+                        },
+                    ),
+                    "blocked", "user", &profile.username, profile.avatar.clone(),
+                    AvatarPurpose::new(Icons::Block, AvatarIconStyle::Danger),
+                ).show(ctx, theme);
+            }),
         }
     }
 
     pub fn unblock(profile: Instance<Profile>) -> Action {
-        let profile = profile.pending();
-        let name = profile.name.unwrap();
-        Action::Flow {
-            flow: Flow::action_target(
-                (
-                    "unblock",
-                    Action::Custom {
-                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                            Block::create(ctx, name).send(BlockAction::Unblock);
-                        }),
-                    },
-                ),
-                "unblocked", "user", &profile.username, profile.avatar.clone(),
-                AvatarPurpose::new(Icons::Unblock, AvatarIconStyle::Success),
-            ),
+        Action::Custom {
+            action: Box::new(move |ctx: &mut Context, theme: &Theme| {
+                let profile = profile.pending().visible(ctx);
+                let name = profile.name.unwrap();
+                Flow::action_target(
+                    (
+                        "unblock",
+                        Action::Custom {
+                            action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                                Block::create(ctx, name).send(BlockAction::Unblock);
+                            }),
+                        },
+                    ),
+                    "unblocked", "user", &profile.username, profile.avatar.clone(),
+                    AvatarPurpose::new(Icons::Unblock, AvatarIconStyle::Success),
+                ).show(ctx, theme);
+            }),
         }
     }
 
@@ -117,7 +130,7 @@ impl Action {
             let me = ctx.air.me();
             let name = data.members.iter().copied().find(|name| *name != me).unwrap_or(me);
             let profile = Profile::from_name(ctx, name);
-            let profile = profile.pending();
+            let profile = profile.pending().visible(ctx);
             let target = if name == me {
                 format!("{} (You)", profile.username)
             } else {profile.username.clone()};
@@ -143,27 +156,30 @@ impl Action {
     }
 
     pub fn mute_profile(ctx: &Context, profile: &Instance<Profile>, muted: bool) -> Action {
-        let profile = profile.pending();
-        let name = profile.name.unwrap();
+        let name = profile.pending().name.unwrap();
         let is_me = name == ctx.air.me();
-        let target =
-            if is_me { format!("{} (You)", profile.username) } else { profile.username.clone() };
+        let profile = profile.clone();
         let (label, past_action, icon, style) = if muted {
             ("mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
         } else {("unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
-        Action::Flow {
-            flow: Flow::action_target(
-                (
-                    label,
-                    Action::Custom {
-                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                            ContactNotificationState::set_muted(ctx, name, muted);
-                        }),
-                    },
-                ),
-                past_action, if is_me { "chat" } else { "user" }, &target, profile.avatar.clone(),
-                AvatarPurpose::Custom { icon, style },
-            ),
+        Action::Custom {
+            action: Box::new(move |ctx: &mut Context, theme: &Theme| {
+                let profile = profile.pending().visible(ctx);
+                let target =
+                    if is_me {format!("{} (You)", profile.username)} else {profile.username.clone()};
+                Flow::action_target(
+                    (
+                        label,
+                        Action::Custom {
+                            action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                                ContactNotificationState::set_muted(ctx, name, muted);
+                            }),
+                        },
+                    ),
+                    past_action, if is_me { "chat" } else { "user" }, &target, profile.avatar.clone(),
+                    AvatarPurpose::Custom {icon, style},
+                ).show(ctx, theme);
+            }),
         }
     }
 
@@ -213,7 +229,7 @@ impl Action {
                 })
             }
 
-            _ => Box::new(move |_ctx: &mut Context, _: &Theme| {}),
+            Action::None => Box::new(move |_ctx: &mut Context, _: &Theme| {}),
         }
     }
 
@@ -223,8 +239,8 @@ impl Action {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
                 let room = match ChatRoom::find_direct(ctx, name) {
                     Some(room) => room,
-                    None if theme.messaging().restriction(ctx).is_some() => {
-                        (Flow::new(vec![theme.messaging().restriction_page(ctx)]).build(ctx, theme))(ctx, theme);
+                    None if crate::Messaging::get(ctx).restriction(ctx).is_some() => {
+                        (Flow::new(vec![crate::Messaging::get(ctx).restriction_page(ctx)]).build(ctx, theme))(ctx, theme);
                         return;
                     }
                     None => ChatRoom::create(ctx, vec![name]),
@@ -237,6 +253,44 @@ impl Action {
 
     pub fn share_contact(invitations: &ContactInvitations, name: Name) -> Action {
         Action::Share { data: invitations.contact_url(name) }
+    }
+
+    pub fn leave_group(room: Instance<ChatRoom>, cancelled: Rc<Cell<bool>>) -> Action {
+        let decided = Rc::new(Cell::new(false));
+        Action::Custom {
+            action: Box::new(move |ctx: &mut Context, theme: &Theme| {
+                if cancelled.get() || decided.replace(true) {return;}
+                let data = room.pending();
+                if !data.is_group() || !data.members.contains(&ctx.air.me()) {return;}
+                drop(data);
+                let snapshot = LeftGroup::capture(ctx, &room);
+                let owner = ctx.air.me();
+                let hardware = ctx.hardware.clone();
+                let mut room = room.clone();
+                let cancelled = cancelled.clone();
+                let decided = decided.clone();
+                FormComplete::pending(async move {
+                    let snapshot = match snapshot.save(hardware).await {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            decided.set(false);
+                            return FormComplete::Error(format!("Could not save this conversation: {error}"));
+                        }
+                    };
+                    FormComplete::Action(Action::Custom {
+                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                            if cancelled.get() || ctx.air.me() != owner {return;}
+                            crate::Messaging::get(ctx).remember_left_group(snapshot.clone());
+                            if room.pending().members.contains(&owner) {
+                                room.send(ChatRoomAction::LeaveGroup);
+                            }
+                            room.notify(false);
+                            ctx.emit(NavigationEvent::Root(None));
+                        }),
+                    })
+                }).run(ctx, theme);
+            }),
+        }
     }
 }
 
@@ -303,7 +357,8 @@ impl ActionItem {
             }
             MessageContent::System(notice) => {
                 let profile = Profile::from_name(ctx, notice.member());
-                let text = notice.text_for(ctx.air.me(), &profile.pending().username);
+                let profile = profile.pending().visible(ctx);
+                let text = notice.text_for(ctx.air.me(), &profile.username);
                 Action::copy(&text)
             }
         };

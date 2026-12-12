@@ -10,8 +10,7 @@ use prism::{
 };
 
 use std::{
-    any::Any, cell::RefCell, collections::{HashSet, VecDeque}, rc::{Rc, Weak},
-    future::poll_fn, task::{Poll, Waker},
+    any::Any, cell::RefCell, collections::{HashSet, VecDeque}, rc::Rc,
     sync::Arc, time::Duration,
 };
 
@@ -43,7 +42,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         Self {
             url: Rc::new(url), parse: Rc::new(parse), on_open: Rc::new(on_open),
             inbox: Rc::new(RefCell::new(InvitationInbox {
-                queue: VecDeque::new(), pending: HashSet::new(), waiters: Vec::new(),
+                queue: VecDeque::new(), pending: HashSet::new(), changed: Rc::new(tokio::sync::Notify::new()),
             })),
         }
     }
@@ -60,12 +59,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         if inbox.queue.len() == 16 {return false;}
         inbox.queue.push_back((url.to_owned(), payload));
         inbox.pending.insert(url.to_owned());
-        let waiters = std::mem::take(&mut inbox.waiters);
-        drop(inbox);
-        for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
-            let waker = waiter.borrow_mut().take();
-            if let Some(waker) = waker {waker.wake();}
-        }
+        inbox.changed.notify_waiters();
         true
     }
 
@@ -73,7 +67,12 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         let invitations = self.clone();
         ctx.hardware.listen_app_links(move |url| invitations.receive(url))
     }
+}
 
+/// Publishes and receives shared AIR contracts through invitation mailboxes.
+pub struct ContractDelivery;
+
+impl ContractDelivery {
     pub fn mailbox(token: Id) -> Secret {
         let key = SecretKey::from_array(*Id::hash(&("CHK.Invitation.Mailbox.v1", token))).unwrap();
         serde_json::from_value(serde_json::json!({
@@ -83,23 +82,23 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
 
     pub async fn publish<C: Contract>(mut instance: Instance<C>, publisher: Name, token: Id) {
         while instance.confirmed().is_none() {instance.next().await;}
-        let mailbox = Invitations::<T>::mailbox(token);
+        let mailbox = ContractDelivery::mailbox(token);
         instance.share(mailbox.name());
-        let client = Invitations::<T>::connect().await;
+        let client = ContractDelivery::connect().await;
         let id = instance.id();
-        Invitations::<T>::discover::<C>(client, publisher, mailbox,
+        ContractDelivery::discover::<C>(client, publisher, mailbox,
             move |location| Id::hash(location) == id).await;
     }
 
     pub async fn receive_contract<C: Contract>(air: Air, sender: Name, token: Id, id: Id) -> Instance<C> {
         if let Some(instance) = air.instances::<C>().list().remove(&id) {return instance;}
         let delivery = async {
-            let client = Invitations::<T>::connect().await;
-            Invitations::<T>::receive_from::<C>(air.clone(), client, sender,
-                Invitations::<T>::mailbox(token), move |location| Id::hash(location) == id).await
+            let client = ContractDelivery::connect().await;
+            ContractDelivery::receive_from::<C>(air.clone(), client, sender,
+                ContractDelivery::mailbox(token), move |location| Id::hash(location) == id).await
         };
         tokio::select! {
-            instance = Invitations::<T>::observed::<C>(&air, id) => instance,
+            instance = ContractDelivery::observed::<C>(&air, id) => instance,
             instance = delivery => instance,
         }
     }
@@ -121,20 +120,26 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         air: Air, client: Arc<Client>, sender: Name, mailbox: Secret,
         accepts: impl Fn(&Location) -> bool + Send + 'static,
     ) -> Instance<C> {
-        let location = Invitations::<T>::discover::<C>(
+        let location = ContractDelivery::discover::<C>(
             client.clone(), sender, mailbox.clone(), accepts,
         ).await;
+        ContractDelivery::receive_location::<C>(air, client, mailbox, location).await
+    }
+
+    pub async fn receive_location<C: Contract>(air: Air, client: Arc<Client>, sender: Secret, location: Location) -> Instance<C> {
+        let id = Id::hash(&location);
+        if let Some(instance) = air.instances::<C>().list().remove(&id) {return instance;}
         let delivery = async {
-            Invitations::<T>::relay(client, mailbox, air.me(), location).await;
+            ContractDelivery::relay(client, sender, air.me(), location).await;
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            instance = Invitations::<T>::observed::<C>(&air, Id::hash(&location)) => instance,
+            instance = ContractDelivery::observed::<C>(&air, id) => instance,
             _ = delivery => unreachable!("Delivery waits for the received contract"),
         }
     }
 
-    async fn observed<C: Contract>(air: &Air, id: Id) -> Instance<C> {
+    pub async fn observed<C: Contract>(air: &Air, id: Id) -> Instance<C> {
         let mut instances = air.instances::<C>();
         loop {
             if let Some(instance) = instances.list().remove(&id) {return instance;}
@@ -142,7 +147,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         }
     }
 
-    async fn discover<C: Contract>(
+    pub async fn discover<C: Contract>(
         client: Arc<Client>, sender: Name, mailbox: Secret,
         accepts: impl Fn(&Location) -> bool + Send + 'static,
     ) -> Location {
@@ -163,7 +168,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
                         && location.server == Name::orange_me()
                         && location.contract == C::id() && accepts(&location) && seen.insert(location)
                     {
-                        candidates.push(Box::pin(Invitations::<T>::authenticate::<C>(
+                        candidates.push(Box::pin(ContractDelivery::authenticate::<C>(
                             client.clone(), mailbox.clone(), location,
                         )));
                     }
@@ -178,7 +183,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         }
     }
 
-    async fn authenticate<C: Contract>(
+    pub async fn authenticate<C: Contract>(
         client: Arc<Client>, mailbox: Secret, location: Location,
     ) -> Option<Location> {
         let mut instance = air::Instance::<C>::receive(mailbox, location).unwrap();
@@ -189,7 +194,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         instance.confirmed().is_some().then_some(location)
     }
 
-    async fn relay(client: Arc<Client>, mailbox: Secret, recipient: Name, location: Location) {
+    pub async fn relay(client: Arc<Client>, mailbox: Secret, recipient: Name, location: Location) {
         let mut resolver = DefaultResolver::default();
         let mut inbox = Inbox::new(mailbox).unwrap();
         inbox.send(&mut resolver, recipient, location).await;
@@ -246,42 +251,63 @@ impl<T: Clone + std::fmt::Debug + 'static> Drawable for InvitationLinks<T> {
     }
     fn changed(&mut self) -> ListenFuture<'_> {
         Box::pin(async move {
-            let mut inner = self.inner.as_mut().changed();
-            let waiter = Rc::new(RefCell::new(None::<Waker>));
-            poll_fn(|cx| {
-                let mut inbox = self.inbox.borrow_mut();
-                if let Some((url, payload)) = inbox.queue.pop_front() {
-                    inbox.pending.remove(&url);
-                    return Poll::Ready(Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                        let target = target.downcast_mut::<Self>().unwrap();
-                        let action = (target.on_open)(ctx, payload);
-                        (action.get())(ctx, &target.theme);
-                    }) as ListenCallback);
+            let inbox = self.inbox.clone();
+            let received = async move {
+                let changed = inbox.borrow().changed.clone();
+                loop {
+                    let notified = changed.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some((url, payload)) = {
+                        let mut inbox = inbox.borrow_mut();
+                        let received = inbox.queue.pop_front();
+                        if let Some((url, _)) = &received {inbox.pending.remove(url);}
+                        received
+                    } {return (url, payload);}
+                    notified.await;
                 }
-                *waiter.borrow_mut() = Some(cx.waker().clone());
-                inbox.waiters.retain(|waiter| waiter.strong_count() > 0);
-                if !inbox.waiters.iter().any(|existing| existing.ptr_eq(&Rc::downgrade(&waiter))) {
-                    inbox.waiters.push(Rc::downgrade(&waiter));
-                }
-                drop(inbox);
-                inner.as_mut().poll(cx).map(|callback| {
+            };
+            tokio::select! {
+                biased;
+                (_, payload) = received => Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
+                    let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
+                    let action = (target.on_open)(ctx, payload);
+                    (action.get())(ctx, &target.theme);
+                }) as ListenCallback,
+                callback = self.inner.as_mut().changed() => {
                     Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                        let target = target.downcast_mut::<Self>().unwrap();
+                        let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
                         callback(target.inner.as_mut().as_any_mut(), ctx);
                     }) as ListenCallback
-                })
-            }).await
+                }
+            }
         })
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ContactInvitations {
     invitations: Option<Invitations<Name>>,
+    pub message: bool,
+    pub mute: bool,
+    pub block: bool,
+}
+
+impl Default for ContactInvitations {
+    fn default() -> Self {
+        ContactInvitations {invitations: None, message: true, mute: true, block: true}
+    }
 }
 
 impl ContactInvitations {
-    pub fn new(invitations: Invitations<Name>) -> Self {Self {invitations: Some(invitations)}}
+    pub fn new(invitations: Invitations<Name>) -> Self {
+        ContactInvitations {invitations: Some(invitations), message: true, mute: true, block: true}
+    }
+
+    /// Select the actions available on native contact profiles.
+    pub fn with_features(invitations: Invitations<Name>, message: bool, mute: bool, block: bool) -> Self {
+        ContactInvitations {invitations: Some(invitations), message, mute, block}
+    }
 
     pub fn contact_url(&self, name: Name) -> String {
         self.invitations.as_ref()
@@ -323,5 +349,5 @@ impl ContactInvitations {
 struct InvitationInbox<T> {
     queue: VecDeque<(String, T)>,
     pending: HashSet<String>,
-    waiters: Vec<Weak<RefCell<Option<Waker>>>>,
+    changed: Rc<tokio::sync::Notify>,
 }

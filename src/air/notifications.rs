@@ -2,7 +2,7 @@ use prism::{Context, air::{Air, Contract, Id, Instance, Instances, Metadata, Nam
 use prism::service::Service;
 use serde::{Deserialize, Serialize};
 
-use std::{collections::BTreeSet, future::{Future, pending, poll_fn}, pin::pin, task::Poll};
+use std::{collections::BTreeSet, future::pending};
 
 use super::messages::{ChatRoom, MessageRequest, MessageRequestStatus};
 
@@ -21,7 +21,7 @@ impl Contract for ContactNotificationState {
 
     fn id() -> Id {Id::hash("CHK.ContactNotificationState.v1")}
     fn init(contact: Name, metadata: Metadata) -> Self {
-        Self {contact, owner: metadata.signer, muted: false}
+        ContactNotificationState {contact, owner: metadata.signer, muted: false}
     }
     fn apply(&mut self, muted: bool, metadata: Metadata) {
         if metadata.signer == self.owner {self.muted = muted;}
@@ -82,7 +82,7 @@ impl Contract for RoomNotificationState {
 
     fn id() -> Id {Id::hash("CHK.RoomNotificationState.v1")}
     fn init(room: Id, metadata: Metadata) -> Self {
-        Self {room, owner: metadata.signer, muted: false}
+        RoomNotificationState {room, owner: metadata.signer, muted: false}
     }
     fn apply(&mut self, muted: bool, metadata: Metadata) {
         if metadata.signer == self.owner {self.muted = muted;}
@@ -149,7 +149,7 @@ impl Service for MessageNotifications {
     async fn init(air: Air, _: ()) -> Self {
         let rooms = air.instances::<ChatRoom>();
         for room in rooms.list().into_values() {air.start::<RoomNotifications>(room);}
-        Self(rooms, air)
+        MessageNotifications(rooms, air)
     }
     async fn predicate(&mut self) -> Instance<ChatRoom> {self.0.next().await}
     async fn handle(&mut self, room: Instance<ChatRoom>) {self.1.start::<RoomNotifications>(room);}
@@ -191,40 +191,41 @@ impl Service for RoomNotifications {
         let preferences = air.instances::<RoomNotificationState>().create(room.id());
         let contacts = air.instances::<ContactNotificationState>();
         let requests = air.instances::<MessageRequest>();
-        let mut service = Self {
-            room, preferences, contacts, contact: None, requests, request: None, air, enabled: false,
-        };
-        service.refresh_contact();
+        let me = air.me();
+        let name = room.pending().direct_contact(me);
+        let contact = contacts.list().into_values().find(|instance| {
+            let preferences = instance.pending();
+            preferences.owner == me && Some(preferences.contact) == name
+        });
+        let request = requests.list().into_values().find(|instance| {
+            let request = instance.pending();
+            request.owner == me && Some(request.contact) == name
+        });
+        drop(preferences.pending());
         // Apply a saved person preference before ever enabling a newly received DM.
-        service.enabled = RoomNotificationState::enabled(&service.air, &service.room.clone());
-        service.room.notify(service.enabled);
-        service
+        let enabled = RoomNotificationState::enabled(&air, &room);
+        room.notify(enabled);
+        RoomNotifications {room, preferences, contacts, contact, requests, request, air, enabled}
     }
     async fn predicate(&mut self) -> bool {
-        {
-            let mut room = pin!(self.room.next());
-            let mut preferences = pin!(self.preferences.next());
-            let mut contacts = pin!(self.contacts.next());
-            let mut requests = pin!(self.requests.next());
-            let mut contact = pin!(async {
+        tokio::select! {
+            biased;
+            _ = self.room.next() => {}
+            _ = self.preferences.next() => {}
+            _ = self.contacts.next() => {}
+            _ = async {
                 match &mut self.contact {
                     Some(contact) => {contact.next().await;}
                     None => pending::<()>().await,
                 }
-            });
-            let mut request = pin!(async {
+            } => {}
+            _ = self.requests.next() => {}
+            _ = async {
                 match &mut self.request {
                     Some(request) => {request.next().await;}
                     None => pending::<()>().await,
                 }
-            });
-            poll_fn(|cx| {
-                if room.as_mut().poll(cx).is_ready() || preferences.as_mut().poll(cx).is_ready()
-                    || contacts.as_mut().poll(cx).is_ready() || contact.as_mut().poll(cx).is_ready()
-                    || requests.as_mut().poll(cx).is_ready() || request.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(())
-                } else {Poll::Pending}
-            }).await;
+            } => {}
         }
         self.refresh_contact();
         // Keep membership changes after refresh_contact queued on the watched
