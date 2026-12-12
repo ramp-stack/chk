@@ -14,7 +14,7 @@ use std::{
 use crate::blocking::Block;
 use crate::closure::NavFn;
 use crate::design_system::{Content, Footer, Header, PageCallbacks, PageEvent, PageView, TextInputEvent, Theme};
-pub use crate::form::{DeferredSubmit, FormHost, Review, Success};
+pub use crate::form::{Review, Success};
 use crate::messages::{ChatRoom, ContactNotificationState, LeftGroup, Message, MessageReceipts,
     MessageRequest, MessageRequests, MessageRequestStatus, RoomNotificationState};
 pub use crate::page_type::{Bumper, PageType};
@@ -125,11 +125,11 @@ impl Page {
             true => match PublicProfile::find(&ctx.air, my_name) {
                 Some(public) => Page::Refreshing(Box::new(Watching::new(ContractWatch::new(public),
                     |_: &mut Context, _: &Theme, profile: Instance<PublicProfile>| {
-                        PublicProfile::editing(profile, vec![], None, None, None, 0.0.into())
+                        PublicProfile::editing(profile, vec![], None, None, None, false.into())
                     }))),
                 None => Page::Refreshing(Box::new(Watching::new(ContractWatch::new(profile.clone()),
                     |ctx: &mut Context, _: &Theme, profile: Instance<Profile>| {
-                        Profile::editing(true, profile, ctx.window.is_mobile, None, None, 0.0.into())
+                        Profile::editing(true, profile, ctx.window.is_mobile, None, None, false.into())
                     }))),
             },
             false => Page::Refreshing(Box::new(Watching::new(
@@ -246,7 +246,11 @@ impl PageBuilder for MessagingPage {
 #[derive(Debug, Component, Clone)]
 pub struct StackPage(Stack, PageView);
 
-impl AppPage for StackPage {}
+impl AppPage for StackPage {
+    fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
+        !self.1.handle_event(ctx, event)
+    }
+}
 impl Deref for StackPage {
     type Target = PageView;
     fn deref(&self) -> &PageView {&self.1}

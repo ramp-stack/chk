@@ -12,7 +12,7 @@ use crate::blocking::Block;
 use crate::design_system::{Callback, Color, Icons, ListItemView, Theme};
 use crate::{ContactInvitations, FormComplete, FormSubmit, FormValues};
 use crate::profiles::Profile;
-pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number};
+pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number, Value};
 
 mod action;
 pub use action::*;

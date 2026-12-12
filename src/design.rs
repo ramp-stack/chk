@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use std::{collections::BTreeMap, future::Future, rc::Rc, time::Duration};
 
-use crate::{State, FormItem, FormValidState, FormValues, Watcher};
+use crate::{DeferredAction, State, FormItem, FormValidState, FormValues, Watcher};
 use crate::form::{FormQuery, SubmitRequest};
 use crate::design_system::{
     Theme, PlaybackBadge, AvatarContent, Footer, FormEvent, Header, PageEvent, SendEvent,
@@ -240,6 +240,11 @@ impl PageView {
         update(ctx, self, value);
     }
     pub fn handle_event(&mut self, ctx: &mut Context, event: &dyn DynEvent) -> bool {
+        if let Some(action) = event.downcast_ref::<DeferredAction>() {
+            let action = action.clone();
+            self.spawn(async move {action.complete().await}, |ctx, _, mut callback| callback(ctx));
+            return true;
+        }
         if let Some(query) = event.downcast_ref::<FormQuery>() {
             self.refresh_values(ctx);
             query.collect(self.values());

@@ -17,14 +17,14 @@ use crate::design_system::{
     AvatarContent, Content, Footer, Header, Icons, PageCallbacks, PageView, Selector,
     TextSize, TextStyle, Theme,
 };
-use crate::items::{Action, ActionItem, Display, ListItem};
+use crate::items::{Action, ActionItem, DeferredAction, Display, ListItem};
 pub use crate::items::{FormAction, FormItem, FormValidState, NumberVariant, State};
 use crate::messages::ChatRoom;
 use crate::profiles::Profile;
 use crate::{Bumper, ContactInvitations, Flow, Page, PageType};
 
 mod runtime;
-pub use runtime::{DeferredSubmit, FormHost, FormQuery, Submission, SubmitFinished, SubmitRequest};
+pub use runtime::{FormQuery, Submission, SubmitFinished, SubmitRequest};
 
 #[derive(Debug, Clone)]
 pub struct Success {
@@ -45,11 +45,17 @@ impl Success {
             let mut getter = getter.clone();
             let mut on_submit = on_submit.clone();
             let mut values = None;
+            let mut submission = Submission::default();
             let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
-                let Some(new) = event.downcast_ref::<FormValues>() else {return false;};
+                let Some(new) = event.downcast_ref::<FormValues>() else {
+                    return submission.handle(ctx, page, event, &event_theme, None);
+                };
                 if values.as_ref() == Some(new) {return true;}
                 values = Some(new.clone());
-                if let Some(mut submit) = on_submit.take() {submit(ctx, new).run(ctx, &event_theme);}
+                if let Some(mut submit) = on_submit.take() {
+                    let result = submit(ctx, new);
+                    submission.start(page, result, ctx, &event_theme, None);
+                }
                 let (icon, description) = getter(new.clone());
                 let items = vec![Display::icon(icon), Display::Text {
                     text: description, size: TextSize::H4,
@@ -379,7 +385,13 @@ impl FormComplete {
                 (Flow::new(vec![Page::Static(Box::new(page))]).build(ctx, theme))(ctx, theme);
             }
             FormComplete::Pending(pending) => {
-                ctx.emit(DeferredSubmit(pending.clone()))
+                let pending = pending.clone();
+                let theme = theme.clone();
+                ctx.emit(DeferredAction::new(async move {
+                    let result = pending.await.resolved().await;
+                    Box::new(move |ctx: &mut Context| result.clone().run(ctx, &theme))
+                        as Box<dyn ptsd::utils::Callback>
+                }));
             }
             FormComplete::Continue | FormComplete::Stay => {}
         }

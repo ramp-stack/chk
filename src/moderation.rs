@@ -17,7 +17,6 @@ use crate::messages::{ChatRoom, Message, MessageContent};
 
 pub use ::moderation::contracts;
 pub use ::moderation::ModerationConfig;
-#[cfg(feature = "media-filtering")]
 pub mod filtering;
 
 /// Opt-in reporting, appeals and signed messaging bans for an app's scope.
@@ -26,21 +25,13 @@ pub mod filtering;
 pub struct Moderation {
     air: Air,
     config: ModerationConfig,
-    #[cfg(feature = "media-filtering")]
     filter: Option<filtering::LocalFilter>,
 }
 
 impl Moderation {
-    pub fn new(
-        ctx: &mut Context, config: ModerationConfig,
-        #[cfg(feature = "media-filtering")] filter: Option<filtering::LocalFilter>,
-    ) -> Self {
+    pub fn new(ctx: &Context, config: ModerationConfig, filter: Option<filtering::LocalFilter>) -> Self {
         if let Some(authority) = config.authority {ctx.air.start::<ModerationDiscovery>((config.id, authority));}
-        Moderation {
-            air: ctx.air.clone(), config,
-            #[cfg(feature = "media-filtering")]
-            filter,
-        }
+        Moderation {air: ctx.air.clone(), config, filter}
     }
 
     pub fn registry(&self) -> Option<Instance<BanRegistry>> {
@@ -226,12 +217,10 @@ impl MessagingPolicy for Moderation {
         }))
     }
 
-    #[cfg(feature = "media-filtering")]
     fn check_received(&self, ctx: &mut Context, body: &MessageContent) -> Option<crate::messaging::MediaCheck> {
         self.filter.as_ref()?.check_received(ctx, body)
     }
 
-    #[cfg(feature = "media-filtering")]
     fn prepare_received(&self, ctx: &mut Context, body: &MessageContent) -> Option<crate::messaging::MediaPreparation> {
         self.filter.as_ref()?.prepare_received(ctx, body)
     }

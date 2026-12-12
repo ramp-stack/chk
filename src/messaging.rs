@@ -2,11 +2,11 @@ use futures::{FutureExt, StreamExt, future::{LocalBoxFuture, Shared}, stream::Fu
 use prism::{Context, air::{Id, Instance, Name}};
 
 use std::{
-    cell::RefCell, collections::{HashMap, HashSet, VecDeque}, fmt::Debug, future::Future,
+    cell::{OnceCell, RefCell}, collections::{HashMap, HashSet, VecDeque}, fmt::Debug, future::Future,
     pin::Pin, rc::{Rc, Weak},
 };
 
-use crate::{Action, ActionItem, Bumper, Display, Flow, Offset, Page, PageType, Theme, Watcher};
+use crate::{Action, ActionItem, App, Bumper, Display, Flow, Moderation, Offset, Page, PageType, Theme, Watcher};
 use crate::design_system::{MediaProgress, MediaProgressWeak, MediaState, SendEvent, VideoClip};
 use crate::messages::{ChatRoom, Message, MessageContent};
 
@@ -15,6 +15,8 @@ type SendStates = Rc<RefCell<HashMap<(Name, Id), Weak<RefCell<crate::messages::A
 type MediaWork = Shared<LocalBoxFuture<'static, ()>>;
 
 type LeftGroupCache = Rc<RefCell<HashMap<(Name, Id), Option<Rc<crate::messages::LeftGroup>>>>>;
+
+type MessagingFactory = Rc<dyn Fn(&Context) -> Messaging>;
 
 pub type MessagingCheck = Pin<Box<dyn Future<Output = Result<(), String>>>>;
 /// True only when the app's local check flags received media for a warning.
@@ -60,11 +62,33 @@ pub struct Messaging {
 }
 
 impl Messaging {
-    pub fn get(ctx: &Context) -> Messaging {ctx.resource_or_default()}
+    pub fn get(ctx: &Context) -> Messaging {
+        match ctx.resource::<MessagingFactory>() {
+            Some(initialize) => initialize(ctx),
+            None => ctx.resource_or_default(),
+        }
+    }
 
-    pub fn new(policy: Option<Rc<dyn MessagingPolicy>>, hide_received_media: bool) -> Self {
+    /// Registers a fresh session without constructing its policy or messaging state.
+    pub fn configure<A: App>(ctx: &mut Context) {
+        let messaging = OnceCell::new();
+        let initialize: MessagingFactory = Rc::new(move |ctx| {
+            messaging.get_or_init(|| {
+                let policy = A::moderation().map(|config| {
+                    Rc::new(Moderation::new(ctx, config, A::media_filter(ctx))) as Rc<dyn MessagingPolicy>
+                });
+                Messaging {
+                    policy, consent: Rc::new(MediaConsent::default()),
+                    left_groups: Rc::default(), sending: Rc::default(),
+                }
+            }).clone()
+        });
+        ctx.set_resource(initialize);
+    }
+
+    pub fn new(policy: Option<Rc<dyn MessagingPolicy>>) -> Self {
         Messaging {
-            policy, consent: Rc::new(MediaConsent::new(hide_received_media)),
+            policy, consent: Rc::new(MediaConsent::default()),
             left_groups: Rc::default(), sending: Rc::default(),
         }
     }
@@ -161,14 +185,6 @@ pub struct MediaConsent {
 }
 
 impl MediaConsent {
-    pub fn new(enabled: bool) -> MediaConsent {
-        let state = Rc::new(RefCell::new(MediaConsentState {
-            enabled, ..MediaConsentState::default()
-        }));
-        let changes = state.borrow().changed.subscribe();
-        MediaConsent {state, changes}
-    }
-
     /// Start observing the shared state from its current generation.
     pub fn subscribe(&self) -> MediaConsent {
         MediaConsent {state: self.state.clone(), changes: self.state.borrow().changed.subscribe()}
@@ -182,11 +198,7 @@ impl MediaConsent {
         let me = ctx.air.me();
         if me == author || !matches!(body, MessageContent::Photo(_) | MessageContent::Video(_)
             | MessageContent::Sticker(_) | MessageContent::Gif(_)) {return MediaState::Visible;}
-        {
-            let state = self.state.borrow();
-            if state.revealed.contains(&(me, id)) {return MediaState::Visible;}
-            if state.enabled {return MediaState::Covered;}
-        }
+        if self.state.borrow().revealed.contains(&(me, id)) {return MediaState::Visible;}
         // A video's poster and its downloaded clip are different checks. A clip
         // arriving later must not inherit the poster's result.
         let complete = match body {
@@ -398,7 +410,6 @@ impl MediaProgressEntry {
 
 #[derive(Debug)]
 struct MediaConsentState {
-    enabled: bool,
     revealed: HashSet<(Name, Id)>,
     checked: HashMap<(Name, Id, bool), MediaState>,
     progress: HashMap<(Name, Id, bool), MediaProgressEntry>,
@@ -410,7 +421,7 @@ struct MediaConsentState {
 impl Default for MediaConsentState {
     fn default() -> Self {
         MediaConsentState {
-            enabled: false, revealed: HashSet::new(), checked: HashMap::new(),
+            revealed: HashSet::new(), checked: HashMap::new(),
             progress: HashMap::new(), reviews: VecDeque::new(), active: None,
             changed: tokio::sync::watch::channel(0).0,
         }

@@ -9,7 +9,7 @@ use crate::closure::FormSubmit;
 use crate::design_system::{AvatarContent, AvatarIconStyle, Header, Icons, ProfileView, Theme};
 use crate::form::{FormItem, FormValues};
 use crate::items::{Action, Display, Input, Item};
-use crate::{ActionItem, Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Number, Page, PageType};
+use crate::{ActionItem, Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Value, Page, PageType};
 
 mod public;
 pub use public::{PublicProfile, PublicProfileAction};
@@ -183,7 +183,7 @@ impl Profile {
                 let page = if PublicProfile::from_name(ctx, name).is_some() {
                     Page::profile(&invitations, ctx, &mut profile)
                 } else {
-                    Page::from(Profile::editing(is_me, profile, ctx.window.is_mobile, None, None, 0.0.into()))
+                    Page::from(Profile::editing(is_me, profile, ctx.window.is_mobile, None, None, false.into()))
                 };
                 Flow::new(vec![page])
             }))
@@ -199,7 +199,7 @@ impl Profile {
 
     pub fn editing(
         is_me: bool, profile: Instance<Profile>, is_mobile: bool, display: Option<Vec<Display>>,
-        header: Option<(Icons, Action)>, header_badge: Number,
+        header: Option<(Icons, Action)>, header_badge: Value<bool>,
     ) -> PageType {
         let p = (*profile.pending()).clone();
         let mut saved = p.clone();

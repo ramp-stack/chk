@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::closure::{FormSubmit, ValidityFn};
-use crate::design_system::{AvatarContent, AvatarIconStyle, Icons, Number, ProfileView};
+use crate::design_system::{AvatarContent, AvatarIconStyle, Icons, Value, ProfileView};
 use crate::form::{FormItem, FormValues};
 use crate::items::{Action, Input};
 use crate::{Display, FormComplete, FormValidState, PageType};
@@ -94,7 +94,7 @@ impl PublicProfile {
     pub fn editing(
         mut profile: Instance<PublicProfile>, mut display: Vec<Display>,
         username_validation: Option<Box<dyn ValidityFn>>, avatar: Option<(Uuid, Action)>,
-        header: Option<(Icons, Action)>, header_badge: Number,
+        header: Option<(Icons, Action)>, header_badge: Value<bool>,
     ) -> PageType {
         let initial = profile.pending().clone();
         let mut saved = initial.clone();

@@ -1,7 +1,7 @@
 use futures::{stream::FuturesUnordered, StreamExt};
 use prism::Context;
-use prism::drawable::{Drawable, Instruction, LayoutTree, Rect, text::Align};
-use prism::events::{ChangeHandler, ChildEvent, DynEvent, Event, ListenCallback, ListenFuture};
+use prism::drawable::{Drawable, LayoutTree, text::Align};
+use prism::events::{ChildEvent, DynEvent, Event};
 use ptsd::content::{ContentBuilder, ContentChildren, ContentEntry};
 use ptsd::layout::{Column, Offset, Padding, Size};
 use ptsd::navigation::NavigationEvent;
@@ -10,14 +10,14 @@ use ptsd::Validate;
 use uuid::Uuid;
 
 use std::{
-    any::Any, cell::RefCell, future::Future, ops::Range, pin::Pin, rc::Rc,
+    cell::RefCell, future::Future, ops::Range, pin::Pin, rc::Rc,
 };
 
 use crate::closure::{FormSubmit, NavFn};
 use crate::design_system::{
     Callback, Content, Footer, FormEvent, Header, PageView, TextSize, TextStyle, Theme,
 };
-use crate::form::{FormComplete, FormValues};
+use crate::form::{Form, FormComplete, FormValues};
 use crate::items::{FormItem, Input};
 use crate::{PageType, StackPage};
 
@@ -32,14 +32,6 @@ impl Event for SubmitRequest {
 #[derive(Debug, Clone)]
 pub struct SubmitFinished(pub Uuid, pub FormComplete);
 impl Event for SubmitFinished {
-    fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
-        for child in children {*child.event = Some(self.clone());}
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct DeferredSubmit(pub crate::PendingSubmit);
-impl Event for DeferredSubmit {
     fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
         for child in children {*child.event = Some(self.clone());}
     }
@@ -93,9 +85,12 @@ impl Submission {
     }
 
     pub fn check_navigation(&self, id: Uuid, event: &dyn DynEvent) -> bool {
-        let Some(check) = event.downcast_ref::<FormQuery>() else {return false;};
-        if self.pending() {check.unsaved(id, true);}
-        true
+        if let Some(check) = event.downcast_ref::<FormQuery>() {
+            if self.pending() {check.unsaved(id, true);}
+            return true;
+        }
+        self.pending() && event.downcast_ref::<NavigationEvent>()
+            .is_some_and(|event| !matches!(event, NavigationEvent::Error(_)))
     }
 }
 
@@ -106,6 +101,12 @@ pub struct FormQuery {
     edits: Rc<RefCell<Option<(Uuid, bool)>>>,
 }
 impl FormQuery {
+    pub fn has_edits(ctx: &mut Context, page: &mut dyn Drawable) -> bool {
+        let check = FormQuery::default();
+        page.event(ctx, &LayoutTree::default(), Box::new(check.clone()));
+        check.edits().is_some()
+    }
+
     pub fn values(&self) -> FormValues {self.values.borrow().clone()}
     pub fn edits(&self) -> Option<(Uuid, bool)> {*self.edits.borrow()}
     pub fn collect(&self, values: FormValues) {self.values.borrow_mut().extend(values);}
@@ -117,26 +118,8 @@ impl Event for FormQuery {
     }
 }
 
-/// Owns deferred submissions and discards unsaved edits when leaving an editor.
-/// App::build installs one host for the whole interface, including incoming invitations.
-#[derive(Debug, Clone)]
-pub struct FormHost {
-    inner: Box<dyn Drawable>,
-    theme: Theme,
-    pending: Vec<crate::PendingSubmit>,
-}
-impl FormHost {
-    pub fn new(inner: impl Drawable, theme: Theme) -> Self {
-        Self {inner: Box::new(inner), theme, pending: vec![]}
-    }
-
-    pub fn has_edits(ctx: &mut Context, page: &mut dyn Drawable) -> bool {
-        let check = FormQuery::default();
-        page.event(ctx, &LayoutTree::default(), Box::new(check.clone()));
-        check.edits().is_some()
-    }
-
-    pub fn build_form(
+impl Form {
+    pub fn build_field(
         ctx: &mut Context, theme: &Theme, title: &str, content: Content,
         next: Option<NavFn>, mut on_submit: Option<Box<dyn FormSubmit>>,
     ) -> StackPage {
@@ -221,7 +204,7 @@ impl FormHost {
         };
         let focused = items.iter().position(|item| matches!(&item.input, Input::Number {..}));
         let (children, validation) =
-            FormHost::edit_children(ctx, theme, items.clone(), display.clone(), None);
+            Form::edit_children(ctx, theme, items.clone(), display.clone(), None);
         let mut content = Content::with_children(Offset::Start, children, validation, focused);
         let id = content.id();
         let on_primary: Box<dyn Callback> =
@@ -266,18 +249,22 @@ impl FormHost {
                     _ => {}
                 }
             }
-            if let Some(EditDiscard(target)) = event.downcast_ref::<EditDiscard>() {
-                if *target != id {return false;}
-                let (children, _) = FormHost::edit_children(
-                    ctx, &event_theme, items.clone(), display.clone(), Some(&saved_values),
-                );
-                page.content_mut().replace(ctx, children, false);
-                if let Some(focused) = focused {page.content_mut().reveal_child(focused);}
+            if let Some(navigation) = event.downcast_ref::<NavigationEvent>() {
+                if matches!(navigation, NavigationEvent::Error(_)) {return false;}
+                if submission.pending() {return true;}
                 page.refresh_values(ctx);
-                values = Some(page.values());
-                page.disable_actions(!valid || page.values() == saved_values || submission.pending());
-                ctx.emit(FormEvent::Refresh(id));
-                return true;
+                if !matches!(navigation, NavigationEvent::Push(..)) && page.values() != saved_values {
+                    let (children, _) = Form::edit_children(
+                        ctx, &event_theme, items.clone(), display.clone(), Some(&saved_values),
+                    );
+                    page.content_mut().replace(ctx, children, false);
+                    if let Some(focused) = focused {page.content_mut().reveal_child(focused);}
+                    page.refresh_values(ctx);
+                    values = Some(page.values());
+                    page.disable_actions(true);
+                    ctx.emit(FormEvent::Refresh(id));
+                }
+                return false;
             }
             let finished = if let Some(SubmitRequest(target)) = event.downcast_ref() {
                 if *target != id {return false;}
@@ -320,67 +307,8 @@ impl FormHost {
         );
         StackPage::new(page)
     }
-
-}
-impl Drawable for FormHost {
-    fn request_width(&mut self) -> (f32, f32) {self.inner.request_width()}
-    fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
-    fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
-    fn draw(&self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) -> Vec<Instruction> {
-        self.inner.draw(layout, offset, bound)
-    }
-    fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
-        if let Some(deferred) = event.downcast_ref::<DeferredSubmit>() {
-            self.pending.push(deferred.0.clone());
-            return;
-        }
-        if let Some(navigation) = event.downcast_ref::<NavigationEvent>() {
-            // Push preserves the current page (pickers and dialogs must retain drafts).
-            if !matches!(navigation, NavigationEvent::Error(_)) {
-                let check = FormQuery::default();
-                self.inner.event(ctx, layout, Box::new(check.clone()));
-                if let Some((id, saving)) = check.edits() {
-                    if saving {return;}
-                    if !matches!(navigation, NavigationEvent::Push(..)) {
-                        self.inner.event(ctx, layout, Box::new(EditDiscard(id)));
-                    }
-                }
-            }
-        }
-        self.inner.event(ctx, layout, event);
-    }
-    fn changed(&mut self) -> ListenFuture<'_> {
-        Box::pin(async move {
-            let mut waits = self.pending.iter().cloned().enumerate().map(|(index, pending)| {
-                Box::pin(async move {
-                    let mut result = pending.await.resolved().await;
-                    Box::new(move |target: &mut FormHost, ctx: &mut Context| {
-                        target.pending.remove(index);
-                        result.run(ctx, &target.theme);
-                    }) as ListenCallback<FormHost>
-                }) as ListenFuture<'_, FormHost>
-            }).collect::<Vec<_>>();
-            waits.push(Box::pin(async {
-                let callback = self.inner.as_mut().changed().await;
-                Box::new(move |target: &mut FormHost, ctx: &mut Context| {
-                    callback(target.inner.as_mut().as_any_mut(), ctx);
-                }) as ListenCallback<FormHost>
-            }));
-            let callback = ChangeHandler::select(waits).await;
-            Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                callback(target.downcast_mut::<FormHost>().unwrap(), ctx);
-            }) as ListenCallback
-        })
-    }
 }
 
-#[derive(Debug, Clone)]
-struct EditDiscard(Uuid);
-impl Event for EditDiscard {
-    fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
-        for child in children {*child.event = Some(self.clone());}
-    }
-}
 #[derive(Clone)]
 struct FormValidation(Vec<(Range<usize>, Box<dyn ValidationFn>)>);
 impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for FormValidation {

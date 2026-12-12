@@ -5,7 +5,7 @@ pub use ptsd::{colors, Color, TextSize, image};
 pub use ptsd::utils::{Assets, Timestamp, ValidationFn};
 pub use ptsd::icons::Icons;
 pub use ptsd::avatar::{AvatarContent, AvatarIconStyle, AvatarValue};
-pub use ptsd::number::Number;
+pub use ptsd::number::{Number, Value};
 pub use ptsd::media::{
     Photo, Video, VideoClip, Sticker, StickerPack, Gif, MessageContent, SystemMessage,
     SendEvent, AttachmentEvent, MediaProgress, MediaProgressWeak,
@@ -194,10 +194,10 @@ constructors! {
 
 #[derive(Debug, Clone)]
 pub enum Header {
-    Stack {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Number},
+    Stack {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Value<bool>},
     End {title: String},
-    Home {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Number},
-    Leading {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Number},
+    Home {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Value<bool>},
+    Leading {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Value<bool>},
     Messaging {
         title: String, profiles: Vec<ProfileView>, avatar: Option<AvatarContent>,
         steps: usize, info: Option<Box<dyn Callback>>,
@@ -213,14 +213,14 @@ impl Header {
     }
 
     pub fn stack(title: &str, action: Option<(Icons, Box<dyn Callback>)>) -> Self {
-        Header::Stack {title: title.into(), action, badge: 0.0.into()}
+        Header::Stack {title: title.into(), action, badge: false.into()}
     }
     pub fn stack_end(title: &str) -> Self {Header::End {title: title.into()}}
     pub fn home(title: &str, action: Option<(Icons, Box<dyn Callback>)>) -> Self {
-        Header::Home {title: title.into(), action, badge: 0.0.into()}
+        Header::Home {title: title.into(), action, badge: false.into()}
     }
     pub fn home_leading(title: &str, action: Option<(Icons, Box<dyn Callback>)>) -> Self {
-        Header::Leading {title: title.into(), action, badge: 0.0.into()}
+        Header::Leading {title: title.into(), action, badge: false.into()}
     }
     pub fn messaging(title: String, profiles: Vec<ProfileView>, avatar: Option<AvatarContent>, steps: usize, info: Option<Box<dyn Callback>>) -> Self {
         Header::Messaging {title, profiles, avatar, steps, info}

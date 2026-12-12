@@ -80,10 +80,12 @@ waker machinery. CHK does not enable the library's executor feature. There is no
 
 ## App integration and initial values
 
-`App::build` creates the interface and calls `App::wrap(ctx, theme, interface)` with
-the same theme used by its pages. Apps with call, file, or media runtime wrappers
-use this hook. Optional terms are accepted before the normal interface, messaging
-policy, and wrapper are created. `App::theme() -> Theme` is the single app theming
+`App::build(ctx)` creates the interface using the app's theme and roots. CHK does not expose
+an app-wide drawable wrapping hook. During normal startup, `AccountHost` loads the accounts, selects the active
+AIR identity and registers the shared manager in the context before constructing the app.
+Account switches rebuild the app using the same manager. A direct build in a fresh context
+uses its current AIR identity without account management. Optional terms are
+accepted before the normal interface is created. `App::theme() -> Theme` is the single app theming
 method, used during normal startup, terms acceptance and resumed device linking.
 Construct the backend, load assets and configure visual resources together in this method.
 For standard styling, use `ChkTheme::Dark(color).build::<Self::DesignSystem>(assets)`.
@@ -130,10 +132,19 @@ or changing the constructed widget tree.
 are discovered through its existing image resources. Design-system adapters expose loaded
 image keys through `DesignSystem::image_names`; CHK owns the avatar-folder convention and labels.
 Messaging, account management, and GIF retrieval are context-owned capabilities.
-`Messaging::get(ctx)` retrieves the current messaging policy and its media-consent work.
-`Accounts::get(ctx)` retrieves account management inside a running `Application`.
-`ptsd::media::Gifs::get(ctx)`
-provides GIF search and downloads independently of the selected design system.
+`Application` registers a deferred messaging initializer. The first `Messaging::get(ctx)`
+constructs moderation from `App::moderation()` and the optional `App::media_filter(ctx)`,
+then creates the shared messaging state; subsequent calls reuse it. Building an interface
+for another account registers a fresh initializer.
+Apps that never use messaging do not construct its policy, moderation service, or media-consent state.
+Received media has no blanket hide setting. Configured moderation checks can still cover
+flagged media, which the user can choose to reveal.
+`Accounts::get(ctx)` returns the shared account manager registered by `AccountHost`, or `None`
+when no manager is registered. Profile and terms pages use it for their account controls.
+`ptsd::media::Gifs::get(ctx)` creates the shared GIF service on first use and provides
+search and downloads independently of the selected design system. Giphy key configuration
+belongs to that service. Public profiles are initialized by their profile consumers,
+not by `Application` startup.
 
 ## Frontend development setup
 
@@ -203,10 +214,15 @@ results and introduces no result limit. Contacts and messages use this same comp
 
 Standard screens are associated functions on `Root`, `Page`, `PageType`, and `Form`. Chat applications can construct
 their navigation directly, including the user's avatar on the Profile tab.
-`Header::Home`, `Header::Stack`, and `Header::Leading` accept a live `badge: Number`
-for their action icon; the standard constructors default to zero. Edit pages forward
+`Root`, `RootInfo`, `RootIcon`, and `ProfileMode` live together in `root.rs` and are
+re-exported at the crate root.
+`Header::Home`, `Header::Stack`, and `Header::Leading` accept a live `badge: Value<bool>`
+for their action icon; the standard constructors default to false. Edit pages forward
 their `header_badge` through the same design-system interface. Badge updates are
 independent of form rebuilding and preserve unsaved edits.
+Root constructors accept `false`, `true`, or `Value::watch(source, listen, value)`;
+the watcher returns whether anything needs attention. Numeric displays use the same
+watching mechanism through `Number = Value<f64>`.
 The Profile tab watches the saved avatar, including synced changes, and refreshes
 when shown if changes arrived while navigation was hidden:
 
@@ -395,8 +411,9 @@ Return `FormComplete::Continue` on success to advance to the next flow step, or
 Use `Stay` to remain on the current page, `Replace(page)` to replace the flow, and
 `Reset(callback)` to return to the root and run a callback. Return a completion outcome
 instead of navigating from inside the submit callback, so CHK finishes save bookkeeping first.
-Page-owned submissions, watches and delays use `PageView::spawn`; independent action
-submissions use the form host. Both resolve the same `FormComplete` outcomes.
+Submissions, watches, delays and deferred actions use the owning page's `PageView::spawn`.
+`FormComplete::run` routes a pending action through `DeferredAction` to the active page;
+dropping that page releases its task and prevents a late completion from changing another page.
 Form values are collected using their `FormItem` handles through `Control`, not by downcasting page wrappers
 or indexing their children. Discard restores saved values instead of a saved widget tree.
 `Bumper::Custom` runs a synchronous action before continuing. Work that must finish before
@@ -404,10 +421,13 @@ navigation returns `FormComplete::pending` through a form submission or review c
 
 Edit pages enable Save only for valid changes. Successful saves update the
 baseline to the submitted values; failed saves keep the draft dirty. Edits made
-while a save is pending remain unsaved. Leaving an active dirty editor offers
-Save and leave, Discard changes, or Keep editing. Pushed pickers and dialogs retain
-the editor underneath them. `App::build` installs the form host automatically;
-custom interfaces should wrap their interface in `FormHost`.
+while a save is pending remain unsaved. Leaving an active dirty editor discards its
+unsaved changes. Pushed pickers and dialogs retain the editor underneath them.
+`Form::build_field` and `Form::build_edit` install their behavior on each page;
+there is no application-wide form wrapper. Navigation calls the active page's
+`AppPage::before_navigation` before changing pages. Forms block navigation while saving;
+editors also restore their saved values when leaving. Custom navigation implementations
+must call the same hook before leaving a page; PTSD's `Pages` handles this automatically.
 
 ## Group conversations
 
@@ -515,9 +535,8 @@ keeps it selected. Create a fresh `Selector` for each independent input.
 
 `App::build` constructs the interface without retaining the application in an event callback.
 Handle application events with `#[on_event] impl OnEvent<E>` on the component that owns the
-behavior. Pages handle local actions; an application-owned root wrapping the built interface
-can handle actions shared by multiple pages. That root receives events before the interface, and
-returns the events that should continue to the interface.
+behavior. Pages handle local actions. App-wide call, file and media runtime integration
+will be designed separately; CHK has no generic app wrapper hook.
 
 ## Refreshing pages
 
@@ -659,7 +678,7 @@ Only the typing portion updates as activity changes, preserving the composer dra
 acknowledgements, messaging-ban alerts, and appeals.
 Apps opt in through `App::moderation() -> Option<ModerationConfig>`. Construct the
 configuration with `ModerationConfig::new(id, app_name, authority, recipient)`;
-the default messaging policy uses it automatically. The default is `None`.
+`Messaging::configure` uses it when messaging is first accessed. The default is `None`.
 One stable ID replaces the app's scope struct and its separate ban/report/discovery methods.
 Use different IDs for separate apps, even when one team moderates both.
 `ModerationConfig` belongs to the shared `moderation` crate and is re-exported by CHK.
@@ -667,13 +686,17 @@ Its `export(path)` method writes public JSON settings for that crate's standalon
 `moderation --config APP.json` executable. Signing keys and mail credentials stay on the server.
 The new protocol requires migration of previously deployed scope-based state before rollout.
 
-Enable `media-filtering` to add `moderation::filtering::LocalFilter`, then construct
-the policy in `App::messaging` with `Moderation::new(ctx, AppType::moderation()?, Some(filter))`.
+Apps can provide
+`App::media_filter(ctx: &Context) -> Option<moderation::filtering::LocalFilter>`.
+The hook is always available and defaults to `None`. CHK attaches the supplied filter to the
+configured moderation policy;
+apps do not construct `Moderation` or wrap it in `Rc`.
 `LocalFilter::new(&ctx.hardware, cache_namespace)`
 takes a stable, app-owned namespace. CHK handles scanning, native-model loading,
 progressive previews, and persistent verdict caching. The separate `moderation`
 crate owns the shared protocol contracts and bundled model assets.
-Without that feature CHK does not compile or bundle these classifier dependencies.
+Filtering is configured through the app hook, without a CHK feature flag. Classifier dependencies
+are part of CHK; models are initialized only when an app supplies a filter.
 See [model notices](../moderation/moderation/model-NOTICE.txt) for licenses and limitations.
 
 Reports contain the reporter's and subject's AirNames, the selected reason, and
@@ -693,10 +716,13 @@ The service retains evidence review for older clients and stored reports, but
 reports from updated CHK apps have no attached content to classify.
 
 `App::terms()` optionally returns `Vec<(String, String)>` sections, each containing
-a title and terms text. CHK builds the terms page and waits for the current
-profile's `terms_of_service_accepted` flag before opening the app. Agree uses
-`ProfileAction::AcceptTermsOfService`. Returning `None` leaves startup ungated.
-Invitations are queued while terms are shown and dispatched after acceptance.
+a title and terms text. `TermsOfService` in `src/terms_of_service.rs` owns the page,
+profile ownership and acceptance checks, Agree action, asynchronous waiting and transition
+to the app. `Application` owns only entry-point and normal-interface setup; it stores
+no terms state. The persisted `terms_of_service_accepted` flag and
+`ProfileAction::AcceptTermsOfService` remain part of the profile contract.
+Returning `None` leaves startup ungated. Invitations are queued while terms are shown
+and dispatched after acceptance, and saved-profile switching remains available on the terms screen.
 
 ## Platform Support
 

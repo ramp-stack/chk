@@ -1,9 +1,11 @@
+use futures::{FutureExt, future::{LocalBoxFuture, Shared}};
 use prism::air::{Instance, Name};
+use prism::events::{ChildEvent, Event};
 use prism::hardware::Data;
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, fmt, future::Future, rc::Rc};
 
 use crate::blocking::{Block, BlockAction};
 use crate::design_system::{
@@ -17,6 +19,8 @@ use crate::messages::{
 use crate::profiles::Profile;
 use crate::{ContactInvitations, FormComplete, Page};
 
+type DeferredCallback = Shared<LocalBoxFuture<'static, Box<dyn ptsd::utils::Callback>>>;
+
 /// Ready-to-render action data; CHK owns labels and callbacks.
 #[derive(Clone, Debug)]
 pub struct ActionPresentation {
@@ -24,6 +28,27 @@ pub struct ActionPresentation {
     pub active: Option<String>,
     pub icon: Icons,
     pub on_click: Box<dyn Callback>,
+}
+
+/// The active page owns the work and applies its callback while that page is alive.
+#[derive(Clone)]
+pub struct DeferredAction(DeferredCallback);
+impl DeferredAction {
+    pub fn new(future: impl Future<Output = Box<dyn ptsd::utils::Callback>> + 'static) -> Self {
+        DeferredAction(future.boxed_local().shared())
+    }
+
+    pub async fn complete(&self) -> Box<dyn ptsd::utils::Callback> {self.0.clone().await}
+}
+impl fmt::Debug for DeferredAction {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DeferredAction")
+    }
+}
+impl Event for DeferredAction {
+    fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
+        for child in children {*child.event = Some(self.clone());}
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -18,7 +18,7 @@ use crate::form::SubmitRequest;
 use crate::profiles::Profile;
 use crate::items::{Action, Display, Item};
 use crate::{
-    ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, ListWatch, NavFn, Number,
+    ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, ListWatch, NavFn, Value,
     Page, PageType, ValueItem, Watcher,
 };
 pub use crate::design_system::{MessageContent, SystemMessage, Sticker, StickerPack, Gif};
@@ -479,11 +479,11 @@ impl RoomReadState {
         })
     }
 
-    pub fn badge(air: &Air, hardware: &Hardware) -> Number {
+    pub fn badge(air: &Air, hardware: &Hardware) -> Value<bool> {
         let me = air.me();
         let air = air.clone();
         let hardware = hardware.clone();
-        Number::watch(
+        Value::watch(
             (ListWatch::new(air.instances::<ChatRoom>()),
              ListWatch::new(air.instances::<RoomReadState>()),
              ListWatch::new(air.instances::<MessageRequest>())),
@@ -495,17 +495,17 @@ impl RoomReadState {
                     let read = instance.pending();
                     (read.owner == me).then(|| (read.room, read.clone()))
                 }).collect::<BTreeMap<_, _>>();
-                rooms.snapshot().iter().map(|instance| {
+                rooms.snapshot().iter().any(|instance| {
                     let room = instance.pending();
-                    if !room.members.contains(&me) {return 0;}
+                    if !room.members.contains(&me) {return false;}
                     match requests.status(&room) {
-                        MessageRequestStatus::Declined => 0,
-                        MessageRequestStatus::Pending => 1,
+                        MessageRequestStatus::Declined => false,
+                        MessageRequestStatus::Pending => true,
                         MessageRequestStatus::Accepted => {
-                            RoomReadState::unread(&room, me, reads.get(&instance.id())).count()
+                            RoomReadState::unread(&room, me, reads.get(&instance.id())).next().is_some()
                         }
                     }
-                }).sum::<usize>() as f64
+                })
             },
         )
     }

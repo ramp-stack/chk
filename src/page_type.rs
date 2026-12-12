@@ -7,9 +7,9 @@ use ptsd::navigation::{AppPage, NavigationEvent};
 use crate::closure::{FormSubmit, NavFn};
 use crate::design_system::{
     AvatarIconStyle, Callback, Content, Footer, Header, Icons, PageLifecycle,
-    Number, QrCodeFound, Theme,
+    Value, QrCodeFound, Theme,
 };
-use crate::form::{FormHost, FormItem};
+use crate::form::{Form, FormItem};
 use crate::items::{Action, Display, Input, Item};
 use crate::messages::{ChatRoom, Photo, Video};
 use crate::profiles::Profile;
@@ -41,7 +41,7 @@ pub enum PageType {
     Edit {
         title: String,
         header: Option<(Icons, Action)>,
-        header_badge: Number,
+        header_badge: Value<bool>,
         items: Vec<FormItem>,
         display: Vec<Display>,
         on_save: Box<dyn FormSubmit>,
@@ -117,7 +117,7 @@ impl PageType {
     pub fn edit(title: &str, header: Option<(Icons, Action)>, items: Vec<FormItem>, display: Vec<Display>, on_save: Box<dyn FormSubmit>) -> Self {
         PageType::Edit {
             title: title.to_string(),
-            header, header_badge: 0.0.into(), items, display, on_save,
+            header, header_badge: false.into(), items, display, on_save,
         }
     }
 
@@ -263,7 +263,7 @@ impl PageType {
         );
         let save = ChatRoom::save_group(room, photo.clone(), name.clone());
         PageType::Edit {
-            title: "Edit group".into(), header: None, header_badge: 0.0.into(),
+            title: "Edit group".into(), header: None, header_badge: false.into(),
             items: vec![photo, name], display: vec![], on_save: save,
         }
     }
@@ -295,11 +295,11 @@ impl PageType {
                 let content = Content::new(Offset::Start,
                     field.input.build(theme, ctx.window.is_mobile, true, Some(field)),
                     field.validation.clone());
-                Box::new(FormHost::build_form(
+                Box::new(Form::build_field(
                     ctx, theme, &field.title, content, next, on_submit.clone(),
                 ))
             }
-            PageType::Edit { .. } => Box::new(FormHost::build_edit(self, ctx, theme, false)),
+            PageType::Edit { .. } => Box::new(Form::build_edit(self, ctx, theme, false)),
         }
     }
 
@@ -367,7 +367,7 @@ impl PageType {
     pub fn build_root(&self, ctx: &mut Context, theme: &Theme) -> Box<dyn AppPage> {
         match self {
             PageType::Content { .. } => Box::new(self.build_content(ctx, theme, true, None, 1)),
-            PageType::Edit { .. } => Box::new(FormHost::build_edit(self, ctx, theme, true)),
+            PageType::Edit { .. } => Box::new(Form::build_edit(self, ctx, theme, true)),
             PageType::Form { .. } => {
                 panic!("Not an accepted root type");
             }

@@ -18,7 +18,7 @@ use crate::profiles::{Profile, PublicProfile};
 use crate::typing::TypingState;
 use crate::{
     Action, App, AvatarPurpose, Bumper, Context, Display, Flow, FormComplete, FormItem, FormValues,
-    ListItem, ListWatch, Number, Offset, Page, PageType, Theme, Watcher,
+    ListItem, ListWatch, Value, Offset, Page, PageType, Theme, Watcher,
 };
 
 mod link;
@@ -31,7 +31,7 @@ pub enum ProfileVisibility {Private, Public}
 pub struct Accounts(Rc<RefCell<AccountState>>);
 
 impl Accounts {
-    pub fn get(ctx: &Context) -> Option<Accounts> {ctx.resource::<Option<Accounts>>().flatten()}
+    pub fn get(ctx: &Context) -> Option<Accounts> {ctx.resource()}
 
     pub fn can_switch(&self) -> bool {self.0.borrow().profiles.len() > 1}
 
@@ -53,17 +53,17 @@ impl Accounts {
         state.profiles[state.selected].visibility
     }
 
-    pub fn badge(&self, ctx: &Context) -> Number {
+    pub fn badge(&self, ctx: &Context) -> Value<bool> {
         let state = self.0.borrow();
         let badges = state.profiles.iter().enumerate().filter(|(index, _)| *index != state.selected)
             .map(|(_, profile)| RefCell::new(RoomReadState::badge(&profile.air, &ctx.hardware)))
             .collect::<Vec<_>>();
-        if badges.is_empty() {return 0.0.into();}
-        Number::watch(badges, async |badges| {
+        if badges.is_empty() {return false.into();}
+        Value::watch(badges, async |badges| {
             let mut waits = badges.iter_mut().map(|badge| Box::pin(badge.get_mut().changed()))
                 .collect::<FuturesUnordered<_>>();
             waits.next().await;
-        }, |badges, _| badges.iter().map(|badge| badge.borrow_mut().value()).sum())
+        }, |badges, _| badges.iter().fold(false, |visible, badge| badge.borrow_mut().value() || visible))
     }
 
     pub fn picker(&self, ctx: &Context) -> Page {
@@ -218,13 +218,14 @@ impl<A: App> AccountHost<A> {
     pub fn new(ctx: &mut Context) -> AccountHost<A> {
         let accounts = Accounts::load(ctx, A::name());
         ctx.air = accounts.active();
+        ctx.set_resource(accounts.clone());
         let loading = accounts.linking(ctx).then(|| ctx.air.clone());
         let (inner, theme) = if loading.is_some() {
             let app = A::new(ctx);
             let theme = app.theme();
             (AccountHost::<A>::loading_page(ctx, &theme), theme)
         } else {
-            let inner = A::new(ctx).build_with_accounts(ctx, Some(accounts.clone()));
+            let inner = A::new(ctx).build(ctx);
             (inner, ctx.resource::<Theme>().unwrap())
         };
         AccountHost {inner, accounts, theme, link: None, loading, app: PhantomData}
@@ -276,7 +277,7 @@ impl<A: App> Drawable for AccountHost<A> {
         if event.downcast_ref::<NavigationEvent>().is_some() && let Some(link) = self.link.take() {
             link.cancel();
             if link.receiving() {
-                self.inner = A::new(ctx).build_with_accounts(ctx, Some(self.accounts.clone()));
+                self.inner = A::new(ctx).build(ctx);
                 self.theme = ctx.resource::<Theme>().unwrap();
                 return;
             }
@@ -310,7 +311,7 @@ impl<A: App> Drawable for AccountHost<A> {
             ctx.air = self.accounts.active();
             self.loading = self.accounts.linking(ctx).then(|| ctx.air.clone());
             self.inner = if self.loading.is_some() {AccountHost::<A>::loading_page(ctx, &self.theme)}
-                else {A::new(ctx).build_with_accounts(ctx, Some(self.accounts.clone()))};
+                else {A::new(ctx).build(ctx)};
             if self.loading.is_none() {self.theme = ctx.resource::<Theme>().unwrap();}
         } else {self.inner.event(ctx, layout, event);}
     }
@@ -321,7 +322,7 @@ impl<A: App> Drawable for AccountHost<A> {
                 air.loaded().await;
                 return Box::new(|target: &mut dyn Any, ctx: &mut Context| {
                     let target = target.downcast_mut::<AccountHost<A>>().unwrap();
-                    target.inner = A::new(ctx).build_with_accounts(ctx, Some(target.accounts.clone()));
+                    target.inner = A::new(ctx).build(ctx);
                     target.theme = ctx.resource::<Theme>().unwrap();
                     let key = format!("{}.linking", target.accounts.0.borrow().key);
                     ctx.hardware.set_cache(&key, &Data::Text(String::new()))
@@ -423,7 +424,7 @@ impl Event for AccountEvent {
 }
 
 #[derive(Clone, Debug)]
-struct AccountList(Vec<((ListWatch<Profile>, ListWatch<PublicProfile>), Number)>);
+struct AccountList(Vec<((ListWatch<Profile>, ListWatch<PublicProfile>), Value<bool>)>);
 impl Watcher for AccountList {
     type Output = Vec<bool>;
     async fn next(&mut self) -> Option<()> {
@@ -439,7 +440,7 @@ impl Watcher for AccountList {
     fn get(&mut self, ctx: &mut Context) -> Vec<bool> {
         self.0.iter_mut().map(|(profiles, badge)| {
             profiles.get(ctx);
-            badge.value() > 0.0
+            badge.value()
         }).collect()
     }
 }

@@ -6,7 +6,7 @@ use uuid::Uuid;
 use std::mem::{Discriminant, discriminant};
 
 use crate::design_system::{FormEvent, Theme};
-use crate::form::FormHost;
+use crate::form::FormQuery;
 use crate::{PageType, PageBuilder, NavFn, StackPage};
 
 #[derive(Debug, Clone, Copy)]
@@ -41,7 +41,11 @@ pub struct Listener {
     retry: bool,
 }
 
-impl AppPage for Listener {}
+impl AppPage for Listener {
+    fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
+        self.page.before_navigation(ctx, event)
+    }
+}
 
 impl Listener {
     pub fn new(ctx: &mut Context, theme: &Theme, mut builder: Box<dyn PageBuilder>, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Self {
@@ -67,7 +71,7 @@ impl Listener {
         self.retry = false;
         let page_type = self.builder.build(ctx, &self.theme);
         let kind = discriminant(&page_type);
-        if kind == self.kind && FormHost::has_edits(ctx, self.page.as_mut()) {
+        if kind == self.kind && FormQuery::has_edits(ctx, self.page.as_mut()) {
             self.deferred = true;
             return;
         }
