@@ -1,8 +1,12 @@
 #![doc(html_logo_url = "https://raw.githubusercontent.com/ramp-stack/chk/main/logo.png")]
 
 pub use prism::{Context, events::{DynEvent, Event, OnEvent}};
-use prism::drawable::Drawable;
+use prism::drawable::{Component, Drawable};
+use prism::events::{OnChange, on_change};
+use ptsd::layout::Stack;
 pub use ptsd::{Validate, Validator, Watched, layout::Offset, utils::{Timestamp, Assets}};
+
+use std::{fmt, rc::Rc};
 
 extern crate self as chk;
 
@@ -18,7 +22,7 @@ pub mod invitations;
 pub use invitations::{Invitations, InvitationLinks, ContactInvitations, ContractDelivery};
 
 pub mod messaging;
-pub use messaging::{Messaging, MessagingCheck, MessagingPolicy};
+pub use messaging::ReceivedMedia;
 
 pub mod moderation;
 pub use moderation::{Moderation, ModerationConfig};
@@ -38,6 +42,7 @@ pub mod page;
 pub use page::*;
 pub mod air;
 pub use air::*;
+pub use profiles::ProfileFeature;
 
 pub mod root;
 pub use root::{Root, RootInfo, RootIcon, ProfileMode};
@@ -53,8 +58,6 @@ pub use design::{
     InputControl, Control, PageSurface, PageView, AvatarSurface, AvatarView, CameraSurface,
     CameraView, PlaybackSurface, VideoView, ComposerDraft,
 };
-
-mod typing_ui;
 
 pub trait App: Sized + 'static {
     type DesignSystem: crate::DesignSystem;
@@ -76,7 +79,7 @@ pub trait App: Sized + 'static {
     fn build(self, ctx: &mut Context) -> Box<dyn Drawable> {
         let invitations = self.invitations(ctx);
         if let Some(invitations) = &invitations {invitations.attach(ctx);}
-        TermsOfService::<Self>::build(ctx, self, invitations)
+        Application::<Self>::interface(Rc::new(self), ctx, invitations)
     }
 }
 
@@ -97,19 +100,71 @@ impl Default for ChkTheme {
     fn default() -> Self {ChkTheme::Dark(Color::from_hex("#ffdd00", 255))}
 }
 
-pub struct Application<A: App>(std::marker::PhantomData<A>);
+#[derive(Component)]
+pub struct Application<A: App> {
+    layout: Stack,
+    inner: Box<dyn Drawable>,
+    #[skip]
+    app: Option<Rc<A>>,
+    #[skip]
+    invitations: Option<Invitations<A::Invitation>>,
+    #[skip]
+    ready: Rc<tokio::sync::Notify>,
+}
 
 impl<A: App> Application<A> {
-    pub fn interface(app: &A, ctx: &mut Context, invitations: Option<Invitations<A::Invitation>>) -> Box<dyn Drawable> {
-        Messaging::configure::<A>(ctx);
+    pub fn interface(app: Rc<A>, ctx: &mut Context, invitations: Option<Invitations<A::Invitation>>) -> Box<dyn Drawable> {
         let theme = app.theme();
         ctx.set_resource(theme.clone());
+        if let Some(terms) = app.terms() {
+            let profile = profiles::Profile::me(ctx);
+            if !TermsOfService::accepted(&profile, ctx.air.me()) {
+                let ready = Rc::new(tokio::sync::Notify::new());
+                let resume = ready.clone();
+                let on_accepted = Box::new(move |_: &mut Context| resume.notify_one());
+                let page = TermsOfService::page(ctx, profile, terms, on_accepted);
+                let root = RootInfo::icon(ctx, &theme, Icons::Info, "Terms", Root(page), false);
+                return Box::new(Application {
+                    layout: Stack::default(), inner: theme.interface(ctx, vec![root], None),
+                    app: Some(app), invitations, ready,
+                });
+            }
+        }
+        Moderation::configure::<A>(ctx);
+        ReceivedMedia::configure::<A>(ctx);
         let keyboard = app.keyboard(ctx, &theme);
         let roots = app.roots(ctx, &theme, invitations.as_ref());
         let interface = theme.interface(ctx, roots, keyboard);
         match invitations {
             Some(invitations) => Box::new(InvitationLinks::new(interface, theme, invitations)),
             None => interface,
+        }
+    }
+}
+
+impl<A: App> Clone for Application<A> {
+    fn clone(&self) -> Application<A> {
+        Application {
+            layout: self.layout.clone(), inner: self.inner.clone(), app: self.app.clone(),
+            invitations: self.invitations.clone(), ready: self.ready.clone(),
+        }
+    }
+}
+
+impl<A: App> fmt::Debug for Application<A> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Application").field("inner", &self.inner).finish_non_exhaustive()
+    }
+}
+
+#[on_change(async {
+    if self.app.is_none() {std::future::pending::<()>().await;}
+    self.ready.notified().await;
+})]
+impl<A: App> OnChange<()> for Application<A> {
+    fn on_change(&mut self, ctx: &mut Context, _: ()) {
+        if let Some(app) = self.app.take() {
+            self.inner = Application::<A>::interface(app, ctx, self.invitations.take());
         }
     }
 }

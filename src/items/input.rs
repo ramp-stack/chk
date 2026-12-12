@@ -107,7 +107,6 @@ impl Input {
     pub fn enumerator(items: Vec<ValueItem>) -> Self {Input::Enumerator {items, index: 0}}
 
     pub fn enumerator_with_preset(items: Vec<ValueItem>, index: usize) -> Self {
-        assert!(index < items.len(), "Enumerator preset must address an item");
         Input::Enumerator {items, index}
     }
 
@@ -156,7 +155,7 @@ impl Input {
         Input::QRCodeScanner {preset: None, instructions: instructions.to_string(), alt, on_find}
     }
 
-    pub fn build(&self, theme: &Theme, is_mobile: bool, focused: bool, field: Option<&FormItem>) -> Vec<Box<dyn Drawable>> {
+    pub fn build(&self, theme: &Theme, is_mobile: bool, focused: bool, field: Option<usize>) -> Vec<Box<dyn Drawable>> {
         let control = |control| Box::new(Control::field(control, field)) as Box<dyn Drawable>;
         let mut children: Vec<Box<dyn Drawable>> = match self {
             Input::Slider { start, label, description } => {
@@ -301,20 +300,14 @@ impl FormAction {
 }
 #[derive(Debug, Clone)]
 pub struct FormItem {
-    identity: Uuid,
     pub title: String,
     pub input: Input,
     pub validation: Box<dyn ValidationFn>,
 }
 
-impl PartialEq for FormItem {
-    fn eq(&self, other: &Self) -> bool {self.identity == other.identity}
-}
-impl Eq for FormItem {}
-
 impl FormItem {
     pub fn new(title: &str, input: Input, validation: Box<dyn ValidationFn>) -> Self {
-        FormItem {identity: Uuid::new_v4(), title: title.into(), input, validation}
+        FormItem {title: title.into(), input, validation}
     }
 
     pub fn contact(invitations: &ContactInvitations, excluded: Vec<Name>, allow_self: bool) -> Self {
@@ -331,7 +324,7 @@ impl FormItem {
             FormAction::Paste, FormAction::ScanQRCode("Scan an AirName QR code".into()),
         ].into_iter().map(|action| action.get(input_id)).collect();
         FormItem {
-            identity: input_id, title: "New contact".into(),
+            title: "New contact".into(),
             input: Input::text(input_id, "AirName", None, false, None, Some(actions)),
             validation: Box::new(InputValidation(valid)),
         }
@@ -343,7 +336,7 @@ impl FormItem {
             actions.into_iter().map(|action| action.get(input_id)).collect()
         });
         FormItem {
-            identity: input_id, title: title.into(),
+            title: title.into(),
             input: Input::text(input_id, request, None, false, None, actions),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
@@ -358,7 +351,7 @@ impl FormItem {
             actions.into_iter().map(|action| action.get(input_id)).collect()
         });
         FormItem {
-            identity: input_id, title: title.into(),
+            title: title.into(),
             input: Input::text(input_id, title, placeholder, true, Some(preset.into()), actions),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
@@ -372,7 +365,7 @@ impl FormItem {
             NumberVariant::Number => Input::number("Enter number"),
         };
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(), input,
+            title: title.into(), input,
             validation: Box::new(InputValidation(Box::new(valid))),
         }
     }
@@ -382,7 +375,7 @@ impl FormItem {
         preset: Option<&str>, valid: impl ValidityFn + 'static,
     ) -> Self {
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(),
+            title: title.into(),
             input: Input::number_with_preset(kind, instructions, preset),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
@@ -390,7 +383,7 @@ impl FormItem {
 
     pub fn enumerator(title: &str, items: Vec<(&str, &str)>) -> Self {
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(),
+            title: title.into(),
             input: Input::enumerator(items.into_iter().map(|(a, b)| ValueItem::new(a, b)).collect()),
             validation: Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true),
         }
@@ -398,7 +391,7 @@ impl FormItem {
 
     pub fn enumerator_with_preset(title: &str, items: Vec<(&str, &str)>, index: usize) -> Self {
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(),
+            title: title.into(),
             input: Input::enumerator_with_preset(
                 items.into_iter().map(|(title, data)| ValueItem::new(title, data)).collect(), index,
             ),
@@ -408,7 +401,7 @@ impl FormItem {
 
     pub fn selection(title: &str, selector: Selector) -> Self {
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(), input: Input::selection(selector),
+            title: title.into(), input: Input::selection(selector),
             validation: Box::new(|_: &mut Context, children: Vec<&mut Box<dyn Drawable>>| {
                 children.first().and_then(|child| Input::state(child.as_ref())).is_some_and(
                     |state| matches!(state, State::Selection(keys) if !keys.is_empty()),
@@ -419,7 +412,7 @@ impl FormItem {
 
     pub fn avatar(title: &str, valid: impl ValidityFn + 'static) -> Self {
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(),
+            title: title.into(),
             input: Input::avatar_picker(
                 AvatarContent::default(), Some((Icons::Edit, AvatarIconStyle::Secondary)),
             ),
@@ -429,7 +422,7 @@ impl FormItem {
 
     pub fn avatar_with_preset(title: &str, avatar: AvatarContent, valid: impl ValidityFn + 'static) -> Self {
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(),
+            title: title.into(),
             input: Input::avatar_picker(avatar, Some((Icons::Edit, AvatarIconStyle::Secondary))),
             validation: Box::new(InputValidation(Box::new(valid))),
         }
@@ -437,7 +430,7 @@ impl FormItem {
 
     pub fn scan_qr_code(title: &str, instructions: &str, alt: Option<(String, Icons, Action)>) -> Self {
         FormItem {
-            identity: Uuid::new_v4(), title: title.into(),
+            title: title.into(),
             input: Input::qr_code_scanner(
                 instructions, alt, Box::new(|_: &mut Context, _: String| {}),
             ),

@@ -1,5 +1,4 @@
-use futures::{StreamExt, stream::FuturesUnordered};
-use prism::air::{Id, Instance, Pending};
+use prism::air::{Id, Instance};
 use prism::Context;
 use prism::drawable::{Component, Drawable};
 use prism::events::{DynEvent, ListenCallback};
@@ -15,12 +14,12 @@ use crate::blocking::Block;
 use crate::closure::NavFn;
 use crate::design_system::{Content, Footer, Header, PageCallbacks, PageEvent, PageView, TextInputEvent, Theme};
 pub use crate::form::{Review, Success};
-use crate::messages::{ChatRoom, ContactNotificationState, LeftGroup, Message, MessageReceipts,
-    MessageRequest, MessageRequests, MessageRequestStatus, RoomNotificationState};
+use crate::messages::{ChatRoom, ContactNotificationState, MessageReceipts,
+    MessageRequest, RoomNotificationState};
 pub use crate::page_type::{Bumper, PageType};
 pub use crate::Root;
 use crate::profiles::{Profile, PublicProfile};
-use crate::{ContactInvitations, Display, Input, Item, Listener, State};
+use crate::{ContactInvitations, Display, Input, Item, Listener, ProfileFeature, State};
 
 mod search;
 pub use search::SearchSource;
@@ -46,16 +45,16 @@ impl From<PageType> for Page {
 }
 
 impl Page {
-    pub fn watching<W: Watcher>(watcher: W, builder: impl FnMut(&mut Context, &Theme, W::Output) -> PageType + Clone + 'static) -> Self {
-        Page::Refreshing(Box::new(Watching::new(watcher, builder)))
+    pub fn messaging_restriction(ctx: &mut Context) -> Page {
+        if let Some(moderation) = crate::Moderation::get(ctx)
+            && let Some(page) = moderation.restriction_page(ctx) {return page;}
+        let reason = crate::Moderation::restriction(ctx)
+            .unwrap_or_else(|| "Messaging is unavailable.".into());
+        Page::Static(Box::new(PageType::restriction("Messaging", &reason, vec![])))
     }
 
-    pub fn watching_with_messaging<W: Watcher>(
-        watcher: W, builder: impl FnMut(&mut Context, &Theme, W::Output) -> PageType + Clone + 'static,
-    ) -> Self {
-        Page::Refreshing(Box::new(MessagingPage {
-            inner: Box::new(Watching::new(watcher, builder)), messaging: crate::Messaging::default(),
-        }))
+    pub fn watching<W: Watcher>(watcher: W, builder: impl FnMut(&mut Context, &Theme, W::Output) -> PageType + Clone + 'static) -> Self {
+        Page::Refreshing(Box::new(Watching::new(watcher, builder)))
     }
 
     pub fn search<W: Watcher<Output: Clone + 'static>>(
@@ -117,7 +116,7 @@ impl Page {
         }))
     }
 
-    pub fn profile(invitations: &ContactInvitations, ctx: &mut Context, profile: &mut Instance<Profile>) -> Self {
+    pub fn profile(invitations: &ContactInvitations, ctx: &mut Context, profile: &mut Instance<Profile>, features: Vec<ProfileFeature>) -> Self {
         let invitations = invitations.clone();
         let my_name = profile.pending().name.unwrap();
         let is_me = my_name == ctx.air.me();
@@ -138,18 +137,31 @@ impl Page {
                  (ListWatch::<RoomNotificationState>::default(),
                   ListWatch::<ContactNotificationState>::default(), ListWatch::<PublicProfile>::default())),
                 move |ctx: &mut Context, theme: &Theme, (profile, _, _, _): (Instance<Profile>, _, _, _)| {
-                    Profile::profile_view(&invitations, ctx, theme, profile, None, None, vec![])
+                    Profile::profile_view(
+                        &invitations, ctx, theme, profile, None, None, vec![], features.clone(),
+                    )
                 },
             ))),
         }
     }
 
-    pub fn messaging(invitations: &ContactInvitations, room: Instance<ChatRoom>, target: Option<Id>) -> Self {
-        Page::Refreshing(Box::new(MessagingPage::room(invitations, room, target)))
-    }
-
-    pub fn builder(&self) -> Option<Box<dyn PageBuilder>> {
-        match self { Page::Refreshing(p) => Some(p.clone()), _ => None }
+    pub fn messaging(
+        ctx: &Context, invitations: &ContactInvitations, room: Instance<ChatRoom>,
+        target: Option<Id>, features: Vec<ProfileFeature>,
+    ) -> Page {
+        let invitations = invitations.clone();
+        let receipts = MessageReceipts::default();
+        let moderation = crate::Moderation::get(ctx)
+            .map(|_| ListWatch::<crate::moderation::contracts::BanRegistry>::default());
+        Page::Refreshing(Box::new(Watching::new(
+            (moderation, (ContractWatch::new(room), ListWatch::<Block>::default(),
+             ListWatch::<Profile>::default(),
+             (receipts.clone(), ListWatch::<MessageRequest>::default(),
+              ListWatch::<ChatRoom>::default(), ListWatch::<PublicProfile>::default()))),
+            move |ctx: &mut Context, theme: &Theme, (_, (room, _, _, _)): (_, (Instance<ChatRoom>, _, _, _))| {
+                ChatRoom::page(&invitations, ctx, theme, room, target, receipts.clone(), features.clone())
+            },
+        )))
     }
 
     pub fn build(&self, ctx: &mut Context, theme: &Theme, next_fn: Option<NavFn>, length: usize) -> Box<dyn AppPage> {
@@ -165,12 +177,12 @@ impl Page {
         match self {
             Page::Static(page) => page.clone().build_root(ctx, theme),
             Page::Refreshing(page_builder) => {
-                Box::new(Listener::new(ctx, theme, page_builder.clone(), true, None, 0))
+                Box::new(Listener::new(ctx, theme, page_builder.clone(), true, None, 1))
             }
         }
     }
 
-    pub fn chat_info(invitations: &ContactInvitations, room: Instance<ChatRoom>) -> Page {
+    pub fn chat_info(invitations: &ContactInvitations, room: Instance<ChatRoom>, features: Vec<ProfileFeature>) -> Page {
         let invitations = invitations.clone();
         Page::Refreshing(Box::new(Watching::new(
             (ContractWatch::new(room),
@@ -180,67 +192,12 @@ impl Page {
               ListWatch::<ContactNotificationState>::default(),
               ListWatch::<MessageRequest>::default(), ListWatch::<ChatRoom>::default())),
             move |ctx: &mut Context, theme: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
-                PageType::chat_info(&invitations, ctx, theme, room)
+                PageType::chat_info(&invitations, ctx, theme, room, features.clone())
             },
         )))
     }
 
-    pub fn message_details(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>, message: Message, pops: usize, receipt: Option<Pending<Option<Id>>>) -> Self {
-        let data = LeftGroup::view(ctx, &room);
-        let allowed = data.visible(ctx.air.me())
-            && MessageRequests::state(ctx, &data) == MessageRequestStatus::Accepted;
-        let missing = data.is_left() && !data.messages(ctx.air.me()).any(|stored| stored.id == message.id);
-        drop(data);
-        if !allowed || missing {
-            let target = (!allowed).then_some(message.id);
-            return Page::Refreshing(Box::new(MessagingPage::room(invitations, room, target)));
-        }
-        Page::Static(Box::new(message.page(invitations, ctx, room, pops, receipt)))
-    }
-}
 
-#[derive(Debug, Clone)]
-struct MessagingPage {
-    inner: Box<dyn PageBuilder>,
-    messaging: crate::Messaging,
-}
-
-impl MessagingPage {
-    pub fn room(invitations: &ContactInvitations, room: Instance<ChatRoom>, target: Option<Id>) -> Self {
-        let invitations = invitations.clone();
-        let receipts = MessageReceipts::default();
-        MessagingPage {
-            inner: Box::new(Watching::new(
-                (ContractWatch::new(room), ListWatch::<Block>::default(),
-                 ListWatch::<Profile>::default(),
-                 (receipts.clone(), ListWatch::<MessageRequest>::default(),
-                  ListWatch::<ChatRoom>::default(), ListWatch::<PublicProfile>::default())),
-                move |ctx: &mut Context, theme: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
-                    ChatRoom::page(&invitations, ctx, theme, room, target, receipts.clone())
-                },
-            )),
-            messaging: crate::Messaging::default(),
-        }
-    }
-}
-
-impl PageBuilder for MessagingPage {
-    fn build(&mut self, ctx: &mut Context, theme: &Theme) -> PageType {
-        self.messaging = crate::Messaging::get(ctx);
-        self.inner.build(ctx, theme)
-    }
-
-    fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
-        Box::pin(async {
-            let mut waits = FuturesUnordered::new();
-            waits.push(self.inner.next());
-            waits.push(Box::pin(self.messaging.next()));
-            while let Some(update) = waits.next().await {
-                if update.is_some() {return update;}
-            }
-            None
-        })
-    }
 }
 
 #[derive(Debug, Component, Clone)]

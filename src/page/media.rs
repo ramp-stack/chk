@@ -122,7 +122,6 @@ impl OnEvent<CapturePhoto> for CameraCapture {
         if self.failed {self.open(ctx);}
         else if let Some(image) = self.latest.take() {
             let zoom = self.view.zoom();
-            assert!(zoom.is_finite() && zoom >= 1.0, "Camera zoom must be finite and at least one");
             self.camera = None;
             self.view.disable(true);
             self.encoding = Some(Task::spawn(move || {

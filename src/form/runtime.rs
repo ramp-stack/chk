@@ -40,12 +40,13 @@ impl Event for SubmitFinished {
 #[derive(Debug, Clone, Default)]
 pub struct Submission {
     pending: Option<Uuid>,
+    valid: bool,
 }
 impl Submission {
     pub fn pending(&self) -> bool {self.pending.is_some()}
     pub fn finish(&mut self, page: &mut PageView) {
         self.pending = None;
-        page.restore_actions();
+        page.disable_actions(!self.valid);
     }
 
     pub fn complete(&mut self, page: &mut PageView, event: &dyn DynEvent) -> Option<FormComplete> {
@@ -63,10 +64,10 @@ impl Submission {
             ctx.emit(FormEvent::Refresh(id));
             return true;
         }
-        if let Some(FormEvent::Validated {id: target, ..}) = event.downcast_ref::<FormEvent>()
-            && *target == id && self.pending() {
-            page.disable_actions(true);
-            return true;
+        if let Some(FormEvent::Validated {id: target, valid}) = event.downcast_ref::<FormEvent>()
+            && *target == id {
+            self.valid = *valid;
+            if self.pending() {page.disable_actions(true); return true;}
         }
         false
     }
@@ -109,7 +110,7 @@ impl FormQuery {
 
     pub fn values(&self) -> FormValues {self.values.borrow().clone()}
     pub fn edits(&self) -> Option<(Uuid, bool)> {*self.edits.borrow()}
-    pub fn collect(&self, values: FormValues) {self.values.borrow_mut().extend(values);}
+    pub fn collect(&self, values: FormValues) {self.values.borrow_mut().update(values);}
     pub fn unsaved(&self, id: Uuid, saving: bool) {*self.edits.borrow_mut() = Some((id, saving));}
 }
 impl Event for FormQuery {
@@ -119,7 +120,7 @@ impl Event for FormQuery {
 }
 
 impl Form {
-    pub fn build_field(
+    pub fn build_form(
         ctx: &mut Context, theme: &Theme, title: &str, content: Content,
         next: Option<NavFn>, mut on_submit: Option<Box<dyn FormSubmit>>,
     ) -> StackPage {
@@ -139,7 +140,7 @@ impl Form {
                 if *target != id {return false;}
                 if submission.pending() {return true;}
                 let mut values = values.clone().unwrap_or_default();
-                values.update(page.values());
+                values.update(FormValues::from_content(ctx, page.content_mut()));
                 let result = on_submit.as_mut().map(|submit| submit(ctx, &values))
                     .unwrap_or(FormComplete::Continue);
                 submission.start(page, result, ctx, &event_theme, next.clone());
@@ -154,16 +155,16 @@ impl Form {
         StackPage::new(page)
     }
 
-    pub fn edit_children(
+    pub fn children(
         ctx: &mut Context, theme: &Theme, items: Vec<FormItem>, display: Vec<crate::Display>,
-        values: Option<&FormValues>,
+        first: usize, values: Option<&FormValues>,
     ) -> (ContentChildren, Box<dyn ValidationFn>) {
         let mut children = Vec::new();
         let mut validators = Vec::new();
         let mut page_ranges = Vec::new();
         let focused = items.iter().position(|item| matches!(&item.input, Input::Number {..}));
         for (index, mut item) in items.into_iter().enumerate() {
-            if let Some(state) = values.and_then(|values| values.get(&item)) {
+            if let Some(state) = values.and_then(|values| values.get(first + index)) {
                 item.input.restore(state);
             }
             let page_start = children.len();
@@ -174,7 +175,7 @@ impl Form {
             }
             let start = children.len();
             children.extend(item.input.build(
-                theme, ctx.window.is_mobile, focused == Some(index), Some(&item),
+                theme, ctx.window.is_mobile, focused == Some(index), Some(first + index),
             ));
             validators.push((start..children.len(), item.validation));
             page_ranges.push(page_start..children.len());
@@ -204,7 +205,7 @@ impl Form {
         };
         let focused = items.iter().position(|item| matches!(&item.input, Input::Number {..}));
         let (children, validation) =
-            Form::edit_children(ctx, theme, items.clone(), display.clone(), None);
+            Form::children(ctx, theme, items.clone(), display.clone(), 0, None);
         let mut content = Content::with_children(Offset::Start, children, validation, focused);
         let id = content.id();
         let on_primary: Box<dyn Callback> =
@@ -220,30 +221,32 @@ impl Form {
         let event_theme = theme.clone();
         let mut values: Option<FormValues> = None;
         let mut saved_values = FormValues::from_content(ctx, &mut content);
-        let mut valid = false;
         let mut submission = Submission::default();
         let mut submitted = None;
         let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
             if let Some(check) = event.downcast_ref::<FormQuery>() {
-                if submission.pending() || page.values() != saved_values {
+                if submission.pending() || FormValues::from_content(ctx, page.content_mut()) != saved_values {
                     check.unsaved(id, submission.pending());
                 }
                 return true;
             }
             if let Some(new) = event.downcast_ref::<FormValues>() {
                 values = Some(new.clone());
-                page.disable_actions(!valid || page.values() == saved_values || submission.pending());
+                let current = FormValues::from_content(ctx, page.content_mut());
+                page.disable_actions(!submission.valid || current == saved_values || submission.pending());
                 return true;
             }
             if let Some(form) = event.downcast_ref::<FormEvent>() {
                 match form {
                     FormEvent::Changed(target) if *target == id => {
-                        if is_root {values = Some(page.values());}
-                        page.disable_actions(!valid || page.values() == saved_values || submission.pending());
+                        if is_root {values = Some(FormValues::from_content(ctx, page.content_mut()));}
+                        let current = FormValues::from_content(ctx, page.content_mut());
+                        page.disable_actions(!submission.valid || current == saved_values || submission.pending());
                     }
                     FormEvent::Validated {id: target, valid: current} if *target == id => {
-                        valid = *current;
-                        page.disable_actions(!valid || page.values() == saved_values || submission.pending());
+                        submission.valid = *current;
+                        let current = FormValues::from_content(ctx, page.content_mut());
+                        page.disable_actions(!submission.valid || current == saved_values || submission.pending());
                         return true;
                     }
                     _ => {}
@@ -252,15 +255,13 @@ impl Form {
             if let Some(navigation) = event.downcast_ref::<NavigationEvent>() {
                 if matches!(navigation, NavigationEvent::Error(_)) {return false;}
                 if submission.pending() {return true;}
-                page.refresh_values(ctx);
-                if !matches!(navigation, NavigationEvent::Push(..)) && page.values() != saved_values {
-                    let (children, _) = Form::edit_children(
-                        ctx, &event_theme, items.clone(), display.clone(), Some(&saved_values),
+                if !matches!(navigation, NavigationEvent::Push(..)) && FormValues::from_content(ctx, page.content_mut()) != saved_values {
+                    let (children, _) = Form::children(
+                        ctx, &event_theme, items.clone(), display.clone(), 0, Some(&saved_values),
                     );
                     page.content_mut().replace(ctx, children, false);
                     if let Some(focused) = focused {page.content_mut().reveal_child(focused);}
-                    page.refresh_values(ctx);
-                    values = Some(page.values());
+                    values = Some(FormValues::from_content(ctx, page.content_mut()));
                     page.disable_actions(true);
                     ctx.emit(FormEvent::Refresh(id));
                 }
@@ -269,12 +270,12 @@ impl Form {
             let finished = if let Some(SubmitRequest(target)) = event.downcast_ref() {
                 if *target != id {return false;}
                 if submission.pending() {return true;}
-                if !valid {
+                if !submission.valid {
                     FormComplete::Error("Please correct the highlighted fields before saving.".into())
                         .run(ctx, &event_theme);
                     return true;
                 }
-                let saved = page.values();
+                let saved = FormValues::from_content(ctx, page.content_mut());
                 if saved == saved_values {return true;}
                 page.disable_actions(true);
                 let mut current = values.clone().unwrap_or_default();
@@ -295,7 +296,8 @@ impl Form {
                 if !matches!(result, FormComplete::Error(_)) {
                     saved_values = saved;
                 }
-                page.disable_actions(!valid || page.values() == saved_values);
+                let current = FormValues::from_content(ctx, page.content_mut());
+                page.disable_actions(!submission.valid || current == saved_values);
                 result.run(ctx, &event_theme);
                 ctx.emit(FormEvent::Refresh(id));
                 return true;

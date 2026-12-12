@@ -5,3 +5,4 @@ pub mod typing;
 
 mod chat_room;
 mod notifications;
+mod room_snapshot;

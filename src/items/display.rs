@@ -12,10 +12,10 @@ use crate::design_system::{
     TextSize, TextStyle, Theme, Video,
 };
 use crate::items::{Action, ActionItem, AvatarPurpose, ListItem, ValueItem};
-use crate::messages::{ChatRoom, LeftGroup, Message, MessageContent, VideoClip};
-use crate::profiles::Profile;
-use crate::typing_ui::TypingPanel;
-use crate::messaging::MediaConsent;
+use crate::messages::{ChatRoom, RoomView, MessageContent, VideoClip};
+use crate::profiles::{Profile, ProfileFeature};
+use crate::air::typing::TypingState;
+use crate::messaging::ReceivedMedia;
 use crate::{ContactInvitations, Flow, Form, ListWatch, Page, PageType, Watcher};
 
 #[derive(Debug, Clone)]
@@ -100,6 +100,16 @@ impl Display {
         }
     }
 
+    pub fn airname(name: Name, qr: Page, extra: Vec<ActionItem>) -> Display {
+        let name = name.to_string();
+        let mut actions = vec![
+            ActionItem::new_with_active(Action::copy(&name), "Copy", "Copied", Icons::Copy),
+            ActionItem::new(Action::flow(Flow::from(qr)), "Display QR Code", Icons::QrCode),
+        ];
+        actions.extend(extra);
+        Display::Cta {label: "AirName".into(), data: None, instructions: name, actions}
+    }
+
     pub fn table(label: &str, items: Vec<ValueItem>, actions: Option<Vec<ActionItem>>) -> Self {
         Display::Table { label: label.to_string(), items, actions }
     }
@@ -147,8 +157,11 @@ impl Display {
         Display::Messages {messages, group: false, room: true}
     }
 
-    pub fn group_info(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>) -> Vec<Self> {
-        let data = LeftGroup::view(ctx, &room);
+    pub fn group_info(
+        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
+        room: Instance<ChatRoom>, features: Vec<ProfileFeature>,
+    ) -> Vec<Self> {
+        let data = RoomView::new(ctx, &room);
         let me = ctx.air.me();
         if !data.visible(me) {
             return vec![Display::Text {
@@ -164,7 +177,7 @@ impl Display {
                 let title = if *name == me {
                     format!("{} (You)", data.username)
                 } else {data.username.clone()};
-                let flow = Flow::new(vec![Page::profile(invitations, ctx, &mut profile)]);
+                let flow = Flow::new(vec![Page::profile(invitations, ctx, &mut profile, features.clone())]);
                 ListItem::avatar(
                     data.avatar.clone(), &title, &data.name(), None,
                     Some(Action::flow(flow)), false, None,
@@ -215,6 +228,7 @@ impl Display {
     pub fn profile(
         invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, profile: Instance<Profile>,
         actions: Option<Vec<Display>>, contact: Option<Vec<Display>>, extra: Vec<Display>,
+        features: Vec<ProfileFeature>,
     ) -> Vec<Self> {
         let instance = profile.clone();
         let profile = profile.pending().visible(ctx);
@@ -223,14 +237,20 @@ impl Display {
         let mut display =
             vec![Display::Avatar { content: profile.avatar.clone(), purpose: AvatarPurpose::None }];
 
-        let messaging_actions = actions.is_none() && invitations.message;
+        let report = actions.is_none() && features.contains(&ProfileFeature::Report);
         display.extend(actions.unwrap_or_else(|| {
             let mut actions = Vec::new();
-            if invitations.message {
-                actions.push(ActionItem::new(Action::message(invitations, name), "Message", Icons::Messages));
+            if features.contains(&ProfileFeature::Message) {
+                actions.push(ActionItem::new(
+                    Action::message(invitations, name, features.clone()), "Message", Icons::Messages,
+                ));
             }
-            if invitations.block {actions.push(ActionItem::block_profile(ctx, &instance));}
-            if invitations.mute {actions.push(ActionItem::mute_profile(ctx, &instance));}
+            if features.contains(&ProfileFeature::Block) {
+                actions.push(ActionItem::block_profile(ctx, &instance));
+            }
+            if features.contains(&ProfileFeature::Mute) {
+                actions.push(ActionItem::mute_profile(ctx, &instance));
+            }
             if actions.is_empty() {vec![]} else {vec![Display::Actions {actions, as_icons: true}]}
         }));
         display.push(Display::Cta {
@@ -241,26 +261,12 @@ impl Display {
                 },
                 actions: vec![],
             });
-        display.extend(contact.unwrap_or_else(|| vec![
-            Display::Cta {
-                label: "AirName".into(), data: None, instructions: name.to_string(),
-                actions: vec![
-                    ActionItem::new_with_active(
-                        Action::copy(&name.to_string()), "Copy", "Copied", Icons::Copy,
-                    ),
-                    ActionItem::new(
-                        Action::flow(Flow::new(vec![Page::Static(Box::new(
-                            PageType::display_qr_code(
-                                "Share AirName", &name.to_string(), "Scan to share AirName.",
-                                ctx.window.is_mobile,
-                            ),
-                        ))])),
-                        "Display QR Code", Icons::QrCode,
-                    ),
-                ],
-            },
-        ]));
-        if messaging_actions && name != ctx.air.me() && let Some(report) = crate::Messaging::get(ctx).report_action(ctx, name) {
+        display.extend(contact.unwrap_or_else(|| vec![Display::airname(
+            name, Page::from(PageType::display_qr_code(
+                "Share AirName", &name.to_string(), "Scan to share AirName.", ctx.window.is_mobile,
+            )), vec![],
+        )]));
+        if report && name != ctx.air.me() && let Some(report) = crate::Moderation::report_action(ctx, name) {
             display.push(Display::actions(vec![report], false));
         }
         display.extend(extra);
@@ -387,7 +393,7 @@ impl Display {
                     vec![theme.message_group(ctx, messages.clone(), *group, *room)]
                 }
             }
-            Display::Typing { room } => vec![Box::new(TypingPanel::new(ctx, theme, room.clone()))],
+            Display::Typing {room} => vec![theme.typing_panel(TypingState::indicators(ctx, room.clone()))],
             Display::Text { .. } => vec![],
         }
     }
@@ -402,38 +408,38 @@ struct CoveredMessages {
     group: bool,
     room: bool,
     owner: Name,
-    messaging: crate::Messaging,
     theme: Theme,
-    updates: MessageMediaUpdates,
+    updates: (ReceivedMedia, Option<ListWatch<VideoClip>>),
 }
 
 impl CoveredMessages {
     pub fn new(ctx: &mut Context, theme: &Theme, mut messages: Vec<MessageView>, group: bool, room: bool) -> Self {
+        let media = ReceivedMedia::get(ctx);
         for message in &mut messages {
-            let state = crate::Messaging::get(ctx).media_state(ctx, message.author.name, message.id, &message.body);
+            let state = media.state(ctx, message.author.name, message.id, &message.body);
             message.obscured = state == MediaState::Covered;
             message.checking = state == MediaState::Checking;
-            message.progress = crate::Messaging::get(ctx).media_progress(ctx, message.id, &message.body);
+            message.progress = media.progress(ctx, message.id, &message.body);
         }
         let clips = messages.iter().any(|message| matches!(message.body, MessageContent::Video(_)))
             .then(|| ListWatch::new(ctx.air.instances::<VideoClip>()));
-        let views = messages.iter().cloned().map(|view| Message::protect_view(view, ctx)).collect();
-        Self {
+        let views = messages.iter().cloned().map(|view| ReceivedMedia::protect_view(view, ctx)).collect();
+        CoveredMessages {
             inner: theme.message_group(ctx, views, group, room),
-            messages, group, room, owner: ctx.air.me(), messaging: crate::Messaging::get(ctx), theme: theme.clone(),
-            updates: MessageMediaUpdates {consent: crate::Messaging::get(ctx).media_consent(), clips},
+            messages, group, room, owner: ctx.air.me(), theme: theme.clone(),
+            updates: (media, clips),
         }
     }
 
     pub fn refresh(&mut self, ctx: &mut Context) {
         let mut changed = false;
-        self.updates.get(ctx);
+        let _ = self.updates.get(ctx);
         for message in &mut self.messages {
-            let state = crate::Messaging::get(ctx).media_state(ctx, message.author.name, message.id, &message.body);
+            let state = self.updates.0.state(ctx, message.author.name, message.id, &message.body);
             let (obscured, checking) = (state == MediaState::Covered, state == MediaState::Checking);
-            let progress = crate::Messaging::get(ctx).media_progress(ctx, message.id, &message.body);
+            let progress = self.updates.0.progress(ctx, message.id, &message.body);
             // A completed progressive player already owns its verified source
-            // and playhead. Keep it until this group leaves the page; the theme
+            // and playhead. Keep it until this group leaves the page; ReceivedMedia
             // retains only a weak reference once a view binds the source.
             let retain_player = state == MediaState::Visible && !message.obscured
                 && message.progress.as_ref().is_some_and(|previous| {
@@ -452,7 +458,7 @@ impl CoveredMessages {
         }
         if !changed {return;}
         let messages = self.messages.iter().cloned()
-            .map(|view| Message::protect_view(view, ctx)).collect();
+            .map(|view| ReceivedMedia::protect_view(view, ctx)).collect();
         self.inner = self.theme.message_group(ctx, messages, self.group, self.room);
     }
 }
@@ -463,7 +469,7 @@ impl Drawable for CoveredMessages {
     fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
     fn viewport(&mut self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) {
         if bound.2 > 0.0 && bound.3 > 0.0 {
-            self.messaging.request_media(self.owner, self.messages.iter().map(|message| message.id));
+            self.updates.0.request(self.owner, self.messages.iter().map(|message| message.id));
         }
         self.inner.viewport(layout, offset, bound);
     }
@@ -494,25 +500,3 @@ impl Drawable for CoveredMessages {
     }
 }
 
-#[derive(Clone, Debug)]
-struct MessageMediaUpdates {
-    consent: MediaConsent,
-    clips: Option<ListWatch<VideoClip>>,
-}
-
-impl Watcher for MessageMediaUpdates {
-    type Output = ();
-    async fn next(&mut self) -> Option<()> {
-        if let Some(clips) = &mut self.clips {
-            tokio::select! {
-                _ = self.consent.next() => {}
-                _ = clips.next() => {}
-            }
-            Some(())
-        } else {self.consent.next().await}
-    }
-    fn get(&mut self, ctx: &mut Context) {
-        if let Some(clips) = &mut self.clips {clips.get(ctx);}
-        self.consent.get(ctx);
-    }
-}

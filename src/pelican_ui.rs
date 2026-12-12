@@ -389,8 +389,8 @@ impl DesignSystem for PelicanUi {
         }).collect();
         Box::new(native::MessageGroups::new(ctx, &self.inner, messages, group, room))
     }
-    fn typing_indicator(&self, _: &Theme, name: Option<&str>) -> TypingIndicator {
-        Box::new(native::TypingIndicator::new(&self.inner, name))
+    fn typing_panel(&self, _: &Theme, names: Value<Vec<Option<String>>>) -> Box<dyn Drawable> {
+        Box::new(native::TypingPanel::new(&self.inner, names))
     }
 }
 
@@ -400,9 +400,14 @@ impl chk::PageSurface for PelicanUi<NativePage> {
     fn set_header(&mut self, theme: &Theme, header: Header) {
         self.inner.header = theme.downcast_ref::<PelicanUi>().unwrap().header(header, theme);
     }
-    fn set_footer(&mut self, theme: &Theme, footer: Footer) {
-        let footer = theme.downcast_ref::<PelicanUi>().unwrap().footer(footer, theme, false);
-        self.inner.bumper = Some(footer);
+    fn set_footer(&mut self, theme: &Theme, footer: Option<Footer>) {
+        if matches!(&footer, Some(Footer::Input {..}))
+            && self.inner.bumper.as_mut().and_then(|footer| footer.message_bar()).is_some() {
+            return;
+        }
+        self.inner.bumper = footer.map(|footer| {
+            theme.downcast_ref::<PelicanUi>().unwrap().footer(footer, theme, false)
+        });
     }
     fn disable_actions(&mut self, disabled: bool) {
         if let Some(footer) = &mut self.inner.bumper {footer.disable(disabled);}
@@ -416,11 +421,6 @@ impl chk::PageSurface for PelicanUi<NativePage> {
         Some(chk::design::ComposerDraft {
             id: draft.id, text: draft.text, attachments: draft.attachments, preparing: draft.preparing,
         })
-    }
-    fn composer_pending(&mut self, ctx: &mut Context, pending: bool) {
-        if let Some(bar) = self.inner.bumper.as_mut().and_then(NativeFooter::message_bar) {
-            bar.pending(ctx, pending);
-        }
     }
     fn composer_error(&mut self, ctx: &mut Context, error: Option<String>) {
         if let Some(bar) = self.inner.bumper.as_mut().and_then(NativeFooter::message_bar) {

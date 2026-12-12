@@ -1,10 +1,10 @@
 use prism::{Context, air::{Air, Contract, Id, Instance, Metadata, Name}};
 use prism::drawable::text::Align;
-use prism::events::{DynEvent, WindowEvent};
+use prism::events::{DynEvent, Timer, WindowEvent};
 use ptsd::layout::Offset;
 use serde::{Deserialize, Serialize};
 
-use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, time::Duration};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, rc::{Rc, Weak}, time::Duration};
 
 use crate::blocking::Block;
 use crate::design_system::{
@@ -14,9 +14,11 @@ use crate::design_system::{
 };
 use crate::items::{Action, Display, Item};
 use crate::profiles::{Profile, PublicProfile};
-use crate::typing_ui::TypingPublisher;
-use crate::{Bumper, ContactInvitations, Flow, Page, PageType};
+use super::typing::TypingPublisher;
+use crate::{Bumper, ContactInvitations, Flow, Page, PageType, ProfileFeature};
 use super::messages::{Message, MessageReceipts, RoomReadState};
+
+type SendStates = Rc<RefCell<HashMap<(Name, Id), Weak<RefCell<ApprovedSend>>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageRequestStatus {Pending, Accepted, Declined}
@@ -47,6 +49,61 @@ impl Contract for MessageRequest {
 }
 
 impl MessageRequest {
+    pub fn page(ctx: &mut Context, room: &Instance<ChatRoom>) -> Option<PageType> {
+        let owner = ctx.air.me();
+        let data = room.pending();
+        let contact = data.direct_contact(owner)?;
+        if MessageRequests::state(ctx, &data) == MessageRequestStatus::Accepted {return None;}
+        drop(data);
+
+        let chosen = Rc::new(Cell::new(false));
+        let accepted = chosen.clone();
+        let accept_room = room.clone();
+        let accept = Box::new(move |ctx: &mut Context, _: &Theme| {
+            if ctx.air.me() != owner || accept_room.pending().direct_contact(owner) != Some(contact)
+                || accepted.replace(true) {return;}
+            MessageRequest::set(ctx, contact, MessageRequestStatus::Accepted);
+        }) as Box<dyn Callback>;
+        let decline_room = room.clone();
+        let decline = Box::new(move |ctx: &mut Context, _: &Theme| {
+            if ctx.air.me() != owner || decline_room.pending().direct_contact(owner) != Some(contact)
+                || chosen.replace(true) {return;}
+            MessageRequest::set(ctx, contact, MessageRequestStatus::Declined);
+            // Keep the sender reachable from Contacts without granting DM consent.
+            Profile::from_name(ctx, contact);
+            ctx.emit(ptsd::navigation::NavigationEvent::Pop);
+        }) as Box<dyn Callback>;
+        let public = PublicProfile::from_name(ctx, contact);
+        let (avatar, heading) = public.as_ref().map(|profile| {
+            let profile = profile.pending();
+            (profile.avatar.clone(), format!("You received a message request from {}", profile.username))
+        }).unwrap_or_else(|| (
+            AvatarContent::icon(Icons::Messages, AvatarIconStyle::Secondary),
+            "You received a message request".into(),
+        ));
+        let items = vec![
+            Item::Display(Display::avatar(
+                avatar, crate::AvatarPurpose::None,
+            )),
+            Item::Display(Display::Text {
+                text: heading, size: TextSize::Md,
+                style: TextStyle::Heading, align: Align::Center,
+            }),
+            Item::Display(Display::Text {
+                text: format!("AirName: {contact}"), size: TextSize::Sm,
+                style: TextStyle::Secondary, align: Align::Center,
+            }),
+        ];
+        Some(PageType::Content {
+            header: Header::stack("Message request", None),
+            items,
+            offset: Offset::Center,
+            bumper: Bumper::Footer(Footer::stack(Some("Accept"), accept, Some(("Decline".into(), decline)))),
+            lifecycle: None,
+            identity: Some(format!("message-request:{}", room.id())), reveal_child: None, edge_to_edge: false,
+        })
+    }
+
     pub fn find(air: &Air, contact: Name) -> Option<Instance<Self>> {
         let owner = air.me();
         air.instances::<Self>().list().into_values().find(|instance| {
@@ -88,7 +145,7 @@ impl MessageRequests {
             let room = instance.pending();
             if room.is_group() {
                 if !room.members.contains(&owner) {
-                    known.extend(super::messages::LeftGroup::known(hardware, owner, instance.id()));
+                    known.extend(super::messages::ArchivedChat::known(hardware, owner, instance.id()));
                     continue;
                 }
                 // A shared membership or membership notice is not a conversation.
@@ -283,40 +340,38 @@ impl Contract for ChatRoom {
 }
 
 impl ChatRoom {
-    pub fn submit_message(invitations: ContactInvitations, recipients: crate::FormItem) -> Box<dyn crate::FormSubmit> {
+    pub fn submit_message(invitations: ContactInvitations, features: Vec<ProfileFeature>) -> Box<dyn crate::FormSubmit> {
         Box::new(move |ctx: &mut Context, values: &crate::FormValues| {
-            if let Some(reason) = crate::Messaging::get(ctx).restriction(ctx) {
+            if let Some(reason) = crate::Moderation::restriction(ctx) {
                 return crate::FormComplete::Error(reason);
             }
-            let Some(keys) = values.selection(&recipients).filter(|keys| !keys.is_empty())
-                else {return crate::FormComplete::Stay;};
-            let recipients = match ContactInvitations::selected_recipients(keys) {
+            let recipients = match values.recipients(0) {
                 Ok(recipients) => recipients,
                 Err(error) => return crate::FormComplete::Error(error.into()),
             };
+            if recipients.is_empty() {return crate::FormComplete::Stay;}
             if recipients.iter().any(|name| Block::am_i_blocked(ctx, *name)) {
                 return crate::FormComplete::Error("A selected user has blocked you.".into());
             }
             let room = ChatRoom::create(ctx, recipients);
             super::notifications::RoomNotificationState::apply_to(ctx, &room);
-            crate::FormComplete::Replace(Page::messaging(&invitations, room, None))
+            crate::FormComplete::Replace(Page::messaging(ctx, &invitations, room, None, features.clone()))
         })
     }
 
-    pub fn submit_members(mut room: Instance<ChatRoom>, members: crate::FormItem) -> Box<dyn crate::FormSubmit> {
+    pub fn submit_members(mut room: Instance<ChatRoom>) -> Box<dyn crate::FormSubmit> {
         Box::new(move |ctx: &mut Context, values: &crate::FormValues| {
-            if let Some(reason) = crate::Messaging::get(ctx).restriction(ctx) {
+            if let Some(reason) = crate::Moderation::restriction(ctx) {
                 return crate::FormComplete::Error(reason);
             }
             if !room.pending().members.contains(&ctx.air.me()) {
                 return crate::FormComplete::Error("You are no longer a member of this group.".into());
             }
-            let Some(keys) = values.selection(&members).filter(|keys| !keys.is_empty())
-                else {return crate::FormComplete::Stay;};
-            let names = match ContactInvitations::selected_recipients(keys) {
+            let names = match values.recipients(0) {
                 Ok(names) => names,
                 Err(error) => return crate::FormComplete::Error(error.into()),
             };
+            if names.is_empty() {return crate::FormComplete::Stay;}
             if names.iter().any(|name| Block::am_i_blocked(ctx, *name)) {
                 return crate::FormComplete::Error("A selected user has blocked you.".into());
             }
@@ -327,22 +382,20 @@ impl ChatRoom {
         })
     }
 
-    pub fn save_group(
-        mut room: Instance<ChatRoom>, photo: crate::FormItem, name: crate::FormItem,
-    ) -> Box<dyn crate::FormSubmit> {
+    pub fn save_group(mut room: Instance<ChatRoom>) -> Box<dyn crate::FormSubmit> {
         let mut saved = room.pending().group_details();
         Box::new(move |ctx: &mut Context, values: &crate::FormValues| {
-            if let Some(reason) = crate::Messaging::get(ctx).restriction(ctx) {
+            if let Some(reason) = crate::Moderation::restriction(ctx) {
                 return crate::FormComplete::Error(reason);
             }
             if !room.pending().members.contains(&ctx.air.me()) {
                 return crate::FormComplete::Error("You are no longer a member of this group.".into());
             }
-            if let Some(photo) = values.avatar(&photo) && *photo != saved.photo {
+            if let Some(crate::State::Avatar(photo)) = values.get(0) && *photo != saved.photo {
                 room.send(ChatRoomAction::SetGroupPhoto(photo.clone()));
                 saved.photo = photo.clone();
             }
-            if let Some(name) = values.text(&name) && name.trim() != saved.name {
+            if let Some(crate::State::Text(name)) = values.get(1) && name.trim() != saved.name {
                 room.send(ChatRoomAction::RenameGroup(name.trim().to_owned()));
                 saved.name = name.trim().to_owned();
             }
@@ -358,69 +411,10 @@ impl ChatRoom {
             .is_none_or(|name| !Block::did_i_block(ctx, name) && !Block::am_i_blocked(ctx, name))
     }
 
-    pub fn request_page(ctx: &mut Context, room: &Instance<Self>) -> Option<PageType> {
-        let owner = ctx.air.me();
-        let data = room.pending();
-        let contact = data.direct_contact(owner)?;
-        if MessageRequests::state(ctx, &data) == MessageRequestStatus::Accepted {return None;}
-        drop(data);
-
-        let chosen = Rc::new(Cell::new(false));
-        let accepted = chosen.clone();
-        let accept_room = room.clone();
-        let accept = Box::new(move |ctx: &mut Context, _: &Theme| {
-            if ctx.air.me() != owner || accept_room.pending().direct_contact(owner) != Some(contact)
-                || accepted.replace(true) {return;}
-            MessageRequest::set(ctx, contact, MessageRequestStatus::Accepted);
-        }) as Box<dyn Callback>;
-        let decline_room = room.clone();
-        let decline = Box::new(move |ctx: &mut Context, _: &Theme| {
-            if ctx.air.me() != owner || decline_room.pending().direct_contact(owner) != Some(contact)
-                || chosen.replace(true) {return;}
-            MessageRequest::set(ctx, contact, MessageRequestStatus::Declined);
-            // Keep the sender reachable from Contacts without granting DM consent.
-            Profile::from_name(ctx, contact);
-            ctx.emit(ptsd::navigation::NavigationEvent::Pop);
-        }) as Box<dyn Callback>;
-        let public = PublicProfile::from_name(ctx, contact);
-        let (avatar, heading) = public.as_ref().map(|profile| {
-            let profile = profile.pending();
-            (profile.avatar.clone(), format!("You received a message request from {}", profile.username))
-        }).unwrap_or_else(|| (
-            AvatarContent::icon(Icons::Messages, AvatarIconStyle::Secondary),
-            "You received a message request".into(),
-        ));
-        let items = vec![
-            Item::Display(Display::avatar(
-                avatar, crate::AvatarPurpose::None,
-            )),
-            Item::Display(Display::Text {
-                text: heading, size: TextSize::Md,
-                style: TextStyle::Heading, align: Align::Center,
-            }),
-            Item::Display(Display::Text {
-                text: format!("AirName: {contact}"), size: TextSize::Sm,
-                style: TextStyle::Secondary, align: Align::Center,
-            }),
-        ];
-        Some(PageType::Content {
-            header: Header::stack("Message request", None),
-            items,
-            offset: Offset::Center,
-            bumper: Bumper::Footer(Footer::stack(Some("Accept"), accept, Some(("Decline".into(), decline)))),
-            lifecycle: None,
-            identity: Some(format!("message-request:{}", room.id())), reveal_child: None, edge_to_edge: false,
-        })
-    }
-
     pub fn direct_contact(&self, me: Name) -> Option<Name> {
         if self.is_group() || !self.members.contains(&me) {return None;}
         let contact = self.members.iter().copied().find(|name| *name != me).unwrap_or(me);
         self.members.iter().all(|name| *name == me || *name == contact).then_some(contact)
-    }
-
-    pub fn start_notifications(ctx: &Context) {
-        ctx.air.start::<super::notifications::MessageNotifications>(());
     }
 
     pub fn find_direct(ctx: &Context, recipient: Name) -> Option<Instance<Self>> {
@@ -534,15 +528,15 @@ impl ChatRoom {
 
     pub fn page(
         invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
-        room: Instance<ChatRoom>, target: Option<Id>, receipts: MessageReceipts,
+        room: Instance<ChatRoom>, target: Option<Id>, receipts: MessageReceipts, features: Vec<ProfileFeature>,
     ) -> PageType {
         // Do not create previews, readers, media checks, typing or a composer
         // until the recipient has chosen to open this conversation.
-        if let Some(request) = ChatRoom::request_page(ctx, &room) {return request;}
+        if let Some(request) = crate::messages::MessageRequest::page(ctx, &room) {return request;}
         let my_name = ctx.air.me();
         // Read pending first so confirmation between snapshots cannot label a
         // newly confirmed message as still sending.
-        let room_data = crate::messages::LeftGroup::view(ctx, &room);
+        let room_data = crate::messages::RoomView::new(ctx, &room);
         if !room_data.visible(my_name) {
             return PageType::display("Group message", vec![], None,
                 Bumper::Footer(Footer::Alert {notice: "You left this group.".into(), action: None}),
@@ -567,9 +561,9 @@ impl ChatRoom {
             let profile = profiles[0].pending().visible(ctx);
             Block::am_i_blocked(ctx, profile.name.unwrap()).then_some(profile.username.to_string())
         } else {None};
-        let restriction = crate::Messaging::get(ctx).restriction(ctx);
+        let restriction = crate::Moderation::restriction(ctx);
         let restriction_action = restriction.as_ref().filter(|_| !has_left).map(|_| (
-            "View details".into(), crate::Messaging::get(ctx).restriction_action().get(),
+            "View details".into(), Action::messaging_restriction().get(),
         ));
         let is_blocked = restriction.is_some() || has_left || did_i_block.is_some() || am_i_blocked.is_some();
         let display_profiles = profiles.iter_mut()
@@ -577,8 +571,9 @@ impl ChatRoom {
 
         let info_room = room.clone();
         let info_invitations = invitations.clone();
+        let info_features = features.clone();
         let info = Some(Box::new(move |ctx: &mut Context, theme: &Theme| {
-            let page = Page::chat_info(&info_invitations, info_room.clone());
+            let page = Page::chat_info(&info_invitations, info_room.clone(), info_features.clone());
             (Flow::new(vec![page]).build(ctx, theme))(ctx, theme);
         }) as Box<dyn Callback>);
         let title = room_data.name(ctx);
@@ -614,14 +609,16 @@ impl ChatRoom {
             let room = room.clone();
             let receipts = receipts.clone();
             let invitations = invitations.clone();
+            let features = features.clone();
             let content = Box::new(move |ctx: &mut Context, _: &Theme, range: std::ops::Range<usize>| {
                 let rendered = messages[range].iter().map(|message| {
                     let room = room.clone();
                     let tapped = message.clone();
                     let receipt = receipts.find(message.id);
                     let invitations = invitations.clone();
+                    let features = features.clone();
                     message.to_view(ctx, status.clone(), true, move |ctx: &mut Context, theme: &Theme| {
-                        tapped.open(&invitations, ctx, theme, room.clone(), receipt.clone());
+                        tapped.open(&invitations, ctx, theme, room.clone(), receipt.clone(), features.clone());
                     })
                 }).collect();
                 vec![Display::messages(rendered, is_group)]
@@ -634,7 +631,7 @@ impl ChatRoom {
         let footer = match notice {
             Some(notice) => Footer::Alert {notice, action: restriction_action},
             None => Footer::input("Message...",
-                ApprovedSend::send_text(ctx, room.clone(), receipts.clone(), approved.clone()),
+                ApprovedSend::send_text(room.clone(), receipts.clone(), approved.clone()),
                 |_: &mut Context, value: &mut String| value.is_empty()),
         };
         let identity = Some(room.id().to_string());
@@ -656,24 +653,30 @@ impl ChatRoom {
 pub struct ApprovedSend {
     text: Option<String>,
     attachments: Vec<SendEvent>,
-    checking: Option<uuid::Uuid>,
     typing: TypingPublisher,
+    typing_timeout: Option<uuid::Uuid>,
 }
 
 impl ApprovedSend {
     pub fn get(ctx: &Context, room: Id) -> Rc<RefCell<ApprovedSend>> {
-        crate::Messaging::get(ctx).send_state(ctx.air.me(), room)
+        let sending = ctx.resource_or_default::<SendStates>();
+        let mut sending = sending.borrow_mut();
+        sending.retain(|_, state| state.strong_count() > 0);
+        let key = (ctx.air.me(), room);
+        if let Some(state) = sending.get(&key).and_then(Weak::upgrade) {return state;}
+        let state = Rc::new(RefCell::new(ApprovedSend::default()));
+        sending.insert(key, Rc::downgrade(&state));
+        state
     }
 
     pub fn send_text(
-        ctx: &Context, mut room: Instance<ChatRoom>, receipts: MessageReceipts,
+        mut room: Instance<ChatRoom>, receipts: MessageReceipts,
         approved: Rc<RefCell<ApprovedSend>>,
     ) -> impl crate::design_system::SendFn {
-        let policy = crate::Messaging::get(ctx);
         move |ctx: &mut Context, value: &mut String| {
-            if !value.is_empty() && policy.restriction(ctx).is_none()
+            if !value.is_empty() && crate::Moderation::restriction(ctx).is_none()
                 && room.pending().can_message(ctx)
-                && (!policy.enabled() || approved.borrow_mut().text(value)) {
+                && approved.borrow_mut().text(value) {
                 receipts.send(&mut room, ChatRoomAction::SendMessage(value.to_string()));
             }
         }
@@ -684,8 +687,7 @@ impl ApprovedSend {
         receipts: MessageReceipts, approved: Rc<RefCell<ApprovedSend>>,
     ) -> Box<dyn crate::design_system::PageEvent> {
         let event_theme = theme.clone();
-        let policy = crate::Messaging::get(ctx);
-        if policy.restriction(ctx).is_some() || !room.pending().can_message(ctx) {
+        if crate::Moderation::restriction(ctx).is_some() || !room.pending().can_message(ctx) {
             approved.borrow_mut().typing.stop();
         }
         Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
@@ -698,48 +700,25 @@ impl ApprovedSend {
             let send = event.downcast_ref::<SendEvent>();
             let capture = event.downcast_ref::<MessageBarEvent>() == Some(&MessageBarEvent::Capture);
             if text.is_none() && send.is_none() && !capture {return false;}
-            let allowed = policy.restriction(ctx).is_none() && room.pending().can_message(ctx);
-            if policy.enabled() && let Some(TextInputEvent::Submit {id}) = text {
+            let allowed = crate::Moderation::restriction(ctx).is_none() && room.pending().can_message(ctx);
+            if let Some(TextInputEvent::Submit {id}) = text {
                 let Some((field, _)) = page.composer_state() else {return true;};
                 if *id != field {return false;}
                 approved.borrow_mut().typing.stop();
-                if approved.borrow().checking.is_some_and(|task| page.pending(task)) {return true;}
                 if !allowed {
-                    page.composer_error(ctx, Some(policy.restriction(ctx)
-                        .unwrap_or_else(|| "You cannot send messages in this conversation.".into())));
+                    let reason = crate::Moderation::restriction(ctx)
+                        .unwrap_or_else(|| "You cannot send messages in this conversation.".into());
+                    page.composer_error(ctx, Some(reason));
                     return true;
                 }
                 let Some(draft) = page.composer_draft() else {return true;};
                 if draft.preparing || (draft.text.is_empty() && draft.attachments.is_empty()) {return true;}
                 page.composer_error(ctx, None);
-                let check = policy.check(ctx, draft.text.clone(),
-                    draft.attachments.iter().map(|(_, media)| media.clone()).collect());
-                let (policy, room, complete_state) = (policy.clone(), room.clone(), approved.clone());
-                let owner = ctx.air.me();
-                let delivered = Cell::new(false);
-                let complete = move |ctx: &mut Context, page: &mut PageView, result: Result<(), String>| {
-                    page.composer_pending(ctx, false);
-                    if delivered.get() || ctx.air.me() != owner || !page.focused() {return;}
-                    complete_state.borrow_mut().checking = None;
-                    if let Some(reason) = policy.restriction(ctx) {
-                        page.composer_error(ctx, Some(reason));
-                        return;
-                    }
-                    if !room.pending().can_message(ctx) {
-                        page.composer_error(ctx, Some("You cannot send messages in this conversation.".into()));
-                        return;
-                    }
-                    if let Err(error) = result {page.composer_error(ctx, Some(error)); return;}
-                    complete_state.borrow_mut().approve(&draft);
-                    if page.composer_commit(ctx, &draft) {
-                        delivered.set(true);
-                    } else {
-                        complete_state.borrow_mut().clear();
-                        page.composer_error(ctx, Some("Your message changed while it was being checked. Press Send to check it again.".into()));
-                    }
-                };
-                page.composer_pending(ctx, true);
-                approved.borrow_mut().checking = Some(page.spawn(check, complete));
+                approved.borrow_mut().approve(&draft);
+                if !page.composer_commit(ctx, &draft) {
+                    approved.borrow_mut().clear();
+                    page.composer_error(ctx, Some("Your message changed. Press Send again.".into()));
+                }
                 return true;
             }
             if let Some(text) = text && let Some((field, focused)) = page.composer_state() {
@@ -748,9 +727,16 @@ impl ApprovedSend {
                         if page.focused() && allowed && focused {
                             approved.borrow_mut().typing.edit(ctx, &room, !value.is_empty());
                             let typing = approved.clone();
-                            page.after(Duration::from_secs(3), move |_: &mut Context| {
-                                typing.borrow_mut().typing.stop();
-                            });
+                            if let Some(task) = approved.borrow_mut().typing_timeout.take() {
+                                page.cancel(task);
+                            }
+                            approved.borrow_mut().typing_timeout = Some(page.spawn(async {
+                                Timer::new(Duration::from_secs(3)).next().await;
+                            }, move |_, _, ()| {
+                                let mut typing = typing.borrow_mut();
+                                typing.typing_timeout = None;
+                                typing.typing.stop();
+                            }));
                         } else {approved.borrow_mut().typing.stop();}
                     }
                     TextInputEvent::Submit {id} if *id == field => approved.borrow_mut().typing.stop(),
@@ -773,7 +759,7 @@ impl ApprovedSend {
             if let Some(send) = send {
                 approved.borrow_mut().typing.stop();
                 if !allowed {return true;}
-                if policy.enabled() && !approved.borrow_mut().attachment(send) {return true;}
+                if !approved.borrow_mut().attachment(send) {return true;}
                 match send {
                     SendEvent::Sticker(sticker) => {
                         receipts.send(&mut room, ChatRoomAction::SendSticker(sticker.clone()));

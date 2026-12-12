@@ -142,6 +142,10 @@ impl RoomNotificationState {
 }
 
 pub struct MessageNotifications(Instances<ChatRoom>, Air);
+
+impl MessageNotifications {
+    pub fn start(ctx: &Context) {ctx.air.start::<MessageNotifications>(());}
+}
 impl Service for MessageNotifications {
     type Init = ();
     type Predicate = Instance<ChatRoom>;

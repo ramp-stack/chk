@@ -3,16 +3,20 @@ use prism::air::{Air, Metadata, Contract, Id, Name, Instance};
 use prism::drawable::Drawable;
 use ptsd::layout::Offset;
 use rand::{seq::SliceRandom, Rng};
+use uuid::Uuid;
 use serde::{Deserialize, Serialize};
 
 use crate::closure::FormSubmit;
 use crate::design_system::{AvatarContent, AvatarIconStyle, Header, Icons, ProfileView, Theme};
-use crate::form::{FormItem, FormValues};
-use crate::items::{Action, Display, Input, Item};
-use crate::{ActionItem, Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Value, Page, PageType};
+use crate::form::{FormItem, FormValues, State};
+use crate::items::{Action, Display, Input, Item, ListItem, Selector};
+use crate::{Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Value, Page, PageType};
 
 mod public;
 pub use public::{PublicProfile, PublicProfileAction};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileFeature {Message, Mute, Block, Report}
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub enum ProfileAction {
@@ -92,21 +96,50 @@ impl Contract for Profile {
 }
 
 impl Profile {
-    pub fn submit_contact(invitations: ContactInvitations, contact: FormItem) -> Box<dyn FormSubmit> {
+    pub fn submit_selection(
+        selector_id: Uuid, invitations: &ContactInvitations, theme: &Theme,
+        excluded: Vec<Name>, input: &Input,
+    ) -> Box<dyn FormSubmit> {
+        let Input::Text {id: input_id, ..} = input else {panic!("Contact input must be text");};
+        let input_id = *input_id;
+        let invitations = invitations.clone();
+        let theme = theme.clone();
         Box::new(move |ctx: &mut Context, values: &FormValues| {
-            let value = values.text(&contact).unwrap_or_default();
+            let Some(State::Text(value)) = values.get(0) else {return FormComplete::Stay;};
+            let name = match invitations.validate_contact(ctx, value, &excluded, true) {
+                Ok(name) => name,
+                Err(_) => {
+                    ctx.emit(crate::design_system::TextInputEvent::Changed {
+                        id: input_id, value: value.to_string(),
+                    });
+                    return FormComplete::Action(Action::None);
+                }
+            };
+            let profile = Profile::from_name(ctx, name);
+            let profile = profile.pending();
+            let Some(row) = ListItem::recipient(ctx, &theme, &profile) else {
+                return FormComplete::Continue;
+            };
+            FormComplete::Reset(Selector::select(selector_id, row, name.to_string()))
+        })
+    }
+
+    pub fn submit_contact(invitations: ContactInvitations, input: &Input, features: Vec<ProfileFeature>) -> Box<dyn FormSubmit> {
+        let Input::Text {id, ..} = input else {panic!("Contact input must be text");};
+        let id = *id;
+        Box::new(move |ctx: &mut Context, values: &FormValues| {
+            let Some(State::Text(value)) = values.get(0) else {return FormComplete::Stay;};
             let name = match invitations.validate_contact(ctx, value, &[], false) {
                 Ok(name) => name,
                 Err(_) => {
-                    let Input::Text {id, ..} = &contact.input else {unreachable!()};
                     ctx.emit(crate::design_system::TextInputEvent::Changed {
-                        id: *id, value: value.to_owned(),
+                        id, value: value.to_owned(),
                     });
                     return FormComplete::Stay;
                 }
             };
             let mut profile = Profile::from_name(ctx, name);
-            FormComplete::Replace(Page::profile(&invitations, ctx, &mut profile))
+            FormComplete::Replace(Page::profile(&invitations, ctx, &mut profile, features.clone()))
         })
     }
 
@@ -170,18 +203,20 @@ impl Profile {
     pub fn profile_view(
         invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, profile: Instance<Profile>,
         actions: Option<Vec<Display>>, contact: Option<Vec<Display>>, extra: Vec<Display>,
+        features: Vec<ProfileFeature>,
     ) -> PageType {
         let name = profile.pending().name.unwrap();
         let title = profile.pending().visible(ctx).username;
         let is_me = name == ctx.air.me();
-        let items = Display::profile(invitations, ctx, theme, profile.clone(), actions, contact, extra)
-            .into_iter().map(Item::Display).collect();
+        let items = Display::profile(
+            invitations, ctx, theme, profile.clone(), actions, contact, extra, features.clone(),
+        ).into_iter().map(Item::Display).collect();
         let header = (is_me || PublicProfile::find(&ctx.air, name).is_none()).then(|| {
             let invitations = invitations.clone();
             (Icons::Edit, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
                 let mut profile = profile.clone();
                 let page = if PublicProfile::from_name(ctx, name).is_some() {
-                    Page::profile(&invitations, ctx, &mut profile)
+                    Page::profile(&invitations, ctx, &mut profile, features.clone())
                 } else {
                     Page::from(Profile::editing(is_me, profile, ctx.window.is_mobile, None, None, false.into()))
                 };
@@ -217,7 +252,7 @@ impl Profile {
             "About me", &p.notes, None, None,
             |_: &mut Context, _: String| FormValidState::Valid,
         );
-        let items = vec![avatar.clone(), username.clone(), about.clone()];
+        let items = vec![avatar, username, about];
         let closure = Box::new(move |ctx: &mut Context, objects: &FormValues| {
             let name = profile.pending().name.unwrap();
             if name != ctx.air.me() && PublicProfile::from_name(ctx, name).is_some() {
@@ -225,15 +260,15 @@ impl Profile {
                     "Only the profile owner can edit this public profile.".into(),
                 );
             }
-            if let Some(result) = objects.text(&username) && result != saved.username {
+            if let Some(State::Text(result)) = objects.get(1) && *result != saved.username {
                 profile.send(ProfileAction::ChangeUsername(result.to_string()));
                 saved.username = result.to_string();
             }
-            if let Some(result) = objects.text(&about) && result != saved.notes {
+            if let Some(State::Text(result)) = objects.get(2) && *result != saved.notes {
                 profile.send(ProfileAction::ChangeNotes(result.to_string()));
                 saved.notes = result.to_string();
             }
-            if let Some(result) = objects.avatar(&avatar) && *result != saved.avatar {
+            if let Some(State::Avatar(result)) = objects.get(0) && *result != saved.avatar {
                 profile.send(ProfileAction::ChangeAvatar(result.clone()));
                 saved.avatar = result.clone();
             }
@@ -242,20 +277,9 @@ impl Profile {
 
         let my_name = p.name.unwrap();
         let display = display.unwrap_or_else(|| if is_me {
-            vec![Display::cta(
-                "AirName", None, &my_name.to_string(),
-                vec![
-                    ActionItem::new_with_active(
-                        Action::copy(&my_name.to_string()), "Copy", "Copied", Icons::Copy,
-                    ),
-                    ActionItem::new(
-                        Action::flow(Flow::new(vec![Page::Static(Box::new(PageType::display_qr_code(
-                            "Share AirName", &my_name.to_string(), "Scan to share AirName.",
-                            is_mobile,
-                        )))])), "Display QR Code", Icons::QrCode,
-                    ),
-                ],
-            )]
+            vec![Display::airname(my_name, Page::from(PageType::display_qr_code(
+                "Share AirName", &my_name.to_string(), "Scan to share AirName.", is_mobile,
+            )), vec![])]
         } else {
             vec![]
         });

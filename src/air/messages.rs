@@ -9,16 +9,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use std::{
-    cell::{Cell, RefCell}, collections::BTreeMap, future::Future, io::Write, pin::Pin,
-    rc::Rc, sync::Arc,
+    cell::{Cell, RefCell}, collections::BTreeMap, future::Future, pin::Pin,
+    rc::Rc,
 };
 
 use crate::design_system::{Header, Icons, MediaState, MessageView, PageCallbacks, PageView, Task, Theme};
 use crate::form::SubmitRequest;
+use crate::messaging::ReceivedMedia;
 use crate::profiles::Profile;
 use crate::items::{Action, Display, Item};
 use crate::{
-    ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, ListWatch, NavFn, Value,
+    ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, ListWatch, NavFn, ProfileFeature, Value,
     Page, PageType, ValueItem, Watcher,
 };
 pub use crate::design_system::{MessageContent, SystemMessage, Sticker, StickerPack, Gif};
@@ -26,11 +27,9 @@ pub use crate::design_system::{Photo, Video, VideoClip};
 pub use super::chat_room::{
     ChatRoom, ChatRoomAction, GroupDetails, MessageRequest, MessageRequestStatus, MessageRequests, ApprovedSend,
 };
-pub use super::notifications::{ContactNotificationState, RoomNotificationState};
+pub use super::notifications::{ContactNotificationState, RoomNotificationState, MessageNotifications};
 
-#[path = "room_snapshot.rs"]
-mod room_snapshot;
-pub use room_snapshot::{LeftGroup, RoomView};
+pub use super::room_snapshot::{ArchivedChat, RoomView};
 
 type SaveRequest = Pin<Box<dyn Future<Output = Result<Data, String>>>>;
 
@@ -74,18 +73,40 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn details(
+        &self, invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>,
+        pops: usize, receipt: Option<Pending<Option<Id>>>, features: Vec<ProfileFeature>,
+    ) -> Page {
+        let data = RoomView::new(ctx, &room);
+        let allowed = data.visible(ctx.air.me())
+            && MessageRequests::state(ctx, &data) == MessageRequestStatus::Accepted;
+        let missing = data.is_left() && !data.messages(ctx.air.me()).any(|stored| stored.id == self.id);
+        drop(data);
+        if !allowed || missing {
+            let target = (!allowed).then_some(self.id);
+            return Page::messaging(ctx, invitations, room, target, features);
+        }
+        Page::Static(Box::new(self.page(invitations, ctx, room, pops, receipt, features)))
+    }
+
+    pub fn report_action(&self, ctx: &Context) -> Option<ActionItem> {
+        if self.author == ctx.air.me() || matches!(self.body, MessageContent::System(_)) {return None;}
+        let moderation = crate::Moderation::get(ctx)?;
+        Some(moderation.action(self.author, crate::moderation::contracts::ReportKind::User, true))
+    }
+
     pub fn open(
         &self, invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
-        room: Instance<ChatRoom>, receipt: Option<Pending<Option<Id>>>,
+        room: Instance<ChatRoom>, receipt: Option<Pending<Option<Id>>>, features: Vec<ProfileFeature>,
     ) {
         // A saved callback may outlive a decision changed on another device.
         if MessageRequests::state(ctx, &room.pending()) != MessageRequestStatus::Accepted {
-            (Flow::new(vec![Page::messaging(invitations, room.clone(), None)])
+            (Flow::new(vec![Page::messaging(ctx, invitations, room.clone(), None, features.clone())])
                 .build(ctx, theme))(ctx, theme);
             return;
         }
         // A left group's copy stays available after later live deletions.
-        let current = crate::messages::LeftGroup::view(ctx, &room);
+        let current = crate::messages::RoomView::new(ctx, &room);
         if !current.visible(ctx.air.me())
             || ((current.is_left() || self.author != ctx.air.me())
                 && !current.messages(ctx.air.me()).any(|message| message.id == self.id)) {
@@ -96,10 +117,12 @@ impl Message {
         let info_message = self.clone();
         let info_receipt = receipt.clone();
         let info_invitations = invitations.clone();
+        let info_features = features.clone();
         let header = Some((Icons::Info, Action::deferred_flow(
-            move |ctx: &mut Context, theme: &Theme| {
-                Flow::new(vec![Page::message_details(
-                    &info_invitations, ctx, theme, info_room.clone(), info_message.clone(), 2, info_receipt.clone(),
+            move |ctx: &mut Context, _: &Theme| {
+                Flow::new(vec![info_message.details(
+                    &info_invitations, ctx, info_room.clone(),
+                    2, info_receipt.clone(), info_features.clone(),
                 )])
             },
         )));
@@ -110,13 +133,15 @@ impl Message {
             MessageContent::Video(video) => {
                 Page::Static(Box::new(PageType::video(video.clone(), header)))
             }
-            _ => Page::message_details(invitations, ctx, theme, room.clone(), self.clone(), 1, receipt.clone()),
+            _ => self.details(
+                invitations, ctx, room.clone(), 1, receipt.clone(), features,
+            ),
         };
         (Flow::new(vec![page]).build(ctx, theme))(ctx, theme);
     }
 
     pub fn current(&self, ctx: &Context, room: &Instance<ChatRoom>, receipt: Option<&Pending<Option<Id>>>) -> Option<Self> {
-        let data = LeftGroup::view(ctx, room);
+        let data = RoomView::new(ctx, room);
         let me = ctx.air.me();
         if !data.visible(me) {return None;}
         let id = match receipt.filter(|_| !data.is_left()) {
@@ -146,57 +171,6 @@ impl Message {
         }
     }
 
-    pub fn protect_view(mut view: MessageView, ctx: &mut Context) -> MessageView {
-        let state = crate::Messaging::get(ctx).media_state(ctx, view.author.name, view.id, &view.body);
-        view.obscured = state == MediaState::Covered;
-        view.checking = state == MediaState::Checking;
-        if view.checking {
-            let (id, author, body, mut open) =
-                (view.id, view.author.name, view.body.clone(), view.on_click);
-            view.on_click = Box::new(move |ctx: &mut Context, theme: &Theme| {
-                if crate::Messaging::get(ctx).media_state(ctx, author, id, &body) == MediaState::Visible {
-                    open(ctx, theme);
-                }
-            });
-        }
-        if view.obscured {
-            let (id, author, body, mut open) =
-                (view.id, view.author.name, view.body.clone(), view.on_click);
-            view.on_click = Box::new(move |ctx: &mut Context, theme: &Theme| {
-                if !crate::Messaging::get(ctx).media_obscured(ctx, author, id, &body) {
-                    open(ctx, theme);
-                    return;
-                }
-                let owner = ctx.air.me();
-                let open = open.clone();
-                let accepted = Rc::new(Cell::new(false));
-                let proceed = Action::custom(move |ctx: &mut Context, theme: &Theme| {
-                    if ctx.air.me() != owner || accepted.replace(true) {return;}
-                    let theme = theme.clone();
-                    let mut open = open.clone();
-                    // Close the warning before constructing the original media page.
-                    ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
-                        if ctx.air.me() != owner {return;}
-                        crate::Messaging::get(ctx).reveal_media(owner, id);
-                        open(ctx, &theme);
-                    }));
-                });
-                let warning = PageType::display(
-                    "Media warning",
-                    vec![
-                        Display::icon(Icons::Info),
-                        Display::confirmation_message("This media may contain sensitive content."),
-                        Display::instructions("Only continue if you want to view it."),
-                    ],
-                    None, Bumper::double("View anyway", proceed, "Cancel", Action::None),
-                    Offset::Center,
-                );
-                (Flow::new(vec![Page::Static(Box::new(warning))]).build(ctx, theme))(ctx, theme);
-            });
-        }
-        view
-    }
-
     pub fn preview(&self, ctx: &mut Context, group: bool) -> String {
         self.preview_with(ctx.air.me(), group, |name| {
             Profile::from_name(ctx, name).pending().visible(ctx).username
@@ -219,31 +193,9 @@ impl Message {
         else {text.to_string()}
     }
 
-    pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
-        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {Some("gif")}
-        else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {Some("png")}
-        else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {Some("jpg")}
-        else {None}
-    }
-
-    pub async fn export(bytes: Arc<[u8]>, extension: &'static str) -> Result<Data, String> {
-        Task::spawn(move || {
-            // Keep the original encoding, including GIF animation and video audio.
-            // The system owns temporary-directory cleanup; the share sheet may
-            // still be reading the file after the detail page has been closed.
-            let path = std::env::temp_dir()
-                .join(format!("message-{}.{}", Uuid::new_v4(), extension));
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
-                .map_err(|_| "Could not prepare this media for saving.".to_string())?;
-            file.write_all(&bytes)
-                .map_err(|_| "Could not prepare this media for saving.".to_string())?;
-            Ok(Data::File(path))
-        }).next().await.ok_or_else(|| "Could not prepare this media for saving.".to_string())?
-    }
-
     pub fn page(
         &self, invitations: &ContactInvitations, ctx: &Context,
-        room: Instance<ChatRoom>, pops: usize, receipt: Option<Pending<Option<Id>>>,
+        room: Instance<ChatRoom>, pops: usize, receipt: Option<Pending<Option<Id>>>, features: Vec<ProfileFeature>,
     ) -> PageType {
         let title = if self.author == ctx.air.me() {"Sent message"} else {"Received message"};
         let message = self.clone();
@@ -264,21 +216,24 @@ impl Message {
             let visible_error = error.clone();
             let render_theme = theme.clone();
             let invitations = invitations.clone();
+            let features = features.clone();
             let watcher = (ContractWatch::new(room.clone()), ContractWatch::new(profile.clone()),
-                MessageReceipt(receipt.clone()), crate::Messaging::get(ctx).media_consent());
+                MessageReceipt(receipt.clone()), ReceivedMedia::get(ctx));
             let render_room = room.clone();
             let (media_id, media_author) = (message.id, message.author);
             let update = move |ctx: &mut Context, page: &mut PageView, _: (Instance<ChatRoom>, Instance<Profile>, (), ())| {
                 let room = &render_room;
                 let receipt = receipt.as_ref();
-                let data = LeftGroup::view(ctx, room);
+                let data = RoomView::new(ctx, room);
                 let left = data.is_left();
                 let current = message.current(ctx, room, receipt);
                 let mut items = if !data.visible(ctx.air.me()) || ((left || message.author != ctx.air.me()) && current.is_none()) {
                     vec![Item::Display(Display::instructions("This message is no longer available."))]
                 } else {
                     let current_message = current.as_ref().unwrap_or(&message);
-                    let obscured = crate::Messaging::get(ctx).media_obscured(ctx, current_message.author, current_message.id, &current_message.body);
+                    let obscured = ReceivedMedia::get(ctx).state(
+                        ctx, current_message.author, current_message.id, &current_message.body,
+                    ) != MediaState::Visible;
                     let confirmed = if left {
                         current_message.author != ctx.air.me() || data.confirmed_sent(room, ctx.air.me()).contains(&current_message.id)
                     } else {
@@ -328,12 +283,13 @@ impl Message {
                         if let Some(share) = share.clone() {actions.push(share);}
                     }
                     let invitations = invitations.clone();
+                    let features = features.clone();
                     actions.push(ActionItem::new(Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
                         let mut profile = Profile::from_name(ctx, author);
-                        Flow::new(vec![Page::profile(&invitations, ctx, &mut profile)])
+                        Flow::new(vec![Page::profile(&invitations, ctx, &mut profile, features.clone())])
                     }), "View profile", Icons::Profile));
                     if !is_mine && confirmed && !matches!(current_message.body, MessageContent::System(_))
-                        && let Some(report) = crate::Messaging::get(ctx).report_message_action(ctx, room.clone(), current_message.clone()) {
+                        && let Some(report) = current_message.report_action(ctx) {
                         actions.push(report);
                     }
 
@@ -375,16 +331,20 @@ impl Message {
                     Some(SubmitRequest(target)) if *target == id) {
                     return false;
                 }
-                if crate::Messaging::get(ctx).media_obscured(ctx, media_author, media_id, &content) {
+                if ReceivedMedia::get(ctx).state(ctx, media_author, media_id, &content)
+                    != MediaState::Visible {
                     return true;
                 }
-                let data = LeftGroup::view(ctx, &event_room);
+                let data = RoomView::new(ctx, &event_room);
                 if !data.visible(ctx.air.me()) || ((data.is_left() || media_author != ctx.air.me())
                     && !data.messages(ctx.air.me()).any(|message| message.id == media_id)) {return true;}
                 if request.is_some_and(|request| page.pending(request)) {return true;}
                 let future: SaveRequest = match &content {
                     MessageContent::Photo(photo) => {
-                        Box::pin(Message::export(Arc::from(photo.jpeg()), "jpg"))
+                        let photo = photo.clone();
+                        Box::pin(async move {
+                            Task::spawn(move || Data::encoded_media(photo.jpeg())).next().await.unwrap()
+                        })
                     }
                     MessageContent::Sticker(sticker) => {
                         let image = sticker.image();
@@ -396,7 +356,7 @@ impl Message {
                             let bytes = bytes.ok_or(
                                 "This video is still downloading. Try again when it finishes.",
                             )?;
-                            Message::export(bytes, "mp4").await
+                            Task::spawn(move || Data::encoded_media(&bytes)).next().await.unwrap()
                         })
                     }
                     MessageContent::Gif(gif) => {
@@ -405,10 +365,7 @@ impl Message {
                         let bytes = async move {gifs.bytes(&gif).await};
                         Box::pin(async move {
                             let bytes = bytes.await?;
-                            let extension = Message::image_extension(&bytes)
-                                .or_else(|| (bytes.get(4..8) == Some(b"ftyp")).then_some("mp4"))
-                                .ok_or("This GIF's format cannot be saved to Photos.")?;
-                            Message::export(bytes, extension).await
+                            Task::spawn(move || Data::encoded_media(&bytes)).next().await.unwrap()
                         })
                     }
                     _ => return true,

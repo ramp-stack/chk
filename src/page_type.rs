@@ -14,7 +14,7 @@ use crate::items::{Action, Display, Input, Item};
 use crate::messages::{ChatRoom, Photo, Video};
 use crate::profiles::Profile;
 use crate::{
-    ActionItem, AvatarPurpose, ContactInvitations, Flow, FormValidState,
+    ActionItem, AvatarPurpose, ContactInvitations, Flow, FormValidState, ProfileFeature,
     Page, PhotoCaptured, StackPage,
 };
 
@@ -27,6 +27,46 @@ pub enum Bumper {
 }
 
 impl Bumper {
+    pub fn footer(&self, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Option<Footer> {
+        match self.clone() {
+            Bumper::Custom { label, action, secondary } => {
+                let on_click = match next {
+                    Some(next) => Box::new(move |ctx: &mut Context, theme: &Theme| {
+                        (action.clone().get())(ctx, theme);
+                        (next.borrow_mut())(ctx, theme);
+                    }) as Box<dyn Callback>,
+                    None => Box::new(move |ctx: &mut Context, theme: &Theme| {
+                        (action.clone().get())(ctx, theme)
+                    }) as Box<dyn Callback>,
+                };
+                let secondary = secondary.map(|(label, action)| {
+                    (
+                        ActionItem::format_label(&label),
+                        Box::new(move |ctx: &mut Context, theme: &Theme| {
+                            (action.clone().get())(ctx, theme);
+                            if !is_root {ctx.emit(NavigationEvent::Pop);}
+                        }) as Box<dyn Callback>,
+                    )
+                });
+                Some(Footer::stack(Some(&ActionItem::format_label(&label)), on_click, secondary))
+            }
+            Bumper::Default => match next {
+                Some(next) => Some(Footer::stack(None,
+                    Box::new(move |ctx: &mut Context, theme: &Theme| {
+                        (next.borrow_mut())(ctx, theme);
+                    }), None)),
+                None => {
+                    Some(Footer::stack_end(Some(flow_len)))
+                }
+            },
+            Bumper::Done => {
+                Some(Footer::stack_end(Some(flow_len)))
+            }
+            Bumper::None => None,
+            Bumper::Footer(footer) => Some(footer),
+        }
+    }
+
     pub fn custom(label: &str, action: Action) -> Self {
         Bumper::Custom { label: label.to_string(), action, secondary: None }
     }
@@ -56,10 +96,36 @@ pub enum PageType {
         reveal_child: Option<usize>,
         edge_to_edge: bool,
     },
-    Form {field: FormItem, on_submit: Option<Box<dyn FormSubmit>>},
+    Form {
+        items: Vec<FormItem>,
+        first: usize,
+        on_submit: Option<Box<dyn FormSubmit>>,
+    },
 }
 
 impl PageType {
+    pub fn refresh_content(
+        &self, ctx: &mut Context, theme: &Theme, page: &mut crate::PageView,
+        is_root: bool, next: Option<NavFn>, flow_len: usize,
+    ) -> bool {
+        let PageType::Content {
+            header, items, offset, lifecycle, bumper, identity, reveal_child, ..
+        } = self else {return false;};
+        if page.identity() != identity.as_deref() || (identity.is_none() && lifecycle.is_some()) {return false;}
+        let (events, activation, on_create) = lifecycle.as_ref()
+            .map(|build| build(ctx, theme, next.clone(), flow_len)).unwrap_or((None, None, None));
+        // Lifecycle-created content must be rebuilt together with its handlers and tasks.
+        if on_create.is_some() {return false;}
+        let children = Item::collection(ctx, theme, items.clone(), *offset);
+        let content = Content::with_children(*offset, children,
+            Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), *reveal_child);
+        let end = matches!(bumper, Bumper::Done)
+            || matches!(bumper, Bumper::Default) && next.is_none();
+        page.refresh(ctx, theme, content, header.clone().for_page(is_root, end, flow_len),
+            bumper.footer(is_root, next, flow_len), events, activation);
+        true
+    }
+
     pub fn root(
         title: &str, input: Vec<Input>, display: Vec<Display>, header: Option<(Icons, Action)>,
         bumper_a: Option<(String, Action)>, bumper_b: Option<(String, Action)>,
@@ -101,6 +167,15 @@ impl PageType {
         }
     }
 
+    pub fn restriction(title: &str, reason: &str, actions: Vec<ActionItem>) -> Self {
+        let mut items = vec![Item::Display(Display::instructions(reason))];
+        if !actions.is_empty() {items.push(Item::Display(Display::actions(actions, false)));}
+        PageType::Content {
+            header: Header::stack(title, None), items, bumper: Bumper::Done, offset: Offset::Center,
+            lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
+        }
+    }
+
     pub fn loading(title: &str, text: &str) -> Self {
         PageType::Content {
             header: Header::home(title, None),
@@ -110,8 +185,8 @@ impl PageType {
         }
     }
 
-    pub fn form(field: FormItem, on_submit: Option<Box<dyn FormSubmit>>) -> Self {
-        PageType::Form {field, on_submit}
+    pub fn form(items: Vec<FormItem>, on_submit: Option<Box<dyn FormSubmit>>) -> Self {
+        PageType::Form {items, first: 0, on_submit}
     }
 
     pub fn edit(title: &str, header: Option<(Icons, Action)>, items: Vec<FormItem>, display: Vec<Display>, on_save: Box<dyn FormSubmit>) -> Self {
@@ -200,9 +275,12 @@ impl PageType {
         }
     }
 
-    pub fn chat_info(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>) -> PageType {
-        if let Some(request) = ChatRoom::request_page(ctx, &room) {return request;}
-        let view = crate::messages::LeftGroup::view(ctx, &room);
+    pub fn chat_info(
+        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
+        room: Instance<ChatRoom>, features: Vec<ProfileFeature>,
+    ) -> PageType {
+        if let Some(request) = crate::messages::MessageRequest::page(ctx, &room) {return request;}
+        let view = crate::messages::RoomView::new(ctx, &room);
         if !view.visible(ctx.air.me()) {
             return PageType::Content {
                 header: Header::stack("Group info", None),
@@ -215,7 +293,7 @@ impl PageType {
         drop(view);
         if is_group {
             let active = room.pending().members.contains(&ctx.air.me());
-            let items = Display::group_info(invitations, ctx, theme, room.clone()).into_iter()
+            let items = Display::group_info(invitations, ctx, theme, room.clone(), features).into_iter()
                 .map(Item::Display).collect();
             let header = active.then(|| (Icons::Edit, Action::deferred_flow(
                 move |_: &mut Context, _: &Theme| {
@@ -244,7 +322,7 @@ impl PageType {
                 lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
             };
         }
-        Profile::profile_view(invitations, ctx, theme, profile, None, None, vec![])
+        Profile::profile_view(invitations, ctx, theme, profile, None, None, vec![], features)
     }
 
     pub fn edit_group(room: Instance<ChatRoom>) -> PageType {
@@ -261,7 +339,7 @@ impl PageType {
                 } else {FormValidState::Valid}
             },
         );
-        let save = ChatRoom::save_group(room, photo.clone(), name.clone());
+        let save = ChatRoom::save_group(room);
         PageType::Edit {
             title: "Edit group".into(), header: None, header_badge: false.into(),
             items: vec![photo, name], display: vec![], on_save: save,
@@ -291,12 +369,20 @@ impl PageType {
     pub fn build(&self, ctx: &mut Context, theme: &Theme, next: Option<NavFn>, flow_len: usize) -> Box<dyn AppPage> {
         match self {
             PageType::Content { .. } => Box::new(self.build_content(ctx, theme, false, next, flow_len)),
-            PageType::Form {field, on_submit} => {
-                let content = Content::new(Offset::Start,
-                    field.input.build(theme, ctx.window.is_mobile, true, Some(field)),
-                    field.validation.clone());
-                Box::new(Form::build_field(
-                    ctx, theme, &field.title, content, next, on_submit.clone(),
+            PageType::Form {items, first, on_submit} => {
+                let title = items.first().map(|item| item.title.as_str()).unwrap_or_default();
+                let content = if let [field] = items.as_slice() {
+                    Content::new(Offset::Start,
+                        field.input.build(theme, ctx.window.is_mobile, true, Some(*first)),
+                        field.validation.clone())
+                } else {
+                    let focused = items.iter().position(|item| matches!(&item.input, Input::Number {..}));
+                    let (children, validation) =
+                        Form::children(ctx, theme, items.clone(), vec![], *first, None);
+                    Content::with_children(Offset::Start, children, validation, focused)
+                };
+                Box::new(Form::build_form(
+                    ctx, theme, title, content, next, on_submit.clone(),
                 ))
             }
             PageType::Edit { .. } => Box::new(Form::build_edit(self, ctx, theme, false)),
@@ -307,56 +393,13 @@ impl PageType {
         &self, ctx: &mut Context, theme: &Theme, is_root: bool, next: Option<NavFn>, flow_len: usize,
     ) -> StackPage {
         let PageType::Content {
-            mut header, items, offset, bumper, lifecycle, identity, reveal_child, edge_to_edge,
+            header, items, offset, bumper, lifecycle, identity, reveal_child, edge_to_edge,
         } = self.clone() else {unreachable!()};
-        if let Header::Messaging {steps, ..} = &mut header {*steps = flow_len;}
-        if is_root {
-            header = match header {
-                Header::Stack {title, action, badge} => Header::Home {title, action, badge},
-                Header::End {title} => Header::home(&title, None),
-                header => header,
-            };
-        }
+        let end = matches!(bumper, Bumper::Done)
+            || matches!(bumper, Bumper::Default) && next.is_none();
+        let header = header.for_page(is_root, end, flow_len);
         let callbacks = lifecycle.map(|build| build(ctx, theme, next.clone(), flow_len));
-        let footer = match bumper {
-            Bumper::Custom { label, action, secondary } => {
-                let on_click = match next {
-                    Some(next) => Box::new(move |ctx: &mut Context, theme: &Theme| {
-                        (action.clone().get())(ctx, theme);
-                        (next.borrow_mut())(ctx, theme);
-                    }) as Box<dyn Callback>,
-                    None => Box::new(move |ctx: &mut Context, theme: &Theme| {
-                        (action.clone().get())(ctx, theme)
-                    }) as Box<dyn Callback>,
-                };
-                let secondary = secondary.map(|(label, action)| {
-                    (
-                        ActionItem::format_label(&label),
-                        Box::new(move |ctx: &mut Context, theme: &Theme| {
-                            (action.clone().get())(ctx, theme);
-                            if !is_root {ctx.emit(NavigationEvent::Pop);}
-                        }) as Box<dyn Callback>,
-                    )
-                });
-                Some(Footer::stack(Some(&ActionItem::format_label(&label)), on_click, secondary))
-            }
-            Bumper::Default => match next {
-                Some(next) => Some(Footer::stack(None,
-                    Box::new(move |ctx: &mut Context, theme: &Theme| {
-                        (next.borrow_mut())(ctx, theme);
-                    }), None)),
-                None => {
-                    if let Header::Stack {title, ..} = header {header = Header::stack_end(&title);}
-                    Some(Footer::stack_end(Some(flow_len)))
-                }
-            },
-            Bumper::Done => {
-                if let Header::Stack {title, ..} = header {header = Header::stack_end(&title);}
-                Some(Footer::stack_end(Some(flow_len)))
-            }
-            Bumper::None => None,
-            Bumper::Footer(footer) => Some(footer),
-        };
+        let footer = bumper.footer(is_root, next, flow_len);
         let (on_event, on_show, on_create) = callbacks.unwrap_or((None, None, None));
         StackPage::content(
             ctx, theme, header, items, offset, footer, identity, reveal_child,

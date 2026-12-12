@@ -1,19 +1,17 @@
 use futures::{FutureExt, future::{LocalBoxFuture, Shared}};
 use prism::{Context, drawable::{Drawable, LayoutTree, Instruction, Rect}};
-use prism::events::{ChangeHandler, DynEvent, ListenFuture, ListenCallback, Timer, WindowEvent};
+use prism::events::{ChangeHandler, DynEvent, ListenFuture, ListenCallback, WindowEvent};
 use prism::hardware::{Image, Player};
 use ptsd::content::Content;
 use uuid::Uuid;
 
-use std::{collections::BTreeMap, future::Future, rc::Rc, time::Duration};
+use std::{collections::BTreeMap, future::Future, ops::{Deref, DerefMut}, rc::Rc};
 
-use crate::{DeferredAction, State, FormItem, FormValidState, FormValues, Watcher};
-use crate::form::{FormQuery, SubmitRequest};
+use crate::{DeferredAction, State, FormValidState, FormValues, Watcher};
+use crate::form::FormQuery;
 use crate::design_system::{
-    Theme, PlaybackBadge, AvatarContent, Footer, FormEvent, Header, PageEvent, SendEvent,
+    Theme, PlaybackBadge, AvatarContent, Footer, Header, PageEvent, SendEvent,
 };
-use crate::typing_ui::TypingPanel;
-use crate::{Bumper, Item, NavFn, PageType};
 
 type PageTask = Shared<LocalBoxFuture<'static, Rc<dyn Fn(&mut Context, &mut PageView)>>>;
 
@@ -35,11 +33,11 @@ pub trait PageSurface: Drawable + dyn_clone::DynClone {
     fn content(&self) -> &Content;
     fn content_mut(&mut self) -> &mut Content;
     fn set_header(&mut self, theme: &Theme, header: Header);
-    fn set_footer(&mut self, theme: &Theme, footer: Footer);
+    /// Refresh the footer while preserving compatible active input controls.
+    fn set_footer(&mut self, theme: &Theme, footer: Option<Footer>);
     fn disable_actions(&mut self, disabled: bool);
     fn composer_state(&mut self) -> Option<(Uuid, bool)>;
     fn composer_draft(&mut self) -> Option<ComposerDraft> {None}
-    fn composer_pending(&mut self, _ctx: &mut Context, _pending: bool) {}
     fn composer_error(&mut self, _ctx: &mut Context, _error: Option<String>) {}
     fn composer_commit(&mut self, _ctx: &mut Context, _draft: &ComposerDraft) -> bool {false}
     fn retain_state(&mut self, ctx: &mut Context, old: &dyn PageSurface);
@@ -107,7 +105,7 @@ macro_rules! delegate_drawable {
 #[derive(Clone, Debug)]
 pub struct Control {
     inner: Box<dyn InputControl>,
-    field: Option<Rc<FormItem>>,
+    field: Option<usize>,
 }
 impl Control {
     pub fn new(control: impl InputControl + 'static) -> Self {
@@ -116,8 +114,8 @@ impl Control {
     pub fn boxed(control: impl InputControl + 'static) -> Box<dyn Drawable> {
         Box::new(Control {inner: Box::new(control), field: None})
     }
-    pub fn field(control: Control, field: Option<&FormItem>) -> Self {
-        Control {inner: control.inner, field: field.map(|field| Rc::new(field.clone()))}
+    pub fn field(control: Control, field: Option<usize>) -> Self {
+        Control {inner: control.inner, field}
     }
     pub fn state(&self) -> State {self.inner.state()}
     pub fn feedback(&mut self, result: &FormValidState) {self.inner.feedback(result);}
@@ -140,7 +138,7 @@ impl Drawable for Control {
     fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
         if let Some(query) = event.downcast_ref::<FormQuery>() {
             if let Some(field) = &self.field {
-                query.collect(FormValues::new([(field.clone(), self.state())]));
+                query.collect(FormValues::new([(*field, self.state())]));
             }
             return;
         }
@@ -165,54 +163,24 @@ pub struct PageView {
     activation: Option<Box<dyn ptsd::utils::Callback>>,
     activate: bool,
     focused: bool,
-    timeout: Option<Uuid>,
-    values: FormValues,
-    validity: Option<(Uuid, bool)>,
     tasks: BTreeMap<Uuid, PageTask>,
 }
 impl PageView {
     /// Runs `on_create` once after installing the page state and handlers; clones do not rerun it.
     pub fn new(
-        ctx: &mut Context, mut widget: Box<dyn PageSurface>, identity: Option<String>,
+        ctx: &mut Context, widget: Box<dyn PageSurface>, identity: Option<String>,
         on_event: Option<Box<dyn PageEvent>>, on_show: Option<Box<dyn ptsd::utils::Callback>>,
         on_create: Option<ListenCallback<PageView>>,
     ) -> Self {
-        let query = FormQuery::default();
-        widget.event(ctx, &LayoutTree::default(), Box::new(query.clone()));
-        let values = query.values();
         let mut page = PageView {
             surface: widget, identity, events: on_event, activate: on_show.is_some(),
-            activation: on_show, focused: true, timeout: None,
-            values, validity: None, tasks: BTreeMap::new(),
+            activation: on_show, focused: true, tasks: BTreeMap::new(),
         };
         if let Some(on_create) = on_create {on_create(&mut page, ctx);}
         page
     }
-    pub fn content(&self) -> &Content {self.surface.content()}
-    pub fn content_mut(&mut self) -> &mut Content {self.surface.content_mut()}
-    pub fn disable_actions(&mut self, disabled: bool) {self.surface.disable_actions(disabled);}
-    pub fn restore_actions(&mut self) {
-        let valid = self.validity.is_some_and(|(id, valid)| id == self.content().id() && valid);
-        self.surface.disable_actions(!valid);
-    }
-    pub fn composer_state(&mut self) -> Option<(Uuid, bool)> {self.surface.composer_state()}
-    pub fn composer_draft(&mut self) -> Option<ComposerDraft> {self.surface.composer_draft()}
-    pub fn composer_pending(&mut self, ctx: &mut Context, pending: bool) {
-        self.surface.composer_pending(ctx, pending);
-    }
-    pub fn composer_error(&mut self, ctx: &mut Context, error: Option<String>) {
-        self.surface.composer_error(ctx, error);
-    }
-    pub fn composer_commit(&mut self, ctx: &mut Context, draft: &ComposerDraft) -> bool {
-        self.surface.composer_commit(ctx, draft)
-    }
+    pub fn identity(&self) -> Option<&str> {self.identity.as_deref()}
     pub fn focused(&self) -> bool {self.focused}
-    pub fn values(&self) -> FormValues {self.values.clone()}
-    pub fn refresh_values(&mut self, ctx: &mut Context) {
-        let query = FormQuery::default();
-        self.surface.event(ctx, &LayoutTree::default(), Box::new(query.clone()));
-        self.values = query.values();
-    }
 
     /// Cloned pages share the operation's result; each page delivers its completion once.
     /// Canceling or dropping a page releases only that page's ownership.
@@ -246,17 +214,7 @@ impl PageView {
             return true;
         }
         if let Some(query) = event.downcast_ref::<FormQuery>() {
-            self.refresh_values(ctx);
-            query.collect(self.values());
-        } else if event.is::<SubmitRequest>() || matches!(
-            event.downcast_ref::<FormEvent>(), Some(FormEvent::Changed(id)) if *id == self.content().id(),
-        ) {
-            self.refresh_values(ctx);
-        }
-        if let Some(FormEvent::Validated {id, valid}) = event.downcast_ref()
-            && *id == self.content().id() {
-            self.validity = Some((*id, *valid));
-            self.surface.disable_actions(!valid);
+            self.surface.event(ctx, &LayoutTree::default(), Box::new(query.clone()));
         }
         if let Some(WindowEvent::Focused(focused)) = event.downcast_ref() {
             self.focused = *focused;
@@ -272,76 +230,49 @@ impl PageView {
         } else {false};
         consumed || event.is::<FormQuery>()
     }
-    pub fn after(&mut self, duration: Duration, callback: impl ptsd::utils::Callback) {
-        if let Some(previous) = self.timeout.take() {self.cancel(previous);}
-        let callback = Box::new(callback) as Box<dyn ptsd::utils::Callback>;
-        self.timeout = Some(self.spawn(async move {Timer::new(duration).next().await;},
-            move |ctx, page, ()| {
-                page.timeout = None;
-                (callback.clone())(ctx);
-            }));
-    }
-
-    pub fn refresh_conversation(
-        &mut self, ctx: &mut Context, theme: &Theme, page: &PageType,
-        next: Option<NavFn>, flow_len: usize,
-    ) -> bool {
-        let PageType::Content {
-            header: header @ Header::Messaging {..}, items, offset, lifecycle,
-            bumper: Bumper::Footer(footer), identity, reveal_child, ..
-        } = page else {return false;};
-        if identity.is_none() || self.identity != *identity {return false;}
-        let children = Item::collection(ctx, theme, items.clone(), *offset);
-        let mut content = Content::with_children(*offset, children,
-            Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), *reveal_child);
+    pub fn refresh(
+        &mut self, ctx: &mut Context, theme: &Theme, mut content: Content,
+        header: Header, footer: Option<Footer>, events: Option<Box<dyn PageEvent>>,
+        activation: Option<Box<dyn ptsd::utils::Callback>>,
+    ) {
         content.retain_scroll_from(ctx, self.content());
         content.retain_identity(self.content());
-        if let (Some(current), Some(replacement)) = (
-            self.content_mut().find::<TypingPanel>(), content.find::<TypingPanel>(),
-        ) {
-            std::mem::swap(current, replacement);
-            replacement.refresh(ctx);
-        }
         *self.content_mut() = content;
-
-        let mut header = header.clone();
-        if let Header::Messaging {steps, ..} = &mut header {*steps = flow_len;}
         self.surface.set_header(theme, header);
-        // Keep the actual composer, native editor, attachments and pending work alive.
-        if !matches!(footer, Footer::Input {..}) || self.composer_state().is_none() {
-            self.surface.set_footer(theme, footer.clone());
-        }
-        let (events, activation, _) = lifecycle.as_ref()
-            .map(|build| build(ctx, theme, next, flow_len)).unwrap_or((None, None, None));
+        self.surface.set_footer(theme, footer);
         self.events = events;
         self.activation = activation;
         self.activate = self.focused && self.activation.is_some();
-        true
     }
+}
 
-    pub fn retain(&mut self, ctx: &mut Context, old: &Self) {
-        if self.identity != old.identity {return;}
-        self.focused = old.focused;
-        self.content_mut().retain_scroll_from(ctx, old.content());
-        if self.identity.is_none() {return;}
-        self.content_mut().retain_identity(old.content());
-        self.surface.retain_state(ctx, old.surface.as_ref());
-        self.timeout = old.timeout;
-        self.tasks = old.tasks.clone();
-        self.validity = old.validity;
-        self.values = old.values.clone();
-    }
+impl Deref for PageView {
+    type Target = dyn PageSurface;
+    fn deref(&self) -> &Self::Target {self.surface.as_ref()}
+}
+impl DerefMut for PageView {
+    fn deref_mut(&mut self) -> &mut Self::Target {self.surface.as_mut()}
 }
 
 impl Drawable for PageView {
     fn request_width(&mut self) -> (f32, f32) {self.surface.request_width()}
     fn request_height(&mut self, width: f32) -> (f32, f32) {self.surface.request_height(width)}
     fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.surface.layout(size)}
+    fn viewport(&mut self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) {
+        self.surface.viewport(layout, offset, bound);
+    }
     fn draw(&self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) -> Vec<Instruction> {
         self.surface.draw(layout, offset, bound)
     }
     fn retain(&mut self, ctx: &mut Context, old: &dyn Drawable) {
-        if let Some(old) = old.downcast_ref::<PageView>() {PageView::retain(self, ctx, old);}
+        let Some(old) = old.downcast_ref::<PageView>() else {return;};
+        if self.identity != old.identity {return;}
+        self.focused = old.focused;
+        self.content_mut().retain_scroll_from(ctx, old.content());
+        if self.identity.is_none() {return;}
+        self.content_mut().retain_identity(old.content());
+        self.surface.retain_state(ctx, old.surface.as_ref());
+        // Tasks and lifecycle closures must remain paired; new pages create their own tasks.
     }
     fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
         if self.handle_event(ctx, event.as_ref()) {return;}

@@ -7,21 +7,21 @@ use ptsd::layout::Offset;
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
+use std::collections::HashSet;
 use std::fmt::{self, Debug};
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::Rc;
 
 use crate::closure::{FormSubmit, NavFn, ReviewItemGetter, SuccessGetter};
 use crate::design_system::{
-    AvatarContent, Content, Footer, Header, Icons, PageCallbacks, PageView, Selector,
+    Content, Footer, Header, Icons, PageCallbacks, PageView, Selector,
     TextSize, TextStyle, Theme,
 };
 use crate::items::{Action, ActionItem, DeferredAction, Display, ListItem};
 pub use crate::items::{FormAction, FormItem, FormValidState, NumberVariant, State};
 use crate::messages::ChatRoom;
 use crate::profiles::Profile;
-use crate::{Bumper, ContactInvitations, Flow, Page, PageType};
+use crate::{Bumper, ContactInvitations, Flow, Page, PageType, ProfileFeature};
 
 mod runtime;
 pub use runtime::{FormQuery, Submission, SubmitFinished, SubmitRequest};
@@ -136,16 +136,9 @@ impl Review {
     }
 }
 
-/// Values belong to the field handles used to construct the form.
-#[derive(Debug, Clone, Default)]
-pub struct FormValues(Vec<(Rc<FormItem>, State)>);
-
-impl PartialEq for FormValues {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().all(|(field, value)| other.get(field) == Some(value))
-    }
-}
+/// Values use the zero-based order of the form's items, including across flow pages.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FormValues(Vec<Option<State>>);
 
 impl Event for FormValues {
     fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
@@ -154,13 +147,26 @@ impl Event for FormValues {
 }
 
 impl FormValues {
-    pub fn new(values: impl IntoIterator<Item = (Rc<FormItem>, State)>) -> Self {
-        let mut result = Vec::new();
-        for (field, value) in values {
-            assert!(!result.iter().any(|(existing, _)| *existing == field), "Duplicate form field");
-            result.push((field, value));
+    pub fn recipients(&self, index: usize) -> Result<Vec<Name>, &'static str> {
+        let Some(State::Selection(keys)) = self.get(index) else {return Ok(vec![]);};
+        let mut recipients = Vec::new();
+        let mut seen = HashSet::new();
+        for key in keys {
+            let name = key.parse::<Name>().map_err(|_| {
+                "One of the selected contacts is invalid. Choose your contacts again."
+            })?;
+            if seen.insert(name) {recipients.push(name);}
         }
-        FormValues(result)
+        Ok(recipients)
+    }
+
+    pub fn new(values: impl IntoIterator<Item = (usize, State)>) -> Self {
+        let mut items = Vec::new();
+        for (index, state) in values {
+            if items.len() <= index {items.resize(index + 1, None);}
+            items[index] = Some(state);
+        }
+        FormValues(items)
     }
     pub fn from_content(ctx: &mut Context, content: &mut Content) -> Self {
         let query = FormQuery::default();
@@ -169,41 +175,11 @@ impl FormValues {
         );
         query.values()
     }
-    pub fn get(&self, field: &FormItem) -> Option<&State> {
-        self.0.iter().find_map(|(stored, value)| (stored.as_ref() == field).then_some(value))
-    }
-    pub fn slider(&self, field: &FormItem) -> Option<f32> {
-        match self.get(field)? {State::Slider(value) => Some(*value), _ => None}
-    }
-    pub fn text(&self, field: &FormItem) -> Option<&str> {
-        match self.get(field)? {State::Text(value) => Some(value), _ => None}
-    }
-    pub fn number(&self, field: &FormItem) -> Option<&str> {
-        match self.get(field)? {State::Number(value) => Some(value), _ => None}
-    }
-    pub fn avatar(&self, field: &FormItem) -> Option<&AvatarContent> {
-        match self.get(field)? {State::Avatar(value) => Some(value), _ => None}
-    }
-    pub fn selection(&self, field: &FormItem) -> Option<&[String]> {
-        match self.get(field)? {State::Selection(value) => Some(value), _ => None}
-    }
-    pub fn enumerator(&self, field: &FormItem) -> Option<usize> {
-        match self.get(field)? {State::Enumerator(value) => Some(*value), _ => None}
-    }
-    pub fn scan_code(&self, field: &FormItem) -> Option<&Option<String>> {
-        match self.get(field)? {State::ScanCode(value) => Some(value), _ => None}
-    }
+    pub fn get(&self, index: usize) -> Option<&State> {self.0.get(index)?.as_ref()}
     pub fn update(&mut self, values: Self) {
-        for (field, value) in values.0 {
-            if let Some((_, stored)) = self.0.iter_mut().find(|(stored, _)| *stored == field) {
-                *stored = value;
-            } else {self.0.push((field, value));}
-        }
-    }
-    pub fn extend(&mut self, other: Self) {
-        for (field, value) in other.0 {
-            assert!(self.get(&field).is_none(), "Duplicate form field");
-            self.0.push((field, value));
+        if self.0.len() < values.0.len() {self.0.resize(values.0.len(), None);}
+        for (index, value) in values.0.into_iter().enumerate() {
+            if value.is_some() {self.0[index] = value;}
         }
     }
 }
@@ -233,7 +209,7 @@ impl Form {
         Form::Page { title: title.to_string(), inputs, display, on_save }
     }
 
-    pub fn new_message(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme) -> Form {
+    pub fn new_message(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, features: Vec<ProfileFeature>) -> Form {
         let items = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
                 let profile = profile.pending();
                 let row = ListItem::recipient(ctx, theme, &profile)?;
@@ -242,9 +218,11 @@ impl Form {
 
         let selector_id = Uuid::new_v4();
         let contact = FormItem::contact(invitations, vec![], true);
+        let on_submit = Profile::submit_selection(
+            selector_id, invitations, theme, vec![], &contact.input,
+        );
         let add_contact = Form::Flow {
-            inputs: vec![contact.clone()], review: None, success: None,
-            on_submit: Selector::contact_submit(selector_id, invitations, theme, vec![], &contact),
+            inputs: vec![contact], review: None, success: None, on_submit,
         };
         let actions = vec![FormAction::Custom(ActionItem::new(
             Action::flow(Flow::from_form(add_contact)), "New contact", Icons::Add,
@@ -253,19 +231,19 @@ impl Form {
             selector_id, "contacts", items, usize::MAX, actions, false, true,
         );
         let recipients = FormItem::selection("New message", selector);
-        let on_submit = ChatRoom::submit_message(invitations.clone(), recipients.clone());
+        let on_submit = ChatRoom::submit_message(invitations.clone(), features);
         Form::Flow {inputs: vec![recipients], review: None, success: None, on_submit}
     }
 
     pub fn select_contact(invitations: &ContactInvitations, theme: &Theme, selector_id: Uuid, excluded: Vec<Name>) -> Form {
         let contact = FormItem::contact(invitations, excluded.clone(), true);
-        let on_submit = Selector::contact_submit(selector_id, invitations, theme, excluded, &contact);
+        let on_submit = Profile::submit_selection(selector_id, invitations, theme, excluded, &contact.input);
         Form::Flow {inputs: vec![contact], review: None, success: None, on_submit}
     }
 
-    pub fn new_contact(invitations: &ContactInvitations) -> Form {
+    pub fn new_contact(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Form {
         let contact = FormItem::contact(invitations, vec![], false);
-        let on_submit = Profile::submit_contact(invitations.clone(), contact.clone());
+        let on_submit = Profile::submit_contact(invitations.clone(), &contact.input, features);
         Form::Flow {inputs: vec![contact], review: None, success: None, on_submit}
     }
 
@@ -283,9 +261,11 @@ impl Form {
         let items = items.into_iter().map(|(item, name)| (item, name.to_string())).collect();
         let selector_id = Uuid::new_v4();
         let contact = FormItem::contact(invitations, members.clone(), true);
+        let on_submit = Profile::submit_selection(
+            selector_id, invitations, theme, members, &contact.input,
+        );
         let new_contact = Form::Flow {
-            inputs: vec![contact.clone()], review: None, success: None,
-            on_submit: Selector::contact_submit(selector_id, invitations, theme, members, &contact),
+            inputs: vec![contact], review: None, success: None, on_submit,
         };
         let actions = vec![FormAction::Custom(ActionItem::new(
             Action::flow(Flow::from_form(new_contact)), "New contact", Icons::Add,
@@ -294,7 +274,7 @@ impl Form {
             selector_id, "contacts", items, usize::MAX, actions, false, true,
         );
         let members = FormItem::selection("Add members", selector);
-        let on_submit = ChatRoom::submit_members(room, members.clone());
+        let on_submit = ChatRoom::submit_members(room);
         Form::Flow {inputs: vec![members], review: None, success: None, on_submit}
     }
 }

@@ -14,10 +14,10 @@ use crate::design_system::{
 use crate::flow::Flow;
 use crate::items::AvatarPurpose;
 use crate::messages::{
-    ChatRoom, ChatRoomAction, ContactNotificationState, LeftGroup, MessageContent, RoomNotificationState,
+    ChatRoom, ChatRoomAction, ContactNotificationState, ArchivedChat, MessageContent, RoomNotificationState,
 };
 use crate::profiles::Profile;
-use crate::{ContactInvitations, FormComplete, Page};
+use crate::{ContactInvitations, FormComplete, Page, ProfileFeature};
 
 type DeferredCallback = Shared<LocalBoxFuture<'static, Box<dyn ptsd::utils::Callback>>>;
 
@@ -63,6 +63,12 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn messaging_restriction() -> Action {
+        Action::Custom {action: Box::new(|ctx: &mut Context, theme: &Theme| {
+            (Flow::new(vec![Page::messaging_restriction(ctx)]).build(ctx, theme))(ctx, theme);
+        })}
+    }
+
     pub fn pick_photo(id: Uuid) -> Self {
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(crate::AvatarEvent::Pick(id))),
@@ -258,19 +264,19 @@ impl Action {
         }
     }
 
-    pub fn message(invitations: &ContactInvitations, name: Name) -> Action {
+    pub fn message(invitations: &ContactInvitations, name: Name, features: Vec<ProfileFeature>) -> Action {
         let invitations = invitations.clone();
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
                 let room = match ChatRoom::find_direct(ctx, name) {
                     Some(room) => room,
-                    None if crate::Messaging::get(ctx).restriction(ctx).is_some() => {
-                        (Flow::new(vec![crate::Messaging::get(ctx).restriction_page(ctx)]).build(ctx, theme))(ctx, theme);
+                    None if crate::Moderation::restriction(ctx).is_some() => {
+                        (Flow::new(vec![Page::messaging_restriction(ctx)]).build(ctx, theme))(ctx, theme);
                         return;
                     }
                     None => ChatRoom::create(ctx, vec![name]),
                 };
-                let mut flow = Flow::new(vec![Page::messaging(&invitations, room, None)]);
+                let mut flow = Flow::new(vec![Page::messaging(ctx, &invitations, room, None, features.clone())]);
                 (flow.build(ctx, theme))(ctx, theme);
             }),
         }
@@ -288,24 +294,20 @@ impl Action {
                 let data = room.pending();
                 if !data.is_group() || !data.members.contains(&ctx.air.me()) {return;}
                 drop(data);
-                let snapshot = LeftGroup::capture(ctx, &room);
+                let snapshot = ArchivedChat::capture(ctx, &room);
                 let owner = ctx.air.me();
-                let hardware = ctx.hardware.clone();
+                let save = snapshot.save(ctx);
                 let mut room = room.clone();
                 let cancelled = cancelled.clone();
                 let decided = decided.clone();
                 FormComplete::pending(async move {
-                    let snapshot = match snapshot.save(hardware).await {
-                        Ok(snapshot) => snapshot,
-                        Err(error) => {
-                            decided.set(false);
-                            return FormComplete::Error(format!("Could not save this conversation: {error}"));
-                        }
-                    };
+                    if let Err(error) = save.await {
+                        decided.set(false);
+                        return FormComplete::Error(format!("Could not save this conversation: {error}"));
+                    }
                     FormComplete::Action(Action::Custom {
                         action: Box::new(move |ctx: &mut Context, _: &Theme| {
                             if cancelled.get() || ctx.air.me() != owner {return;}
-                            crate::Messaging::get(ctx).remember_left_group(snapshot.clone());
                             if room.pending().members.contains(&owner) {
                                 room.send(ChatRoomAction::LeaveGroup);
                             }

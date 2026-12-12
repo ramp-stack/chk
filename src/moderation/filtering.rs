@@ -58,21 +58,6 @@ impl LocalFilter {
         Ok(())
     }
 
-    /// Only a positive model result requests a warning. A failed download or
-    /// unsupported format is not evidence that an ordinary image is explicit.
-    pub fn check_received(
-        &self, ctx: &mut crate::Context, body: &MessageContent,
-    ) -> Option<crate::messaging::MediaCheck> {
-        let prepared = self.prepare_received(ctx, body)?;
-        Some(Box::pin(async move {
-            match prepared.await {
-                crate::messaging::PreparedMediaCheck::Ready(flagged) => flagged,
-                crate::messaging::PreparedMediaCheck::Scan(check) => check.await,
-                crate::messaging::PreparedMediaCheck::Progressive {check, ..} => check.await,
-            }
-        }))
-    }
-
     pub fn prepare_received(
         &self, ctx: &mut crate::Context, body: &MessageContent,
     ) -> Option<crate::messaging::MediaPreparation> {

@@ -6,18 +6,19 @@ use prism::air::{Air, Id, Instance, Name};
 use prism::service::Service;
 use uuid::Uuid;
 
-use std::{cell::Cell, future::Future, pin::Pin, rc::Rc};
+use std::{cell::{Cell, OnceCell}, rc::Rc};
 
 use crate::{
     Action, ActionItem, Bumper, Context, ContractWatch, Display, Flow, Form, FormComplete,
-    FormItem, FormValidState, FormValues, Icons, MessagingPolicy,
+    App, FormItem, FormValidState, FormValues, Icons, State,
     ListItem, Offset, Page, PageType, Review, Selector, Theme,
 };
-use crate::messages::{ChatRoom, Message, MessageContent};
 
 pub use ::moderation::contracts;
 pub use ::moderation::ModerationConfig;
 pub mod filtering;
+
+type ModerationFactory = Rc<dyn Fn(&Context) -> Option<Moderation>>;
 
 /// Opt-in reporting, appeals and signed messaging bans for an app's scope.
 /// Reports contain the reporter's explanation, never message content or media.
@@ -25,13 +26,24 @@ pub mod filtering;
 pub struct Moderation {
     air: Air,
     config: ModerationConfig,
-    filter: Option<filtering::LocalFilter>,
 }
 
 impl Moderation {
-    pub fn new(ctx: &Context, config: ModerationConfig, filter: Option<filtering::LocalFilter>) -> Self {
+    pub fn configure<A: App>(ctx: &mut Context) {
+        let moderation = OnceCell::new();
+        let initialize: ModerationFactory = Rc::new(move |ctx| {
+            moderation.get_or_init(|| A::moderation().map(|config| Moderation::new(ctx, config))).clone()
+        });
+        ctx.set_resource(initialize);
+    }
+
+    pub fn get(ctx: &Context) -> Option<Moderation> {
+        ctx.resource::<ModerationFactory>().and_then(|initialize| initialize(ctx))
+    }
+
+    pub fn new(ctx: &Context, config: ModerationConfig) -> Self {
         if let Some(authority) = config.authority {ctx.air.start::<ModerationDiscovery>((config.id, authority));}
-        Moderation {air: ctx.air.clone(), config, filter}
+        Moderation {air: ctx.air.clone(), config}
     }
 
     pub fn registry(&self) -> Option<Instance<BanRegistry>> {
@@ -90,16 +102,14 @@ impl Moderation {
                     }),
             )
         };
-        let inputs = vec![reason.clone(), details.clone()];
-        let (review_reason, review_details) = (reason.clone(), details.clone());
+        let inputs = vec![reason, details];
         let app_name = config.app_name.clone();
         let review = Review::new(title, move |values: &FormValues| {
-            let reason = if kind == ReportKind::Appeal {
-                values.text(&review_reason).unwrap_or_default()
-            } else {
-                values.selection(&review_reason).and_then(|selected| selected.first())
-                    .map(String::as_str).unwrap_or_default()
-            };
+            let reason = if let Some(State::Text(reason)) = values.get(0) {
+                reason.as_str()
+            } else if let Some(State::Selection(selected)) = values.get(0) {
+                selected.first().map(String::as_str).unwrap_or_default()
+            } else {""};
             let mut display = vec![
                 Display::text(&if kind == ReportKind::Appeal {
                     format!("Your AirName and appeal details will be sent to the {app_name} moderation team.")
@@ -108,8 +118,9 @@ impl Moderation {
                 }),
                 Display::cta("Reason", None, reason, vec![]),
             ];
-            let details = values.text(&review_details).unwrap_or_default().trim();
-            if !details.is_empty() {display.push(Display::cta("Details", None, details, vec![]));}
+            if let Some(State::Text(details)) = values.get(1) && !details.trim().is_empty() {
+                display.push(Display::cta("Details", None, details.trim(), vec![]));
+            }
             display
         });
         let app_name = config.app_name.clone();
@@ -120,13 +131,16 @@ impl Moderation {
                 return FormComplete::Error("Your AirName changed. Open a new report before submitting.".into());
             }
             let reason = if kind == ReportKind::Appeal {
-                values.text(&reason).unwrap_or_default().trim().to_string()
+                let Some(State::Text(reason)) = values.get(0) else {return FormComplete::Stay;};
+                reason.trim().to_string()
             } else {
-                let Some([reason]) = values.selection(&reason) else {return FormComplete::Stay;};
+                let Some(State::Selection(selected)) = values.get(0) else {return FormComplete::Stay;};
+                let [reason] = selected.as_slice() else {return FormComplete::Stay;};
                 if !reasons.contains(&reason.as_str()) {return FormComplete::Stay;}
                 reason.clone()
             };
-            let mut details = values.text(&details).unwrap_or_default().trim().to_string();
+            let Some(State::Text(details)) = values.get(1) else {return FormComplete::Stay;};
+            let mut details = details.trim().to_string();
             if reason.is_empty() || (kind == ReportKind::Appeal && details.is_empty()) {return FormComplete::Stay;}
             if reason.chars().count() > 160 || details.chars().count() > 8000 {
                 return FormComplete::Error("Please provide a reason and details within the displayed limits.".into());
@@ -178,19 +192,18 @@ impl Moderation {
             PageType::display(&title, display, None, Bumper::Done, Offset::Center)
         })
     }
-}
 
-impl MessagingPolicy for Moderation {
-    fn restriction(&self, ctx: &Context) -> Option<String> {
-        self.config.authority?;
-        let registry = self.registry()?;
+    pub fn restriction(ctx: &Context) -> Option<String> {
+        let moderation = Moderation::get(ctx)?;
+        moderation.config.authority?;
+        let registry = moderation.registry()?;
         let registry = registry.confirmed()?;
         registry.bans.contains_key(&ctx.air.me()).then(|| "You have been banned".into())
     }
 
-    fn restriction_page(&self, _: &mut Context) -> Option<Page> {
+    pub fn restriction_page(&self, _: &mut Context) -> Option<Page> {
         let registry = self.registry()?;
-        let policy = self.clone();
+        let moderation = self.clone();
         Some(Page::watching(ContractWatch::new(registry), move |ctx: &mut Context, _: &Theme, registry: Instance<BanRegistry>| {
             let reason = registry.confirmed().and_then(|registry| {
                 registry.bans.get(&ctx.air.me()).map(|ban| ban.reason.clone())
@@ -200,11 +213,11 @@ impl MessagingPolicy for Moderation {
                     Display::icon(Icons::Block),
                     Display::confirmation_message("You have been banned"),
                     Display::cta("Reason", None, &reason, vec![]),
-                    Display::text(&format!("You can still use {}, but you can’t send messages.", policy.config.app_name)),
+                    Display::text(&format!("You can still use {}, but you can’t send messages.", moderation.config.app_name)),
                     Display::cta(
                         "Appeal", None,
-                        &format!("If you think this decision is a mistake, submit an appeal for the {} moderation team to review.", policy.config.app_name),
-                        vec![policy.action(ctx.air.me(), ReportKind::Appeal, false)],
+                        &format!("If you think this decision is a mistake, submit an appeal for the {} moderation team to review.", moderation.config.app_name),
+                        vec![moderation.action(ctx.air.me(), ReportKind::Appeal, false)],
                     ),
                 ]),
                 None => ("Messaging", vec![
@@ -217,40 +230,11 @@ impl MessagingPolicy for Moderation {
         }))
     }
 
-    fn check_received(&self, ctx: &mut Context, body: &MessageContent) -> Option<crate::messaging::MediaCheck> {
-        self.filter.as_ref()?.check_received(ctx, body)
+    pub fn report_action(ctx: &mut Context, name: Name) -> Option<ActionItem> {
+        let moderation = Moderation::get(ctx)?;
+        (name != ctx.air.me()).then(|| moderation.action(name, ReportKind::User, false))
     }
 
-    fn prepare_received(&self, ctx: &mut Context, body: &MessageContent) -> Option<crate::messaging::MediaPreparation> {
-        self.filter.as_ref()?.prepare_received(ctx, body)
-    }
-
-    fn report_action(&self, ctx: &mut Context, name: Name) -> Option<ActionItem> {
-        (name != ctx.air.me()).then(|| self.action(name, ReportKind::User, false))
-    }
-
-    fn report_message_action(&self, ctx: &mut Context, _: Instance<ChatRoom>, message: Message) -> Option<ActionItem> {
-        (message.author != ctx.air.me() && !matches!(message.body, MessageContent::System(_)))
-            .then(|| self.action(message.author, ReportKind::User, true))
-    }
-
-    fn appeal_action(&self, ctx: &mut Context) -> Option<ActionItem> {
-        self.registry().and_then(|registry| {
-            registry.confirmed()?.bans.contains_key(&ctx.air.me())
-                .then(|| self.action(ctx.air.me(), ReportKind::Appeal, false))
-        })
-    }
-
-    fn changed(&self) -> Pin<Box<dyn Future<Output = ()>>> {
-        let mut instances = self.air.instances::<BanRegistry>();
-        let registry = self.registry();
-        let configured = self.config.authority.is_some();
-        Box::pin(async move {
-            if !configured {std::future::pending::<()>().await;}
-            if let Some(mut registry) = registry {registry.next().await;}
-            else {instances.next().await;}
-        })
-    }
 }
 
 struct ModerationDiscovery;

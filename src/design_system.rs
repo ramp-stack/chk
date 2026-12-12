@@ -34,7 +34,6 @@ pub type PageCallbacks = (
 
 pub type ListItemView = Box<dyn Drawable>;
 pub type MessageGroups = Box<dyn Drawable>;
-pub type TypingIndicator = Box<dyn Drawable>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum TextStyle {Heading, Primary, Secondary, Error, Keyboard, Label(Color)}
@@ -117,12 +116,7 @@ macro_rules! constructors {
             pub fn with_image(&self, name: &str, image: prism::hardware::Image) -> Self {
                 Theme(Rc::from(self.0.with_image(name, image)))
             }
-            pub fn avatar_options(&self) -> Vec<String> {
-                let mut images: Vec<_> = self.0.image_names().into_iter()
-                    .filter(|name| name.starts_with("avatars/")).collect();
-                images.sort_unstable();
-                images
-            }
+            pub fn image_names(&self) -> Vec<String> {self.0.image_names()}
             pub fn downcast_ref<D: DesignSystem>(&self) -> Option<&D> {
                 (self.0.as_ref() as &dyn Any).downcast_ref()
             }
@@ -189,7 +183,7 @@ constructors! {
     ) -> VideoView;
     fn camera_view(disabled: bool, capture: Box<dyn Callback>) -> CameraView;
     fn message_group(ctx: &mut Context, messages: Vec<MessageView>, group: bool, room: bool) -> MessageGroups;
-    fn typing_indicator(name: Option<&str>) -> TypingIndicator;
+    fn typing_panel(names: Value<Vec<Option<String>>>) -> Box<dyn Drawable>;
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +199,16 @@ pub enum Header {
 }
 
 impl Header {
+    pub fn for_page(mut self, is_root: bool, end: bool, steps: usize) -> Header {
+        if let Header::Messaging {steps: count, ..} = &mut self {*count = steps;}
+        match self {
+            Header::Stack {title, action, badge} if is_root => Header::Home {title, action, badge},
+            Header::End {title} if is_root => Header::Home {title, action: None, badge: false.into()},
+            Header::Stack {title, ..} if end => Header::End {title},
+            header => header,
+        }
+    }
+
     pub fn title(&self) -> &str {
         match self {
             Header::Stack {title, ..} | Header::End {title} | Header::Home {title, ..}

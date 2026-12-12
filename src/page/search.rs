@@ -5,9 +5,9 @@ use std::{collections::HashMap, rc::Rc};
 
 use crate::design_system::{AvatarContent, Theme};
 use crate::items::{Action, Display, ListItem};
-use crate::messages::{ChatRoom, LeftGroup, MessageRequest, MessageRequestStatus, MessageRequests, RoomReadState};
+use crate::messages::{ChatRoom, RoomView, MessageRequest, MessageRequestStatus, MessageRequests, RoomReadState};
 use crate::profiles::{Profile, PublicProfile};
-use crate::{ContactInvitations, Flow, ListWatch, Page};
+use crate::{ContactInvitations, Flow, ListWatch, Page, ProfileFeature};
 
 #[derive(Debug, Clone)]
 pub enum SearchSource {
@@ -19,32 +19,37 @@ impl SearchSource {
         match self {SearchSource::Contacts(_) => "Contacts", SearchSource::Messages(_) => "Messages"}
     }
 
-    pub fn contact_items(invitations: &ContactInvitations, ctx: &mut Context, profiles: Vec<Instance<Profile>>) -> Vec<ListItem> {
-        SearchEntry::contacts(invitations, ctx, profiles).into_iter()
+    pub fn contact_items(
+        invitations: &ContactInvitations, ctx: &mut Context,
+        profiles: Vec<Instance<Profile>>, features: Vec<ProfileFeature>,
+    ) -> Vec<ListItem> {
+        SearchEntry::contacts(invitations, ctx, profiles, features).into_iter()
             .map(|entry| entry.item).collect()
     }
 
     pub fn message_items(
         invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, rooms: Vec<Instance<ChatRoom>>,
-        profiles: Vec<Instance<Profile>>, reads: Vec<Instance<RoomReadState>>,
+        profiles: Vec<Instance<Profile>>, reads: Vec<Instance<RoomReadState>>, features: Vec<ProfileFeature>,
     ) -> Vec<ListItem> {
-        SearchEntry::messages(invitations, ctx, theme, rooms, profiles, reads).into_iter()
+        SearchEntry::messages(invitations, ctx, theme, rooms, profiles, reads, features).into_iter()
             .map(|entry| entry.item).collect()
     }
 
-    pub fn page(self, invitations: &ContactInvitations) -> Page {
+    pub fn page(self, invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Page {
         let invitations = invitations.clone();
         match self {
             SearchSource::Contacts(watch) => Page::search("Contacts", (watch, ListWatch::<PublicProfile>::default()),
                 move |ctx, _, (profiles, _), query| {
-                    let entries = SearchEntry::contacts(&invitations, ctx, profiles);
-                    SearchEntry::filter(&invitations, &entries, &[], true, query)
+                    let entries = SearchEntry::contacts(&invitations, ctx, profiles, features.clone());
+                    SearchEntry::filter(&invitations, &entries, &[], true, query, features.clone())
                 }),
             SearchSource::Messages(watch) => Page::search("Messages", (watch, ListWatch::<PublicProfile>::default()),
                 move |ctx, theme, ((rooms, profiles, reads, _), _), query| {
                     let history = SearchMessage::history(ctx, theme, &rooms, &profiles);
-                    let entries = SearchEntry::messages(&invitations, ctx, theme, rooms, profiles, reads);
-                    SearchEntry::filter(&invitations, &entries, &history, false, query)
+                    let entries = SearchEntry::messages(
+                        &invitations, ctx, theme, rooms, profiles, reads, features.clone(),
+                    );
+                    SearchEntry::filter(&invitations, &entries, &history, false, query, features.clone())
                 }),
         }
     }
@@ -56,7 +61,10 @@ struct SearchEntry {
     text: String,
 }
 impl SearchEntry {
-    pub fn filter(invitations: &ContactInvitations, entries: &[Self], history: &[SearchMessage], contacts: bool, query: &str) -> Vec<Display> {
+    pub fn filter(
+        invitations: &ContactInvitations, entries: &[Self], history: &[SearchMessage],
+        contacts: bool, query: &str, features: Vec<ProfileFeature>,
+    ) -> Vec<Display> {
         let query = query.to_lowercase();
         let terms = query.split_whitespace().collect::<Vec<_>>();
         let items: Vec<_> = entries.iter()
@@ -70,7 +78,7 @@ impl SearchEntry {
         if contacts || terms.is_empty() {return vec![Display::list(None, items, Some(empty))];}
         let messages: Vec<_> = history.iter()
             .filter(|entry| terms.iter().all(|term| entry.text.contains(term)))
-            .map(|entry| entry.item(invitations, &terms)).collect();
+            .map(|entry| entry.item(invitations, &terms, features.clone())).collect();
         if items.is_empty() && messages.is_empty() {
             return vec![Display::list(None, vec![], Some(empty))];
         }
@@ -80,12 +88,15 @@ impl SearchEntry {
         sections
     }
 
-    pub fn contacts(invitations: &ContactInvitations, ctx: &mut Context, profiles: Vec<Instance<Profile>>) -> Vec<SearchEntry> {
+    pub fn contacts(
+        invitations: &ContactInvitations, ctx: &mut Context,
+        profiles: Vec<Instance<Profile>>, features: Vec<ProfileFeature>,
+    ) -> Vec<SearchEntry> {
         let me = ctx.air.me();
         let mut entries = profiles.into_iter().filter_map(|mut instance| {
             let name = instance.pending().name?;
             if name == me {return None;}
-            let view = Flow::new(vec![Page::profile(invitations, ctx, &mut instance)]);
+            let view = Flow::new(vec![Page::profile(invitations, ctx, &mut instance, features.clone())]);
             let profile = instance.pending().visible(ctx);
             Some((name, SearchEntry {
                 text: format!("{} {}", profile.username, name).to_lowercase(),
@@ -99,7 +110,7 @@ impl SearchEntry {
 
     pub fn messages(
         invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, rooms: Vec<Instance<ChatRoom>>,
-        profiles: Vec<Instance<Profile>>, reads: Vec<Instance<RoomReadState>>,
+        profiles: Vec<Instance<Profile>>, reads: Vec<Instance<RoomReadState>>, features: Vec<ProfileFeature>,
     ) -> Vec<SearchEntry> {
         let me = ctx.air.me();
         let requests = MessageRequests::new(&ctx.air, &ctx.hardware);
@@ -113,11 +124,13 @@ impl SearchEntry {
         }).collect::<HashMap<_, _>>();
         let mut entries = rooms.into_iter().filter_map(|instance| {
                 let id = instance.id();
-                let room = LeftGroup::view(ctx, &instance);
+                let room = RoomView::new(ctx, &instance);
                 if !room.visible(me) {return None;}
                 let status = requests.status(&room);
                 if status == MessageRequestStatus::Declined {return None;}
-                let chat = Flow::new(vec![Page::messaging(invitations, instance.clone(), None)]);
+                let chat = Flow::from(Page::messaging(
+                    ctx, invitations, instance.clone(), None, features.clone(),
+                ));
                 if status == MessageRequestStatus::Pending {
                     let name = room.direct_contact(me)?;
                     let public = PublicProfile::from_name(ctx, name);
@@ -184,7 +197,7 @@ impl SearchMessage {
         }).collect::<HashMap<_, _>>();
         let mut entries = Vec::new();
         for instance in rooms {
-            let room = LeftGroup::view(ctx, instance);
+            let room = RoomView::new(ctx, instance);
             if !room.visible(me) || requests.status(&room) != MessageRequestStatus::Accepted {
                 continue;
             }
@@ -230,7 +243,7 @@ impl SearchMessage {
             if end < characters.len() {"…"} else {""})
     }
 
-    pub fn item(&self, invitations: &ContactInvitations, terms: &[&str]) -> ListItem {
+    pub fn item(&self, invitations: &ContactInvitations, terms: &[&str], features: Vec<ProfileFeature>) -> ListItem {
         let timestamp = ptsd::utils::Timestamp::from_u64(self.timestamp);
         let subtitle = format!("{} · {}\n{}",
             timestamp.date(), timestamp.time(), self.excerpt(terms));
@@ -240,14 +253,14 @@ impl SearchMessage {
         let action = Action::custom(move |ctx: &mut Context, theme: &Theme| {
             // A result can become stale between its last refresh and the tap.
             let visible = {
-                let data = LeftGroup::view(ctx, room.as_ref());
+                let data = RoomView::new(ctx, room.as_ref());
                 let me = ctx.air.me();
                 if !data.visible(me)
                     || MessageRequests::state(ctx, &data) != MessageRequestStatus::Accepted {return;}
                 data.messages(me).any(|message| message.id == id)
             };
             if visible {
-                let page = Page::messaging(&invitations, room.as_ref().clone(), Some(id));
+                let page = Page::messaging(ctx, &invitations, room.as_ref().clone(), Some(id), features.clone());
                 let mut flow = Flow::new(vec![page]);
                 (flow.build(ctx, theme))(ctx, theme);
             }

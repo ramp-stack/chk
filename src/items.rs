@@ -10,7 +10,6 @@ use std::ops::Range;
 
 use crate::blocking::Block;
 use crate::design_system::{Callback, Color, Icons, ListItemView, Theme};
-use crate::{ContactInvitations, FormComplete, FormSubmit, FormValues};
 use crate::profiles::Profile;
 pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number, Value};
 
@@ -214,35 +213,6 @@ impl Selector {
             items: items.into_iter().map(|(item, key)| (item.into(), key)).collect(),
             selected, limit, actions, chip_subtitles, sort_by_title,
         }
-    }
-
-    pub fn contact_submit(
-        selector_id: Uuid, invitations: &ContactInvitations, theme: &Theme,
-        excluded: Vec<Name>, field: &FormItem,
-    ) -> Box<dyn FormSubmit> {
-        let Input::Text {id: input_id, ..} = &field.input else {panic!("Contact input must be text");};
-        let input_id = *input_id;
-        let field = field.clone();
-        let invitations = invitations.clone();
-        let theme = theme.clone();
-        Box::new(move |ctx: &mut Context, values: &FormValues| {
-            let value = values.text(&field).unwrap_or_default();
-            let name = match invitations.validate_contact(ctx, value, &excluded, true) {
-                Ok(name) => name,
-                Err(_) => {
-                    ctx.emit(crate::design_system::TextInputEvent::Changed {
-                        id: input_id, value: value.to_string(),
-                    });
-                    return FormComplete::Action(Action::None);
-                }
-            };
-            let profile = Profile::from_name(ctx, name);
-            let profile = profile.pending();
-            let Some(row) = ListItem::recipient(ctx, &theme, &profile) else {
-                return FormComplete::Continue;
-            };
-            FormComplete::Reset(Selector::select(selector_id, row, name.to_string()))
-        })
     }
 
     /// Add or update a row and select it without deselecting an existing choice.

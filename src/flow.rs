@@ -23,7 +23,6 @@ impl From<Page> for Flow {
 
 impl Flow {
     pub fn new(builders: Vec<Page>) -> Self {
-        assert!(!builders.is_empty(), "A flow must contain at least one page");
         Flow(builders)
     }
 
@@ -71,9 +70,11 @@ impl Flow {
 
                 let mut submit = review.is_none().then(|| on_submit.clone());
 
-                inputs.into_iter().rev().map(|input| {
+                inputs.into_iter().enumerate().rev().map(|(index, input)| {
                     let submit = submit.take();
-                    Page::Static(Box::new(PageType::form(input, submit)))
+                    Page::Static(Box::new(PageType::Form {
+                        items: vec![input], first: index, on_submit: submit,
+                    }))
                 }).collect::<Vec<Page>>().into_iter().rev().for_each(|s| pages.push(s));
 
                 if let Some(review) = review {
@@ -88,7 +89,6 @@ impl Flow {
                     ))));
                 }
 
-                assert!(!pages.is_empty(), "A form flow must contain at least one page");
                 Flow(pages)
             },
             Form::Page {title, inputs, display, on_save} => {
@@ -113,7 +113,6 @@ impl Flow {
     }
 
     pub fn build_as_flow(&mut self, ctx: &mut Context, theme: &Theme) -> FlowWrapper {
-        assert!(!self.0.is_empty(), "A flow must contain at least one page");
         let length = self.0.len();
         let next = NavFn(Rc::new(RefCell::new(|ctx: &mut Context, _: &Theme| {
             ctx.emit(NavigationEvent::Next);

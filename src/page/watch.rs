@@ -30,6 +30,32 @@ pub trait Watcher: Debug + Clone + 'static {
         (self.get(ctx), pending)
     }
 }
+impl<T: Clone + PartialEq + Debug + 'static> Watcher for crate::Value<T> {
+    type Output = T;
+    async fn next(&mut self) -> Option<()> {self.changed().await; Some(())}
+    fn get(&mut self, _: &mut Context) -> T {self.value()}
+}
+impl<W: Watcher> Watcher for Vec<W> {
+    type Output = Vec<W::Output>;
+    async fn next(&mut self) -> Option<()> {
+        let mut waits = self.iter_mut().map(|watcher| Box::pin(watcher.next()))
+            .collect::<FuturesUnordered<_>>();
+        while let Some(update) = waits.next().await {
+            if update.is_some() {return update;}
+        }
+        None
+    }
+    fn get(&mut self, ctx: &mut Context) -> Vec<W::Output> {
+        self.iter_mut().map(|watcher| watcher.get(ctx)).collect()
+    }
+}
+impl<W: Watcher> Watcher for Option<W> {
+    type Output = Option<W::Output>;
+    async fn next(&mut self) -> Option<()> {self.as_mut()?.next().await}
+    fn get(&mut self, ctx: &mut Context) -> Option<W::Output> {
+        self.as_mut().map(|watcher| watcher.get(ctx))
+    }
+}
 impl<C: Contract> Watcher for ContractWatch<C> {
     type Output = Instance<C>;
     async fn next(&mut self) -> Option<()> {self.0.next_snapshot().await; Some(())}

@@ -36,6 +36,8 @@ pub struct Listener {
     #[skip]
     kind: Discriminant<PageType>,
     #[skip]
+    edge_to_edge: bool,
+    #[skip]
     deferred: bool,
     #[skip]
     retry: bool,
@@ -51,6 +53,7 @@ impl Listener {
     pub fn new(ctx: &mut Context, theme: &Theme, mut builder: Box<dyn PageBuilder>, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Self {
         let page_type = builder.build(ctx, theme);
         let kind = discriminant(&page_type);
+        let edge_to_edge = matches!(&page_type, PageType::Content {edge_to_edge: true, ..});
         let page = if is_root {
             page_type.build_root(ctx, theme)
         } else {
@@ -61,7 +64,7 @@ impl Listener {
             page, builder,
             theme: theme.clone(),
             is_root, next, flow_len,
-            id: Uuid::new_v4(), kind,
+            id: Uuid::new_v4(), kind, edge_to_edge,
             deferred: false, retry: false,
         }
     }
@@ -71,13 +74,17 @@ impl Listener {
         self.retry = false;
         let page_type = self.builder.build(ctx, &self.theme);
         let kind = discriminant(&page_type);
+        let edge_to_edge = matches!(&page_type, PageType::Content {edge_to_edge: true, ..});
         if kind == self.kind && FormQuery::has_edits(ctx, self.page.as_mut()) {
             self.deferred = true;
             return;
         }
         self.deferred = false;
-        if let Some(page) = self.page.downcast_mut::<StackPage>()
-            && page.refresh_conversation(ctx, &self.theme, &page_type, self.next.clone(), self.flow_len) {
+        if edge_to_edge == self.edge_to_edge
+            && let Some(page) = self.page.downcast_mut::<StackPage>()
+            && page_type.refresh_content(ctx, &self.theme, page,
+                self.is_root, self.next.clone(), self.flow_len) {
+            ctx.emit(PageChanged(self.id));
             return;
         }
         let mut page = if self.is_root {
@@ -88,6 +95,7 @@ impl Listener {
         // The boxed AppPage wrapper does not forward retention to its page.
         if kind == self.kind {page.as_mut().retain(ctx, self.page.as_ref());}
         self.kind = kind;
+        self.edge_to_edge = edge_to_edge;
         self.page = page;
         ctx.emit(PageChanged(self.id));
     }

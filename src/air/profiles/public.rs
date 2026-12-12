@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::closure::{FormSubmit, ValidityFn};
 use crate::design_system::{AvatarContent, AvatarIconStyle, Icons, Value, ProfileView};
-use crate::form::{FormItem, FormValues};
+use crate::form::{FormItem, FormValues, State};
 use crate::items::{Action, Input};
 use crate::{Display, FormComplete, FormValidState, PageType};
 use super::Username;
@@ -120,25 +120,25 @@ impl PublicProfile {
             "About me", &initial.about, None, None,
             |_: &mut Context, _: String| FormValidState::Valid,
         );
-        let items = vec![avatar.clone(), username.clone(), about.clone()];
+        let items = vec![avatar, username, about];
         let save = Box::new(move |ctx: &mut Context, values: &FormValues| {
             if profile.pending().name != ctx.air.me() {
                 return FormComplete::Error("Only the profile owner can edit this profile.".into());
             }
-            if values.text(&username).is_some_and(|value| value.trim().is_empty()) {
+            if let Some(State::Text(value)) = values.get(1) && value.trim().is_empty() {
                 return FormComplete::Stay;
             }
             let mut updates = Vec::new();
             let mut draft = saved.clone();
-            if let Some(username) = values.text(&username) && username.trim() != saved.username {
+            if let Some(State::Text(username)) = values.get(1) && username.trim() != saved.username {
                 updates.push(profile.send(PublicProfileAction::ChangeUsername(username.into())));
                 draft.username = username.trim().into();
             }
-            if let Some(about) = values.text(&about) && about != saved.about {
+            if let Some(State::Text(about)) = values.get(2) && *about != saved.about {
                 updates.push(profile.send(PublicProfileAction::ChangeAbout(about.into())));
                 draft.about = about.into();
             }
-            if let Some(avatar) = values.avatar(&avatar) && *avatar != saved.avatar {
+            if let Some(State::Avatar(avatar)) = values.get(0) && *avatar != saved.avatar {
                 updates.push(profile.send(PublicProfileAction::ChangeAvatar(avatar.clone())));
                 draft.avatar = avatar.clone();
             }

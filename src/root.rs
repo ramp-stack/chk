@@ -1,4 +1,5 @@
-use prism::air::Instance;
+use prism::air::{Air, Instance};
+use prism::hardware::Hardware;
 use ptsd::navigation::AppPage;
 
 use crate::design_system::AvatarValue;
@@ -6,14 +7,17 @@ use crate::messages::{ChatRoom, MessageRequest, RoomReadState};
 use crate::profiles::{self, Profile};
 use crate::{
     Accounts, Action, ActionItem, ContactInvitations, Context, ContractWatch, Display, Flow,
-    Form, Icons, Invitations, ListWatch, Page, PageType, ProfileVisibility, SearchSource,
+    Form, Icons, Invitations, ListWatch, Page, PageType, ProfileFeature, ProfileVisibility, SearchSource,
     Theme, Value,
 };
 
 pub enum RootIcon {Icon(Icons), Avatar(AvatarValue)}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileMode {Single, Multiple}
+#[derive(Clone, Copy, Debug)]
+pub enum ProfileMode {
+    Single,
+    Multiple {badge: fn(&Air, &Hardware) -> Value<bool>},
+}
 
 pub struct RootInfo {
     pub icon: RootIcon,
@@ -23,8 +27,8 @@ pub struct RootInfo {
 }
 
 impl RootInfo {
-    pub fn messages(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>) -> Self {
-        let page = Root::messages(ctx, &ContactInvitations::new(invitations.clone()));
+    pub fn messages(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>, features: Vec<ProfileFeature>) -> Self {
+        let page = Root::messages(ctx, &ContactInvitations::new(invitations.clone()), features);
         let badge = RoomReadState::badge(&ctx.air, &ctx.hardware);
         RootInfo {
             icon: RootIcon::Icon(Icons::Messages), label: "Messages".into(),
@@ -32,8 +36,8 @@ impl RootInfo {
         }
     }
 
-    pub fn contacts(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>) -> Self {
-        let page = Root::contacts(&ContactInvitations::new(invitations.clone()));
+    pub fn contacts(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>, features: Vec<ProfileFeature>) -> Self {
+        let page = Root::contacts(&ContactInvitations::new(invitations.clone()), features);
         RootInfo {
             icon: RootIcon::Icon(Icons::Group), label: "Contacts".into(),
             page: page.0.build_root(ctx, theme), badge: false.into(),
@@ -41,7 +45,8 @@ impl RootInfo {
     }
 
     pub fn profile(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>, mode: ProfileMode) -> Self {
-        let avatar = if Accounts::get(ctx).is_some_and(|a| a.visibility() == ProfileVisibility::Public) {
+        let accounts = Accounts::get(ctx);
+        let avatar = if accounts.as_ref().is_some_and(|a| a.visibility() == ProfileVisibility::Public) {
             AvatarValue::watch(
                 profiles::PublicProfile::me(ctx).coalesced(),
                 async |profile| {profile.next_snapshot().await;},
@@ -53,9 +58,11 @@ impl RootInfo {
                 |profile| profile.pending().avatar.clone(),
             )
         };
-        let page = Root::profile(ctx, &ContactInvitations::new(invitations.clone()), mode);
-        let badge = Accounts::get(ctx).filter(|_| mode == ProfileMode::Multiple)
-            .map(|accounts| accounts.badge(ctx)).unwrap_or(false.into());
+        let badge = match (accounts, mode) {
+            (Some(accounts), ProfileMode::Multiple {badge}) => accounts.badge(ctx, badge),
+            _ => false.into(),
+        };
+        let page = Root::profile(ctx, &ContactInvitations::new(invitations.clone()), mode, badge.clone());
         RootInfo {
             icon: RootIcon::Avatar(avatar), label: "Profile".into(),
             page: page.0.build_root(ctx, theme), badge,
@@ -93,15 +100,19 @@ impl Root {
 
     pub fn custom(page: Page) -> Self { Root(page) }
 
-    pub fn contacts(invitations: &ContactInvitations) -> Root {
+    pub fn contacts(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Root {
         let invitations = invitations.clone();
         Root(Page::watching((ListWatch::<Profile>::default(), ListWatch::<profiles::PublicProfile>::default()),
             move |ctx: &mut Context, _theme: &Theme, (profiles, _): (Vec<Instance<Profile>>, _)| {
-                let items = SearchSource::contact_items(&invitations, ctx, profiles);
-                let search = Action::flow(Flow::new(vec![SearchSource::Contacts(ListWatch::<Profile>::default()).page(&invitations)]));
+                let items = SearchSource::contact_items(&invitations, ctx, profiles, features.clone());
+                let search = Action::flow(Flow::from(
+                    SearchSource::Contacts(ListWatch::<Profile>::default())
+                        .page(&invitations, features.clone()),
+                ));
                 let invitations = invitations.clone();
+                let features = features.clone();
                 let new_contact = Action::deferred_flow(move |_ctx: &mut Context, _: &Theme| {
-                    Flow::from_form(Form::new_contact(&invitations))
+                    Flow::from_form(Form::new_contact(&invitations, features.clone()))
                 });
                 PageType::root("Contacts", vec![], vec![Display::list(
                     None, items, Some("No contacts yet.\nGet started by adding a friend."),
@@ -109,28 +120,24 @@ impl Root {
             }))
     }
 
-    pub fn profile(ctx: &mut Context, invitations: &ContactInvitations, mode: ProfileMode) -> Root {
-        let public = Accounts::get(ctx).is_some_and(|a| a.visibility() == ProfileVisibility::Public);
-        let accounts = Accounts::get(ctx).filter(|_| mode == ProfileMode::Multiple);
+    pub fn profile(ctx: &mut Context, invitations: &ContactInvitations, mode: ProfileMode, header_badge: Value<bool>) -> Root {
+        let accounts = Accounts::get(ctx);
+        let public = accounts.as_ref().is_some_and(|a| a.visibility() == ProfileVisibility::Public);
+        let accounts = match mode {
+            ProfileMode::Single => None,
+            ProfileMode::Multiple {badge} => accounts.map(|accounts| (accounts, badge)),
+        };
         let name = ctx.air.me();
         let mut actions = vec![
-            ActionItem::new_with_active(Action::copy(&name.to_string()), "Copy", "Copied", Icons::Copy),
-            ActionItem::new(Action::flow(Flow::new(vec![Page::Static(Box::new(
-                PageType::qr_page(invitations, name),
-            ))])), "Display QR Code", Icons::QrCode),
             ActionItem::new(Action::share_contact(invitations, name), "Share", Icons::Send),
         ];
-        if let Some(accounts) = &accounts {
+        if let Some((accounts, _)) = &accounts {
             actions.push(ActionItem::new(accounts.link_action(), "Link to device", Icons::Link));
         }
-        let display = vec![Display::cta("AirName", None, &name.to_string(), actions)];
-        let account_action = accounts.as_ref().map(|accounts| {
-            let accounts = accounts.clone();
-            (Icons::Accounts, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
-                Flow::new(vec![accounts.picker(ctx)])
-            }))
-        });
-        let header_badge = accounts.map(|accounts| accounts.badge(ctx)).unwrap_or(false.into());
+        let display = vec![Display::airname(
+            name, Page::from(PageType::qr_page(invitations, name)), actions,
+        )];
+        let account_action = accounts.as_ref().map(|(accounts, badge)| (Icons::Accounts, accounts.picker_action(*badge)));
         let page = if public {
             Page::watching(ContractWatch::new(profiles::PublicProfile::me(ctx)),
                 move |_: &mut Context, _: &Theme, profile| {
@@ -150,30 +157,37 @@ impl Root {
         Root(page)
     }
 
-    pub fn messages(ctx: &mut Context, invitations: &ContactInvitations) -> Root {
-        ChatRoom::start_notifications(ctx);
+    pub fn messages(ctx: &mut Context, invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Root {
+        crate::messages::MessageNotifications::start(ctx);
         let invitations = invitations.clone();
-        Root(Page::watching_with_messaging((
+        let moderation = crate::Moderation::get(ctx)
+            .map(|_| ListWatch::<crate::moderation::contracts::BanRegistry>::default());
+        Root(Page::watching((moderation, (
             ListWatch::<ChatRoom>::default(), ListWatch::<Profile>::default(),
             ListWatch::<RoomReadState>::default(),
             (ListWatch::<MessageRequest>::default(), ListWatch::<profiles::PublicProfile>::default()),
-        ),
-            move |ctx: &mut Context, theme: &Theme, (rooms, profiles, reads, _): (Vec<Instance<ChatRoom>>, _, _, _)| {
-                let items = SearchSource::message_items(&invitations, ctx, theme, rooms, profiles, reads);
+        )),
+            move |ctx: &mut Context, theme: &Theme, (_, (rooms, profiles, reads, _)): (_, (Vec<Instance<ChatRoom>>, _, _, _))| {
+                let items = SearchSource::message_items(
+                    &invitations, ctx, theme, rooms, profiles, reads, features.clone(),
+                );
                 let search = Action::flow(Flow::new(vec![SearchSource::Messages((
                     ListWatch::<ChatRoom>::default(), ListWatch::<Profile>::default(),
                     ListWatch::<RoomReadState>::default(), ListWatch::<MessageRequest>::default(),
-                )).page(&invitations)]));
+                )).page(&invitations, features.clone())]));
                 let invitations = invitations.clone();
+                let features = features.clone();
                 let new_message = Action::deferred_flow(move |ctx: &mut Context, theme: &Theme| {
-                    if crate::Messaging::get(ctx).restriction(ctx).is_some() {
-                        Flow::new(vec![crate::Messaging::get(ctx).restriction_page(ctx)])
-                    } else {Flow::from_form(Form::new_message(&invitations, ctx, theme))}
+                    if crate::Moderation::restriction(ctx).is_some() {
+                        Flow::new(vec![Page::messaging_restriction(ctx)])
+                    } else {
+                        Flow::from_form(Form::new_message(&invitations, ctx, theme, features.clone()))
+                    }
                 });
                 let mut display = Vec::new();
-                if let Some(restriction) = crate::Messaging::get(ctx).restriction(ctx) {
+                if let Some(restriction) = crate::Moderation::restriction(ctx) {
                     display.push(Display::alert_with_action(
-                        &restriction, "View details", crate::Messaging::get(ctx).restriction_action(),
+                        &restriction, "View details", Action::messaging_restriction(),
                     ));
                 }
                 display.push(Display::list(

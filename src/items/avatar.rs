@@ -46,6 +46,13 @@ pub struct AvatarInput {
 }
 
 impl AvatarInput {
+    pub fn options(theme: &Theme) -> Vec<String> {
+        let mut images: Vec<_> = theme.image_names().into_iter()
+            .filter(|name| name.starts_with("avatars/")).collect();
+        images.sort_unstable();
+        images
+    }
+
     pub fn new(theme: &Theme, id: Uuid, content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Action>) -> AvatarInput {
         let on_click = action.map(|action| action.get());
         AvatarInput {
@@ -56,7 +63,7 @@ impl AvatarInput {
     pub fn content(&self) -> &AvatarContent {self.avatar.content()}
 
     pub fn picker(theme: &Theme, id: Uuid) -> Flow {
-        let items = theme.avatar_options().iter().filter_map(|asset| {
+        let items = AvatarInput::options(theme).iter().filter_map(|asset| {
             let content = AvatarContent::image(theme.image(asset)?);
             let label = Path::new(asset).file_name().unwrap().to_str().unwrap()
                 .split(|c: char| matches!(c, '-' | '_' | '.') || c.is_whitespace())
@@ -96,7 +103,7 @@ impl OnEvent<AvatarEvent> for AvatarInput {
     fn on(&mut self, ctx: &mut Context, event: AvatarEvent) -> Vec<Box<dyn DynEvent>> {
         match event {
             AvatarEvent::Pick(id) if id == self.id => {
-                if self.theme.avatar_options().is_empty() {
+                if AvatarInput::options(&self.theme).is_empty() {
                     self.picked = Some(ctx.hardware.pick::<Image>());
                 } else {
                     AvatarInput::picker(&self.theme, id).build(ctx, &self.theme)(ctx, &self.theme);

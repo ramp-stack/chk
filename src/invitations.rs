@@ -243,6 +243,9 @@ impl<T: Clone + std::fmt::Debug + 'static> Drawable for InvitationLinks<T> {
     fn request_width(&mut self) -> (f32, f32) {self.inner.request_width()}
     fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
     fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
+    fn viewport(&mut self, layout: &LayoutTree, offset: Offset, bound: Rect) {
+        self.inner.viewport(layout, offset, bound);
+    }
     fn draw(&self, layout: &LayoutTree, offset: Offset, bound: Rect) -> Vec<Instruction> {
         self.inner.draw(layout, offset, bound)
     }
@@ -285,46 +288,19 @@ impl<T: Clone + std::fmt::Debug + 'static> Drawable for InvitationLinks<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ContactInvitations {
     invitations: Option<Invitations<Name>>,
-    pub message: bool,
-    pub mute: bool,
-    pub block: bool,
-}
-
-impl Default for ContactInvitations {
-    fn default() -> Self {
-        ContactInvitations {invitations: None, message: true, mute: true, block: true}
-    }
 }
 
 impl ContactInvitations {
     pub fn new(invitations: Invitations<Name>) -> Self {
-        ContactInvitations {invitations: Some(invitations), message: true, mute: true, block: true}
-    }
-
-    /// Select the actions available on native contact profiles.
-    pub fn with_features(invitations: Invitations<Name>, message: bool, mute: bool, block: bool) -> Self {
-        ContactInvitations {invitations: Some(invitations), message, mute, block}
+        ContactInvitations {invitations: Some(invitations)}
     }
 
     pub fn contact_url(&self, name: Name) -> String {
         self.invitations.as_ref()
             .map_or_else(|| name.to_string(), |invitations| invitations.url(name))
-    }
-
-    pub fn selected_recipients(keys: &[String]) -> Result<Vec<Name>, &'static str> {
-        if keys.is_empty() {return Err("Choose at least one contact.");}
-        let mut recipients = Vec::new();
-        let mut seen = HashSet::new();
-        for key in keys {
-            let name = key.parse::<Name>().map_err(|_| {
-                "One of the selected contacts is invalid. Choose your contacts again."
-            })?;
-            if seen.insert(name) {recipients.push(name);}
-        }
-        Ok(recipients)
     }
 
     pub fn parse_contact(&self, value: &str) -> Option<Name> {

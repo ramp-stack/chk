@@ -1,135 +1,60 @@
-use prism::air::Instance;
-use prism::drawable::{Drawable, Instruction, LayoutTree, Offset as DrawOffset, Rect};
-use prism::events::{DynEvent, ListenCallback, ListenFuture};
+use prism::air::{Instance, Name};
+use ptsd::utils::Callback;
 
-use std::{any::Any, rc::Rc};
-
-use crate::design_system::{Footer, Header};
+use crate::design_system::{Footer, Header, PageCallbacks};
 use crate::profiles::{Profile, ProfileAction};
-use crate::{
-    Accounts, Action, App, Application, Bumper, Context, Display, Flow, Icons, Invitations,
-    Item, Offset, Page, PageType, Root, RootInfo, Theme,
-};
+use crate::{Accounts, Action, Bumper, Context, Display, Icons, Item, Offset, Page, PageType, PageView, Theme};
 
-pub struct TermsOfService<A: App> {
-    inner: Box<dyn Drawable>,
-    app: Option<Rc<A>>,
-    profile: Instance<Profile>,
-    invitations: Option<Invitations<A::Invitation>>,
-}
+pub struct TermsOfService;
 
-impl<A: App> TermsOfService<A> {
-    pub fn build(ctx: &mut Context, app: A, invitations: Option<Invitations<A::Invitation>>) -> Box<dyn Drawable> {
-        if let Some(terms) = app.terms() {
-            let profile = Profile::me(ctx);
-            if !TermsOfService::<A>::accepted(ctx, &profile) {
-                let theme = app.theme();
-                ctx.set_resource(theme.clone());
-                let page = TermsOfService::<A>::page(ctx, profile.clone(), terms);
-                let root = RootInfo::icon(ctx, &theme, Icons::Info, "Terms", page, false);
-                return Box::new(TermsOfService {
-                    inner: theme.interface(ctx, vec![root], None), app: Some(Rc::new(app)),
-                    profile, invitations,
-                });
-            }
+impl TermsOfService {
+    pub fn page(ctx: &Context, profile: Instance<Profile>, terms: Vec<(String, String)>, on_accepted: Box<dyn Callback>) -> Page {
+        let owner = ctx.air.me();
+
+        let mut items = Vec::new();
+        for (title, text) in terms {
+            items.push(Item::Display(Display::label(&title)));
+            items.push(Item::Display(Display::text(&text)));
         }
-        Application::<A>::interface(&app, ctx, invitations)
-    }
 
-    pub fn accepted(ctx: &Context, profile: &Instance<Profile>) -> bool {
-        let current = profile.pending();
-        current.name == Some(ctx.air.me()) && current.terms_of_service_accepted
-    }
-
-    pub fn page(ctx: &Context, mut profile: Instance<Profile>, terms: Vec<(String, String)>) -> Root {
         let accounts = Accounts::get(ctx).filter(|accounts| accounts.can_switch());
+        let header = Header::Home {
+            title: "Terms of Service".into(),
+            action: accounts.as_ref().map(|accounts| (Icons::Accounts, accounts.picker_action(|_, _| false.into()).get())),
+            badge: false.into(),
+        };
+
+        let mut accepting = profile.clone();
         let agree = Action::custom(move |ctx: &mut Context, _: &Theme| {
-            let current = profile.pending();
-            let can_accept = current.name == Some(ctx.air.me()) && !current.terms_of_service_accepted;
+            if ctx.air.me() != owner {return;}
+            let current = accepting.pending();
+            if current.name != Some(owner) || current.terms_of_service_accepted {return;}
             drop(current);
-            if can_accept {profile.send(ProfileAction::AcceptTermsOfService);}
+            accepting.send(ProfileAction::AcceptTermsOfService);
         });
-        let items = terms.into_iter().flat_map(|(title, terms)| {
-            [Item::Display(Display::label(&title)), Item::Display(Display::text(&terms))]
-        }).collect();
-        let action = accounts.as_ref().map(|accounts| {
-            let accounts = accounts.clone();
-            (Icons::Accounts, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
-                Flow::new(vec![accounts.picker(ctx)])
-            }).get())
+        let footer = Footer::home(Some(("Agree and continue".into(), agree.get())), None);
+
+        let on_create = move |page: &mut PageView, _: &mut Context| {
+            let mut profile = profile;
+            let wait_for_acceptance = async move {
+                while !TermsOfService::accepted(&profile, owner) {profile.next().await;}
+            };
+            page.spawn(wait_for_acceptance, move |ctx, _, ()| {
+                if ctx.air.me() == owner {(on_accepted.clone())(ctx);}
+            });
+        };
+        let lifecycle = Box::new(move |_: &mut Context, _: &Theme, _: Option<crate::NavFn>, _: usize| -> PageCallbacks {
+            (None, None, Some(Box::new(on_create.clone())))
         });
-        let badge = accounts.map(|accounts| accounts.badge(ctx)).unwrap_or(false.into());
-        Root(Page::Static(Box::new(PageType::Content {
-            header: Header::Home {title: "Terms of Service".into(), badge, action},
-            items, bumper: Bumper::Footer(Footer::home(
-                Some(("Agree and continue".into(), agree.get())), None,
-            )), offset: Offset::Start,
-            lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
-        })))
-    }
 
-    pub fn continue_if_accepted(&mut self, ctx: &mut Context) {
-        let accepted = TermsOfService::<A>::accepted(ctx, &self.profile);
-        if accepted && let Some(app) = self.app.take() {
-            self.inner = Application::<A>::interface(&app, ctx, self.invitations.take());
-        }
-    }
-}
-
-impl<A: App> Clone for TermsOfService<A> {
-    fn clone(&self) -> TermsOfService<A> {
-        TermsOfService {
-            inner: self.inner.clone(), app: self.app.clone(),
-            profile: self.profile.clone(),
-            invitations: self.invitations.clone(),
-        }
-    }
-}
-
-impl<A: App> std::fmt::Debug for TermsOfService<A> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("TermsOfService").field("waiting_for_terms", &self.app.is_some()).finish()
-    }
-}
-
-impl<A: App> Drawable for TermsOfService<A> {
-    fn request_width(&mut self) -> (f32, f32) {self.inner.request_width()}
-    fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
-    fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
-    fn viewport(&mut self, layout: &LayoutTree, offset: DrawOffset, bound: Rect) {
-        self.inner.viewport(layout, offset, bound);
-    }
-    fn draw(&self, layout: &LayoutTree, offset: DrawOffset, bound: Rect) -> Vec<Instruction> {
-        self.inner.draw(layout, offset, bound)
-    }
-    fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
-        self.inner.event(ctx, layout, event);
-        self.continue_if_accepted(ctx);
-    }
-    fn changed(&mut self) -> ListenFuture<'_> {
-        Box::pin(async move {
-            if self.app.is_some() && self.profile.pending().terms_of_service_accepted {
-                return Box::new(|target: &mut dyn Any, ctx: &mut Context| {
-                    target.downcast_mut::<TermsOfService<A>>().unwrap().continue_if_accepted(ctx);
-                }) as ListenCallback;
-            }
-            let waiting = self.app.is_some();
-            tokio::select! {
-                biased;
-                _ = self.profile.next(), if waiting => {
-                    Box::new(|target: &mut dyn Any, ctx: &mut Context| {
-                        target.downcast_mut::<TermsOfService<A>>().unwrap().continue_if_accepted(ctx);
-                    }) as ListenCallback
-                }
-                callback = self.inner.as_mut().changed() => {
-                    Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
-                        let target = target.downcast_mut::<TermsOfService<A>>().unwrap();
-                        callback(target.inner.as_mut().as_any_mut(), ctx);
-                        target.continue_if_accepted(ctx);
-                    }) as ListenCallback
-                }
-            }
+        Page::from(PageType::Content {
+            header, items, bumper: Bumper::Footer(footer), offset: Offset::Start,
+            lifecycle: Some(lifecycle), identity: None, reveal_child: None, edge_to_edge: false,
         })
     }
-}
 
+    pub fn accepted(profile: &Instance<Profile>, owner: Name) -> bool {
+        let current = profile.pending();
+        current.name == Some(owner) && current.terms_of_service_accepted
+    }
+}

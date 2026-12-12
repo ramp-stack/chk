@@ -21,8 +21,17 @@ use protocol::{Code, Offer, Session, SessionAction};
 pub struct DeviceLink(Rc<RefCell<LinkState>>);
 
 impl DeviceLink {
-    pub fn show(ctx: &mut Context, secret: Secret, visibility: ProfileVisibility, app: String) -> Page {
-        assert_eq!(secret.name(), ctx.air.me());
+    pub fn error(message: &str) -> PageType {
+        PageType::display("Unable to link device", vec![Display::instructions(message)],
+            None, Bumper::Done, Offset::Center)
+    }
+
+    pub fn show(ctx: &mut Context, visibility: ProfileVisibility, app: String) -> Page {
+        let Some(secret) = ctx.air.root_secret() else {
+            return Page::from(DeviceLink::error(
+                "This profile's credentials are unavailable on this device.",
+            ));
+        };
         let air = ctx.air.clone();
         let offer = Offer::new(app.clone());
         let location = air::Instance::<Session>::generate_location(&secret, &offer).unwrap();

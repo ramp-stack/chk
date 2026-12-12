@@ -52,11 +52,12 @@ where Rust's orphan rules require it. Wrapped drawables forward `viewport` and `
 as well as drawing and events, so shared collections receive visibility and refresh state.
 List and table constructors receive `ContentChildren`; adapters supply visual spacing and
 map `table_row` and `list_item` to their native rows. They do not implement batch loading.
-Page surfaces also provide `set_header` and `set_footer` for runtime changes. Conversation
-refreshes replace their scrollable content inside the existing page, preserving the actual
-composer, drafts, attachments, focus, and pending send tasks. An input footer is replaced
-only when messaging becomes unavailable; lifting that restriction restores an input footer.
-Typing indicators keep their own watcher and update without rebuilding the conversation.
+Page surfaces provide `set_header` and `set_footer` for runtime changes. Content pages
+refresh their scrollable content independently of persistent input footers. The design-system
+adapter preserves compatible input controls, including their drafts, attachments and focus.
+Changing to an alert or removing the footer replaces that control. Pages with creation callbacks
+rebuild their lifecycle and tasks together; ordinary content refreshes keep page-owned work alive.
+Typing panels receive a watched value from CHK and update without rebuilding the conversation.
 Outside that file, Pelican implementation references appear only in the optional
 dependency/feature and module/export declarations.
 
@@ -73,6 +74,8 @@ Constructors initialize their own types directly without chaining constructors o
 Supply initial configuration through direct arguments or the initial struct literal; setters
 are for runtime changes. Do not add tests to CHK.
 Follow Ramp's `STYLE_GUIDE.md`.
+Always update Orange alongside CHK changes, including affected API callers and configuration,
+so Orange stays current. Preserve its existing capabilities when migrating callers.
 CHK uses standard futures and the existing runtime for asynchronous work. Shared completion
 results and dynamic concurrent waits use the existing `futures` library instead of custom
 waker machinery. CHK does not enable the library's executor feature. There is no
@@ -122,8 +125,12 @@ plus additional displays. `None` selects the standard section and `Some(vec![])`
 omits it. `Profile::editing` accepts a complete display section. Public-profile
 editing also accepts optional username validation and an avatar ID/action pair. Both editors
 accept their header action and badge during construction. `Root::profile` and
-`RootInfo::profile` take a `ProfileMode` constructor argument. `ProfileMode::Multiple`
-enables profile switching, linking and unread badges for other profiles;
+`RootInfo::profile` take a `ProfileMode` constructor argument. `ProfileMode::Multiple {badge}`
+enables switching and linking, with an app-supplied badge source for each account.
+`RootInfo::profile` creates the account badge source once and shares it with the tab
+and `Root::profile` header. Direct `Root::profile` callers pass that header badge.
+Orange supplies `RoomReadState::badge`; other apps can supply their own watched boolean.
+Use `badge: |_, _| false.into()` when account badges are unnecessary;
 `ProfileMode::Single` omits these controls.
 Applications supply their data and actions directly rather than parsing labels
 or changing the constructed widget tree.
@@ -132,13 +139,30 @@ or changing the constructed widget tree.
 are discovered through its existing image resources. Design-system adapters expose loaded
 image keys through `DesignSystem::image_names`; CHK owns the avatar-folder convention and labels.
 Messaging, account management, and GIF retrieval are context-owned capabilities.
-`Application` registers a deferred messaging initializer. The first `Messaging::get(ctx)`
-constructs moderation from `App::moderation()` and the optional `App::media_filter(ctx)`,
-then creates the shared messaging state; subsequent calls reuse it. Building an interface
-for another account registers a fresh initializer.
-Apps that never use messaging do not construct its policy, moderation service, or media-consent state.
-Received media has no blanket hide setting. Configured moderation checks can still cover
+`Application` configures independent deferred initializers for moderation and received media.
+`Moderation::get(ctx)` constructs moderation from `App::moderation()` on first use;
+`ReceivedMedia::get(ctx)` separately initializes the optional `App::media_filter(ctx)`.
+Building an interface for another account registers fresh initializers.
+Apps that never consume these capabilities do not construct their services.
+Received media has no blanket hide setting. Configured local checks can still cover
 flagged media, which the user can choose to reveal.
+
+`Moderation` owns restrictions, reporting and appeals directly. There is no messaging-policy
+trait or forwarding service. Composers check restrictions and commit their current draft;
+`ApprovedSend` associates accepted text and attachments with their account and room.
+`ReceivedMedia` owns review scheduling, cached results, playback progress, media warnings and
+reveal choices. `LocalFilter::prepare_received` is the received-media check entry point.
+Refreshing pages compose ordinary watchers, including optional moderation sources, without a
+special messaging-page wrapper. Asynchronous app actions use `FormComplete::pending` and
+page-owned tasks.
+`Action::messaging_restriction` opens `Page::messaging_restriction`, using Moderation's screen
+when available or the ordinary `PageType::restriction` preset.
+
+`ArchivedChat` captures conversation history when leaving a group. It owns disk storage
+and the account-and-room cache; successful `save(ctx)` updates both, and `load(ctx)`
+returns the cached snapshot. Callers do not perform a separate remember step.
+Stored archive keys and data remain unchanged by the type rename.
+`RoomView::new` chooses between the live room and its archive.
 `Accounts::get(ctx)` returns the shared account manager registered by `AccountHost`, or `None`
 when no manager is registered. Profile and terms pages use it for their account controls.
 `ptsd::media::Gifs::get(ctx)` creates the shared GIF service on first use and provides
@@ -206,7 +230,7 @@ owned by the selector, including when the selected option is off-screen.
 `Display::Deferred` describes a logical item count and a callback that returns only the
 requested range of displays. Message pages use this general mechanism to defer profile,
 media and widget preparation until their rows are needed.
-`PageView` retains the visible window, scrolling, drafts and pending work across live refreshes;
+`PageView` retains the visible window, scrolling, drafts and pending work across content refreshes;
 `Content` can reveal a selected item beyond the current batch. `Page::search(label, watcher, renderer)` uses a normal
 content page. Its renderer receives context, theme, the current watched value, and
 query text, and returns `Vec<Display>`. It retains the search input while updating
@@ -227,10 +251,16 @@ The Profile tab watches the saved avatar, including synced changes, and refreshe
 when shown if changes arrived while navigation was hidden:
 
 ```rust
+let features = vec![
+    chk::ProfileFeature::Message, chk::ProfileFeature::Mute,
+    chk::ProfileFeature::Block, chk::ProfileFeature::Report,
+];
 vec![
-    RootInfo::messages(ctx, theme, invitations),
-    RootInfo::contacts(ctx, theme, invitations),
-    RootInfo::profile(ctx, theme, invitations, chk::ProfileMode::Multiple),
+    RootInfo::messages(ctx, theme, invitations, features.clone()),
+    RootInfo::contacts(ctx, theme, invitations, features),
+    RootInfo::profile(ctx, theme, invitations, chk::ProfileMode::Multiple {
+        badge: chk::messages::RoomReadState::badge,
+    }),
 ]
 ```
 
@@ -242,11 +272,17 @@ with that ID do not add another message. Announcements use the normal system-mes
 presentation and cannot be deleted like ordinary chat messages.
 `Form::{new_message, new_contact, select_contact}` supplies the individual flows,
 with a `ContactInvitations` argument for contact link parsing.
-`ContactInvitations::with_features(invitations, message, mute, block)` selects which
-actions native contact profiles show. `new` and `default` enable all three.
-Pass the configured value to `Root::contacts`, contact forms, and `Page::profile`;
-use `RootInfo::icon` to place that configured root in a tab. Disabling Message also
-omits the messaging report action. Explicit custom profile actions remain app-owned.
+`ProfileFeature::{Message, Mute, Block, Report}` selects the built-in actions on contact
+profiles. Pass an explicit `Vec<ProfileFeature>` to contacts and messages root constructors,
+`Form::new_contact`, `Form::new_message`, and standalone profile/conversation page builders.
+An empty list enables none of these actions; there is no all-enabled default.
+The selected features follow navigation through search, new contacts, conversations,
+group members, and message sender profiles. Reporting is independent of Message and still
+requires a configured reporting policy. These choices control profile actions, not service
+permissions or group/message-specific actions. Explicit custom profile actions remain app-owned;
+supplying a custom action section replaces the built-in actions, including Report.
+`ContactInvitations` handles contact link parsing and sharing, without profile feature settings.
+The own-profile root continues to use `ProfileMode` for account controls.
 The message list watches rooms, profiles, and per-reader read state. Contacts and
 messages retain their existing navigation, sorting, unread badges, and previews.
 All contact identity labels use **AirName**. Apps provide their invitation URL,
@@ -284,8 +320,12 @@ API migration from the previous descriptions:
 - CHK's `Selector` describes choices and scoped actions independently of the UI.
   The selected design-system adapter creates its selection control;
   `Selector::select` returns a CHK callback.
-- Form submit, review, and success callbacks receive `FormValues`, replacing
-  positional state vectors.
+- Forms take an ordered `Vec<FormItem>`. Submit, review, and success callbacks
+  read the corresponding zero-based position in `FormValues`, for example
+  `if let Some(State::Text(name)) = values.get(0)`. Do not clone fields into callbacks.
+  `Form::flow` keeps the same positions across its input pages, review, and success.
+  `PageType::form` accepts a vector for a single page; `PageType::edit` adds save and
+  unsaved-change behavior. Display-only content does not occupy a field position.
 
 `Display::room_messages` renders `MessageView`s with room-style avatars, author
 labels, timestamps, and left-aligned text. Apps supply the author profile and their
@@ -319,7 +359,7 @@ crates below PTSD to implement it.
 
 ## Profiles and device linking
 
-Enable profile management with `ProfileMode::Multiple` in the profile root constructor.
+Enable profile management with `ProfileMode::Multiple {badge}` in the profile root constructor.
 Pass `ProfileMode::Single` for a root without switching or linking controls. There is no separate
 app method for this setting. `Application` restores the selected identity and resumes unfinished
 device linking before constructing the app, independently of which roots it displays.
@@ -369,10 +409,11 @@ Both devices must use the current linking format; older QR prefixes are rejected
 The receiver deduplicates by AirName and saves the imported credentials before
 signing `Complete`, which returns the source to My Profile. The receiving key stays
 in memory for the active link; an interrupted link before credentials are saved needs
-a fresh source code. The receiver keeps the loading page until AIR discovery and
-the registered profile, message, read-state,
-block, request, notification-preference, typing, and video-clip histories catch up.
-Only then does it construct the app and check the synchronized terms acceptance.
+a fresh source code. The receiver first waits for profile history, then constructs the app
+behind its loading page. The app's features request their own contracts through normal use;
+the account host waits for those histories before revealing the interface. App authors do not
+provide a registration function or duplicate a list of contract types.
+Terms acceptance is checked after profile history has loaded.
 Already accepted terms are not shown again; an account that never accepted still
 needs to accept. A separate local linking marker resumes this loading step after
 an interrupted import without changing the saved accounts format.
@@ -392,12 +433,20 @@ between devices.
 
 ## Fields and saving
 
-Keep the `FormItem` returned by its constructor and pass that field to value accessors:
-`values.text(&username)`, `values.avatar(&avatar)`, or `values.selection(&members)`.
-`values.get(&field)` returns its underlying `State`. Constructors generate identity internally;
-callers never assign string keys or look fields up by labels or positions. Cloning a field
-keeps its identity, so one clone goes into the page and another into its submit callback.
-Renaming a label or reordering fields does not change which value is read.
+Put `FormItem`s into a vector in their display order. Callbacks read values by the
+same zero-based position and match the state they expect:
+
+```rust
+if let Some(State::Text(username)) = values.get(0) {
+    // Save the first field's text.
+}
+```
+
+Fields are not cloned into callbacks and have no field-identity keys. In a
+`Form::flow`, positions follow the original input vector across all steps. In a
+single form or edit page, they follow that page's item vector. Display items,
+labels, and action buttons do not count. Reordering fields requires updating the
+corresponding positions in callbacks. Review and success callbacks use the same order.
 
 Empty fields never display validation errors or error styling, including whitespace-only
 values and fields cleared after an error. CHK still runs their validators: required
@@ -414,8 +463,8 @@ instead of navigating from inside the submit callback, so CHK finishes save book
 Submissions, watches, delays and deferred actions use the owning page's `PageView::spawn`.
 `FormComplete::run` routes a pending action through `DeferredAction` to the active page;
 dropping that page releases its task and prevents a late completion from changing another page.
-Form values are collected using their `FormItem` handles through `Control`, not by downcasting page wrappers
-or indexing their children. Discard restores saved values instead of a saved widget tree.
+Controls report values using their assigned form positions. Those positions count fields,
+not layout children. Discard restores saved values instead of a saved widget tree.
 `Bumper::Custom` runs a synchronous action before continuing. Work that must finish before
 navigation returns `FormComplete::pending` through a form submission or review callback.
 
@@ -515,8 +564,8 @@ let selector_id = uuid::Uuid::new_v4();
 let selector = Selector::new(selector_id, "passwords", vec![
     (ListItem::plain("Amazon", "family@example.test", None, None, false, None), "login-123".into()),
 ], 32, vec![], true, true);
-let field = FormItem::selection("Choose passwords", selector);
-// Keep a clone of field for the submit callback: values.selection(&field).
+let items = vec![FormItem::selection("Choose passwords", selector)];
+// In the callback: if let Some(State::Selection(keys)) = values.get(0) { ... }
 ```
 
 The standard form supplies searchable rows, removable selected chips, and Continue
@@ -649,7 +698,7 @@ keyed by the room's instance ID. Missing flags mean unread. This preserves the e
 binary format of shared messages and delete actions, and keeps group members' read state
 independent. Read-state instances are not shared and do not enable notifications.
 
-The messages builder registers a `PageView::on_show` callback to acknowledge its displayed
+The messages builder registers a page lifecycle `on_show` callback to acknowledge its displayed
 history. Constructing a page does not mark it read, and background or hidden pages do not
 acknowledge messages.
 Refreshing an open conversation acknowledges newly displayed incoming messages; reopening
@@ -668,17 +717,23 @@ seconds. Three seconds without editing, sending, losing focus, backgrounding, or
 the conversation stops activity. Remote indicators expire after six seconds if a stop
 update is lost or a client disconnects. Old queued activity does not revive on reconnect.
 
-Pelican's `TypingIndicator` shows an animated three-dot received bubble. DMs have no label;
-groups show a separate bubble and `Name is typing...` below it for each active sender.
+`TypingState::indicators` supplies a `Value<Vec<Option<String>>>`: each entry is an active
+sender, with a name for groups and no label for DMs. CHK owns membership and blocking
+checks, activity subscriptions, expiry, and clearing activity when a message arrives.
+The design system receives this value through `typing_panel`; it needs no AIR contracts.
+
+Pelican's `TypingPanel` owns the layout and observes the value. Its `TypingIndicator`
+shows an animated three-dot received bubble, with `Name is typing...` below it in groups.
 Only the typing portion updates as activity changes, preserving the composer draft.
+The publisher and activity logic live together in `src/air/typing.rs`; there is no
+typing drawable implementation in CHK.
 
 ## Optional moderation
 
-`Moderation` implements `MessagingPolicy` with shared reporting forms,
-acknowledgements, messaging-ban alerts, and appeals.
+`Moderation` supplies shared reporting forms, acknowledgements, restrictions and appeals.
 Apps opt in through `App::moderation() -> Option<ModerationConfig>`. Construct the
 configuration with `ModerationConfig::new(id, app_name, authority, recipient)`;
-`Messaging::configure` uses it when messaging is first accessed. The default is `None`.
+`Moderation::get` uses it on first access. The default is `None`.
 One stable ID replaces the app's scope struct and its separate ban/report/discovery methods.
 Use different IDs for separate apps, even when one team moderates both.
 `ModerationConfig` belongs to the shared `moderation` crate and is re-exported by CHK.
@@ -688,8 +743,8 @@ The new protocol requires migration of previously deployed scope-based state bef
 
 Apps can provide
 `App::media_filter(ctx: &Context) -> Option<moderation::filtering::LocalFilter>`.
-The hook is always available and defaults to `None`. CHK attaches the supplied filter to the
-configured moderation policy;
+The hook is always available and defaults to `None`. CHK gives the supplied filter to
+`ReceivedMedia`, independently of whether `App::moderation()` is configured;
 apps do not construct `Moderation` or wrap it in `Rc`.
 `LocalFilter::new(&ctx.hardware, cache_namespace)`
 takes a stable, app-owned namespace. CHK handles scanning, native-model loading,
@@ -716,10 +771,17 @@ The service retains evidence review for older clients and stored reports, but
 reports from updated CHK apps have no attached content to classify.
 
 `App::terms()` optionally returns `Vec<(String, String)>` sections, each containing
-a title and terms text. `TermsOfService` in `src/terms_of_service.rs` owns the page,
-profile ownership and acceptance checks, Agree action, asynchronous waiting and transition
-to the app. `Application` owns only entry-point and normal-interface setup; it stores
-no terms state. The persisted `terms_of_service_accepted` flag and
+a title and terms text. `Application::interface` first checks whether the app supplies terms,
+then calls `TermsOfService::accepted` for the current profile. It only sets up acceptance
+handling and calls `TermsOfService::page` if acceptance is still required.
+`TermsOfService::page(ctx, profile, terms, on_accepted) -> Page` constructs an ordinary content
+page with the Agree action and account-switching controls; it does not decide whether to show it.
+Apps returning `None` skip terms setup entirely, and accepted profiles skip page construction.
+`TermsOfService` owns acceptance and profile ownership checks; it stores no app, drawable or
+invitations and does not construct an interface. The page's lifecycle task waits for acceptance
+and invokes the supplied callback. `Application` retains the app and invitations until that
+callback requests the normal interface. Dropping the page drops its acceptance wait.
+The persisted `terms_of_service_accepted` flag and
 `ProfileAction::AcceptTermsOfService` remain part of the profile contract.
 Returning `None` leaves startup ungated. Invitations are queued while terms are shown
 and dispatched after acceptance, and saved-profile switching remains available on the terms screen.
@@ -744,3 +806,7 @@ Developers are encouraged to explore these examples to understand how CHK struct
 https://discord.gg/53ERRpS4S4
 
 Join the Discord server to ask questions, discuss development, or share projects.
+
+- Do not add assertion macros to CHK. Keep user-input validation with its owning operation.
+
+- Apps do not expose a contract-registration hook. Feature usage requests contracts; account loading waits for them.
