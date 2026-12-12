@@ -13,23 +13,16 @@ use crate::design_system::{MediaProgress, MediaProgressWeak, MediaState, Message
 use crate::messages::MessageContent;
 
 type MediaWork = Shared<LocalBoxFuture<'static, ()>>;
-
 type ReceivedMediaFactory = Rc<dyn Fn(&Context) -> ReceivedMedia>;
-
-/// True only when the app's local check flags received media for a warning.
 pub type MediaCheck = Pin<Box<dyn Future<Output = bool>>>;
-/// Preparing a received-media check may download it or find a saved verdict.
-/// Keep this work separate so a cached photo never waits for an animation scan.
 pub type MediaPreparation = Pin<Box<dyn Future<Output = PreparedMediaCheck>>>;
 
 pub enum PreparedMediaCheck {
     Ready(bool),
     Scan(MediaCheck),
-    /// The view may play only the prefix approved by this local check.
     Progressive {check: MediaCheck, progress: ptsd::media::MediaProgress},
 }
 
-/// Session-owned received-media checks, playback progress and viewing choices.
 #[derive(Clone, Debug)]
 pub struct ReceivedMedia {
     state: Rc<RefCell<ReceivedMediaState>>,
@@ -106,7 +99,6 @@ impl ReceivedMedia {
         }
     }
 
-    /// Start observing the shared state from its current generation.
     pub fn subscribe(&self) -> ReceivedMedia {
         ReceivedMedia {
             state: self.state.clone(), changes: self.state.borrow().changed.subscribe(),

@@ -301,10 +301,16 @@ impl Username {
         };
         let mut rng = rand::thread_rng();
 
-        let animals = parse(include_str!("../../usernames/animals.txt"));
-        let adjectives = parse(include_str!("../../usernames/adjectives.txt"));
-        let foods = parse(include_str!("../../usernames/foods.txt"));
-        let noun = if rng.gen_bool(0.5) {&animals} else {&foods};
+        let prefix = parse(if rng.gen_bool(0.5) {
+            include_str!("../../usernames/adjectives.txt")
+        } else {
+            include_str!("../../usernames/verbs.txt")
+        });
+        let noun = parse(if rng.gen_bool(0.5) {
+            include_str!("../../usernames/animals.txt")
+        } else {
+            include_str!("../../usernames/foods.txt")
+        });
 
         let f = |s: &str| {
             let mut o = String::with_capacity(s.len());
@@ -322,6 +328,6 @@ impl Username {
             o
         };
 
-        format!("{}{}", f(adjectives.choose(&mut rng).unwrap()), f(noun.choose(&mut rng).unwrap()))
+        format!("{}{}", f(prefix.choose(&mut rng).unwrap()), f(noun.choose(&mut rng).unwrap()))
     }
 }
