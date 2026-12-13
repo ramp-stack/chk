@@ -8,7 +8,6 @@ use crate::messages::ChatRoom;
 
 type ArchiveCache = Rc<RefCell<HashMap<(Name, Id), Option<Rc<ArchivedChat>>>>>;
 
-/// A private device snapshot, separate from the shared group's evolving state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchivedChat {
     pub owner: Name,

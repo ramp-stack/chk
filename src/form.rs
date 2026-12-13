@@ -1,4 +1,4 @@
-use futures::{FutureExt, future::{LocalBoxFuture, Shared}};
+use ptsd::task::{LocalTask, Task};
 use prism::Context;
 use prism::air::{Instance, Name};
 use prism::drawable::text::Align;
@@ -134,7 +134,6 @@ impl Review {
     }
 }
 
-/// Values use the zero-based order of the form's items, including across flow pages.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FormValues(Vec<Option<State>>);
 
@@ -274,15 +273,13 @@ impl Form {
     }
 }
 
-/// Cloneable completion future; CHK polls it on the UI thread.
 #[derive(Clone)]
 pub struct PendingSubmit {
-    future: Shared<LocalBoxFuture<'static, FormComplete>>,
-    result: Option<Box<FormComplete>>,
+    future: LocalTask<FormComplete>,
 }
 impl PendingSubmit {
     pub fn new(future: impl Future<Output = FormComplete> + 'static) -> PendingSubmit {
-        PendingSubmit {future: future.boxed_local().shared(), result: None}
+        PendingSubmit {future: Task::defer(future)}
     }
 }
 impl fmt::Debug for PendingSubmit {
@@ -292,12 +289,7 @@ impl fmt::Debug for PendingSubmit {
 impl Future for PendingSubmit {
     type Output = FormComplete;
     fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<FormComplete> {
-        let pending = self.get_mut();
-        if let Some(result) = &pending.result {return std::task::Poll::Ready((**result).clone());}
-        Pin::new(&mut pending.future).poll(cx).map(|result| {
-            pending.result = Some(Box::new(result.clone()));
-            result
-        })
+        Pin::new(&mut self.get_mut().future).poll(cx).map(Option::unwrap)
     }
 }
 
@@ -349,7 +341,7 @@ impl FormComplete {
             }
             FormComplete::Replace(page) => {
                 let flow = Flow::new(vec![page.clone()]).build_as_flow(ctx, theme);
-                ctx.emit(NavigationEvent::restart(flow));
+                ctx.emit(NavigationEvent::Restart(Some(flow)));
             }
             FormComplete::Action(action) => (action.get())(ctx, theme),
             FormComplete::Error(message) => {

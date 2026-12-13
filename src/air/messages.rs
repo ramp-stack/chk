@@ -1,4 +1,3 @@
-use futures::{StreamExt, stream::FuturesUnordered};
 use prism::{Context, air::{Air, Contract, Id, Instance, Metadata, Name, Pending}};
 use prism::events::{DynEvent, ListenCallback};
 use prism::hardware::{Data, Hardware};
@@ -13,7 +12,9 @@ use std::{
     rc::Rc,
 };
 
-use crate::design_system::{Header, Icons, MediaState, MessageView, PageCallbacks, PageView, Task, Theme};
+use crate::design_system::{
+    Header, HeaderIcon, Icons, MediaState, MessageView, PageCallbacks, PageView, Task, Theme,
+};
 use crate::form::SubmitRequest;
 use crate::messaging::ReceivedMedia;
 use crate::profiles::Profile;
@@ -33,7 +34,6 @@ pub use super::room_snapshot::{ArchivedChat, RoomView};
 
 type SaveRequest = Pin<Box<dyn Future<Output = Result<Data, String>>>>;
 
-/// Local send receipts survive conversation rebuilds without changing AIR storage.
 #[derive(Clone, Debug, Default)]
 pub struct MessageReceipts(Rc<RefCell<Vec<Pending<Option<Id>>>>>);
 impl MessageReceipts {
@@ -52,8 +52,8 @@ impl Watcher for MessageReceipts {
         let mut receipts = self.0.borrow().clone();
         if receipts.is_empty() {return None;}
         let mut waits = receipts.iter_mut().map(|receipt| Box::pin(receipt.next()))
-            .collect::<FuturesUnordered<_>>();
-        waits.next().await.map(|_| ())
+            .collect::<Vec<_>>();
+        Task::select(&mut waits).await.map(|_| ())
     }
     fn get(&mut self, _: &mut Context) {
         self.0.borrow_mut().retain(|receipt| {
@@ -83,7 +83,9 @@ impl Message {
         let missing = data.is_left() && !data.messages(ctx.air.me()).any(|stored| stored.id == self.id);
         drop(data);
         if !allowed || missing {
-            return Page::messaging(ctx, invitations, room, (!allowed).then_some(self.id), features);
+            return Page::messaging(
+                ctx, invitations, room, (!allowed).then_some(self.id), features, crate::ChatInfo::Show,
+            );
         }
         Page::Static(Box::new(self.page(invitations, ctx, room, pops, receipt, features)))
     }
@@ -100,7 +102,9 @@ impl Message {
     ) {
         // A saved callback may outlive a decision changed on another device.
         if MessageRequests::state(ctx, &room.pending()) != MessageRequestStatus::Accepted {
-            (Flow::new(vec![Page::messaging(ctx, invitations, room.clone(), None, features.clone())])
+            (Flow::new(vec![Page::messaging(
+                ctx, invitations, room.clone(), None, features.clone(), crate::ChatInfo::Show,
+            )])
                 .build(ctx, theme))(ctx, theme);
             return;
         }
@@ -117,14 +121,15 @@ impl Message {
         let info_receipt = receipt.clone();
         let info_invitations = invitations.clone();
         let info_features = features.clone();
-        let header = Some((Icons::Info, Action::deferred_flow(
-            move |ctx: &mut Context, _: &Theme| {
+        let header = Some(HeaderIcon {
+            icon: Icons::Info, badge: false.into(),
+            action: Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
                 Flow::new(vec![info_message.details(
                     &info_invitations, ctx, info_room.clone(),
                     2, info_receipt.clone(), info_features.clone(),
                 )])
-            },
-        )));
+            }),
+        });
         let page = match &self.body {
             MessageContent::Photo(photo) => {
                 Page::Static(Box::new(PageType::photo(photo.clone(), header)))
@@ -162,8 +167,7 @@ impl Message {
                 _ => self.author,
             }).pending().visible(ctx).to_view(),
             status, show_info,
-            obscured: false,
-            checking: false,
+            state: MediaState::Visible,
             progress: None,
             on_click: Box::new(on_click),
         }
@@ -389,8 +393,6 @@ impl Message {
     }
 }
 
-/// Private, per-reader flags kept outside the shared message's binary schema.
-/// Missing flags mean unread; a reader's own messages are always read.
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub struct RoomReadState {
     pub room: Id,
@@ -473,14 +475,18 @@ impl RoomReadState {
     }
 
     pub fn is_read(&self, message: &Message) -> bool {
-        message.author == self.owner || self.read_flag(message.id)
+        (message.author == self.owner
+            && !matches!(message.body, MessageContent::System(SystemMessage::Announcement {..})))
+            || self.read_flag(message.id)
     }
 
     pub fn read_flag(&self, id: Id) -> bool {self.read.get(&id).copied().unwrap_or(false)}
 
     pub fn unread<'a>(room: &'a ChatRoom, owner: Name, read: Option<&'a RoomReadState>) -> impl Iterator<Item = Id> + 'a {
         room.messages(owner).filter(move |message| {
-            message.author != owner && read.is_none_or(|read| !read.is_read(message))
+            (message.author != owner
+                || matches!(message.body, MessageContent::System(SystemMessage::Announcement {..})))
+                && read.is_none_or(|read| !read.is_read(message))
         }).map(|message| message.id)
     }
 }

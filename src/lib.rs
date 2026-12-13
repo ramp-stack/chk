@@ -1,22 +1,13 @@
 #![doc(html_logo_url = "https://raw.githubusercontent.com/ramp-stack/chk/main/logo.png")]
 
 pub use prism::{Context, events::{DynEvent, Event, OnEvent}};
-use prism::drawable::{Component, Drawable};
-use prism::events::{OnChange, on_change};
-use ptsd::layout::Stack;
+use prism::drawable::Drawable;
 pub use ptsd::{Validate, Validator, Watched, layout::Offset, utils::{Timestamp, Assets}};
 
 use std::{fmt, rc::Rc};
 
-extern crate self as chk;
-
 pub mod design_system;
-pub use design_system::{DesignSystem, Theme, Color, Icons, image};
-
-#[cfg(feature = "pelican_ui")]
-pub mod pelican_ui;
-#[cfg(feature = "pelican_ui")]
-pub use pelican_ui::PelicanUi;
+pub use design_system::{DesignSystem, Theme, Color, HeaderIcon, Icons, image};
 
 pub mod invitations;
 pub use invitations::{Invitations, InvitationLinks, ContactInvitations, ContractDelivery};
@@ -55,7 +46,7 @@ pub use terms_of_service::TermsOfService;
 
 pub mod design;
 pub use design::{
-    InputControl, Control, PageSurface, PageView, AvatarSurface, AvatarView, CameraSurface,
+    Controller, InputControl, Control, PageSurface, PageView, AvatarSurface, AvatarView, CameraSurface,
     CameraView, PlaybackSurface, VideoView, ComposerDraft,
 };
 
@@ -100,16 +91,11 @@ impl Default for ChkTheme {
     fn default() -> Self {ChkTheme::Dark(Color::from_hex("#ffdd00", 255))}
 }
 
-#[derive(Component)]
 pub struct Application<A: App> {
-    layout: Stack,
     inner: Box<dyn Drawable>,
-    #[skip]
     app: Option<Rc<A>>,
-    #[skip]
     invitations: Option<Invitations<A::Invitation>>,
-    #[skip]
-    ready: Rc<tokio::sync::Notify>,
+    ready: Value<bool>,
 }
 
 impl<A: App> Application<A> {
@@ -119,15 +105,15 @@ impl<A: App> Application<A> {
         if let Some(terms) = app.terms() {
             let profile = profiles::Profile::me(ctx);
             if !TermsOfService::accepted(&profile, ctx.air.me()) {
-                let ready = Rc::new(tokio::sync::Notify::new());
-                let resume = ready.clone();
+                let ready = Value::shared(false);
+                let mut resume = ready.clone();
                 let page = TermsOfService::page(ctx, profile, terms,
-                    Box::new(move |_: &mut Context| resume.notify_one()));
+                    Box::new(move |_: &mut Context| resume.set(true)));
                 let root = RootInfo::icon(ctx, &theme, Icons::Info, "Terms", Root(page), false);
-                return Box::new(Application {
-                    layout: Stack::default(), inner: theme.interface(ctx, vec![root], None),
+                return theme.controller(Box::new(Application {
+                    inner: theme.interface(ctx, vec![root], None),
                     app: Some(app), invitations, ready,
-                });
+                }));
             }
         }
         Moderation::configure::<A>(ctx);
@@ -136,7 +122,7 @@ impl<A: App> Application<A> {
         let roots = app.roots(ctx, &theme, invitations.as_ref());
         let interface = theme.interface(ctx, roots, keyboard);
         match invitations {
-            Some(invitations) => Box::new(InvitationLinks::new(interface, theme, invitations)),
+            Some(invitations) => theme.controller(Box::new(InvitationLinks::new(interface, theme.clone(), invitations))),
             None => interface,
         }
     }
@@ -145,7 +131,7 @@ impl<A: App> Application<A> {
 impl<A: App> Clone for Application<A> {
     fn clone(&self) -> Application<A> {
         Application {
-            layout: self.layout.clone(), inner: self.inner.clone(), app: self.app.clone(),
+            inner: self.inner.clone(), app: self.app.clone(),
             invitations: self.invitations.clone(), ready: self.ready.clone(),
         }
     }
@@ -157,21 +143,33 @@ impl<A: App> fmt::Debug for Application<A> {
     }
 }
 
-#[on_change(async {
-    if self.app.is_none() {std::future::pending::<()>().await;}
-    self.ready.notified().await;
-})]
-impl<A: App> OnChange<()> for Application<A> {
-    fn on_change(&mut self, ctx: &mut Context, _: ()) {
+impl<A: App> Application<A> {
+    pub fn on_ready_changed(&mut self, ctx: &mut Context, _: ()) {
         if let Some(app) = self.app.take() {
             self.inner = Application::<A>::interface(app, ctx, self.invitations.take());
         }
     }
 }
 
-impl<A: App> prism::Application for Application<A> {
-    fn name() -> String {A::name()}
-    fn new(ctx: &mut Context) -> impl Drawable {
-        accounts::AccountHost::<A>::new(ctx)
+impl<A: App> crate::Controller for Application<A> {
+    fn view(&self) -> &dyn prism::drawable::Drawable {self.inner.as_ref()}
+    fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {self.inner.as_mut()}
+    fn changed(&mut self) -> prism::events::ListenFuture<'_, dyn crate::Controller> {
+        let mut waits: Vec<prism::events::ListenFuture<'_, dyn crate::Controller>> = vec![];
+        let source = &mut self.ready;
+        waits.push(Box::pin(async move {
+            source.changed().await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                target.downcast_mut::<Application<A>>().unwrap().on_ready_changed(ctx, ());
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        let view = self.inner.as_mut();
+        waits.push(Box::pin(async move {
+            let callback = prism::drawable::Drawable::changed(view).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                callback(target.view_mut().as_any_mut(), ctx);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        Box::pin(prism::events::ChangeHandler::select(waits))
     }
 }

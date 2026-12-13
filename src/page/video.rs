@@ -1,8 +1,6 @@
 use prism::air::{Instance, Instances};
-use prism::drawable::Component;
-use prism::events::{ChildEvent, DynEvent, Event, OnChange, OnEvent, on_change, on_event};
+use prism::events::{ChildEvent, DynEvent, Event, MediaEvent};
 use prism::hardware::{Frame, Media, Player};
-use ptsd::layout::Stack;
 use uuid::Uuid;
 
 use std::time::{Duration, Instant};
@@ -12,22 +10,16 @@ use crate::design_system::{
     Theme, Video, VideoClip, VideoView,
 };
 
-#[derive(Debug, Component, Clone)]
+#[derive(Debug, Clone)]
 pub struct VideoPlayback {
-    layout: Stack,
     view: VideoView,
-    #[skip]
     video: Option<Video>,
-    #[skip]
     clips: Option<Instances<VideoClip>>,
-    #[skip]
     theme: Theme,
-    #[skip]
     token: Uuid,
-    #[skip]
     state: State,
-    #[skip]
     shown: Shown,
+
 }
 
 impl VideoPlayback {
@@ -72,13 +64,12 @@ impl VideoPlayback {
             }
         };
         VideoPlayback {
-            layout: Stack::fill(), view,
+            view,
             video: Some(video), theme: theme.clone(), token,
             state, shown, clips,
         }
     }
 
-    /// Reuse the standard controls without encoding or uploading a derived video.
     pub fn from_player(theme: &Theme, player: Player, size: (u32, u32)) -> Self {
         let token = Uuid::new_v4();
         player.start();
@@ -92,7 +83,6 @@ impl VideoPlayback {
             duration: duration.as_secs_f64().round() as u64,
         };
         VideoPlayback {
-            layout: Stack::fill(),
             view: theme.video_player(player.clone(), size, badge, playing,
                 shown.second, shown.duration, if duration.is_zero() {0.0} else {
                     (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
@@ -204,40 +194,29 @@ impl VideoPlayback {
             }
         }
     }
-}
 
-#[on_event]
-impl OnEvent<VideoEvent> for VideoPlayback {
-    fn on(&mut self, _ctx: &mut Context, event: VideoEvent) -> Vec<Box<dyn DynEvent>> {
-        if event.0 != self.token {return vec![Box::new(event)]}
-        self.act(event.1);
-        vec![]
+    pub fn on_media_event(&mut self, _ctx: &mut Context, event: MediaEvent) -> Vec<Box<dyn DynEvent>> {
+        if matches!(event, MediaEvent::Pause) {
+            if let State::Ready {player, scrubbing} = &mut self.state {
+                player.stop();
+                *scrubbing = None;
+            }
+            self.update(None);
+            return vec![];
+        }
+        prism::events![event]
     }
 }
 
-#[on_change(async {
-    match &mut self.clips {
-        Some(clips) => clips.next().await,
-        None => std::future::pending().await,
-    }
-})]
-impl OnChange<Instance<VideoClip>> for VideoPlayback {
-    fn on_change(&mut self, ctx: &mut Context, clip: Instance<VideoClip>) {
+impl VideoPlayback {
+    pub fn on_clips_changed(&mut self, ctx: &mut Context, clip: Instance<VideoClip>) {
         if self.video.as_ref().is_some_and(|video| clip.pending().id == video.clip) {
             self.load(ctx);
             self.update(None);
         }
     }
-}
 
-#[on_change(async {
-    match &mut self.state {
-        State::Ready {player, ..} => player.next().await,
-        _ => std::future::pending().await,
-    }
-})]
-impl OnChange<Frame> for VideoPlayback {
-    fn on_change(&mut self, _ctx: &mut Context, playback: Frame) { self.update(Some(playback)); }
+    pub fn on_state_changed(&mut self, _ctx: &mut Context, playback: Frame) { self.update(Some(playback)); }
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +225,57 @@ enum State {
     Ready {player: Player, scrubbing: Option<Scrubbing>},
     Unplayable,
 }
+impl crate::Controller for VideoPlayback {
+    fn view(&self) -> &dyn prism::drawable::Drawable {self.view.view()}
+    fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {self.view.view_mut()}
+    fn expands(&self) -> bool {true}
+    fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
+        if let Some(value) = event.downcast_ref::<MediaEvent>() {return self.on_media_event(ctx, *value);}
+        if let Some(value) = event.downcast_ref::<VideoEvent>() {
+            let event = *value;
+            if event.0 != self.token {return vec![Box::new(event)]}
+            self.act(event.1);
+            return vec![];
+        }
+        vec![event]
+    }
+    fn changed(&mut self) -> prism::events::ListenFuture<'_, dyn crate::Controller> {
+        let mut waits: Vec<prism::events::ListenFuture<'_, dyn crate::Controller>> = vec![];
+        let source = &mut self.clips;
+        waits.push(Box::pin(async move {
+            let update = (async {
+                match source {
+                    Some(clips) => clips.next().await,
+                    None => std::future::pending().await,
+                }
+            }).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                target.downcast_mut::<VideoPlayback>().unwrap().on_clips_changed(ctx, update);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        let source = &mut self.state;
+        waits.push(Box::pin(async move {
+            let update = (async {
+                match source {
+                    State::Ready {player, ..} => player.next().await,
+                    _ => std::future::pending().await,
+                }
+            }).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                target.downcast_mut::<VideoPlayback>().unwrap().on_state_changed(ctx, update);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        let view = self.view.view_mut();
+        waits.push(Box::pin(async move {
+            let callback = prism::drawable::Drawable::changed(view).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                callback(target.view_mut().as_any_mut(), ctx);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        Box::pin(prism::events::ChangeHandler::select(waits))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Scrubbing {
     was_playing: bool,

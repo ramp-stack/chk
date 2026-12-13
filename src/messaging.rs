@@ -1,4 +1,4 @@
-use futures::{FutureExt, StreamExt, future::{LocalBoxFuture, Shared}, stream::FuturesUnordered};
+use ptsd::task::{LocalTask, Task};
 use prism::{Context, air::{Id, Name}};
 use ptsd::navigation::NavigationEvent;
 
@@ -7,12 +7,12 @@ use std::{
     pin::Pin, rc::{Rc, Weak},
 };
 
-use crate::{Action, App, Display, Flow, Icons, Theme, Watcher};
+use crate::{Action, App, Display, Flow, Icons, Theme, Value};
 use crate::moderation::filtering::LocalFilter;
 use crate::design_system::{MediaProgress, MediaProgressWeak, MediaState, MessageView, VideoClip};
 use crate::messages::MessageContent;
 
-type MediaWork = Shared<LocalBoxFuture<'static, ()>>;
+type MediaWork = LocalTask<()>;
 type ReceivedMediaFactory = Rc<dyn Fn(&Context) -> ReceivedMedia>;
 pub type MediaCheck = Pin<Box<dyn Future<Output = bool>>>;
 pub type MediaPreparation = Pin<Box<dyn Future<Output = PreparedMediaCheck>>>;
@@ -26,7 +26,7 @@ pub enum PreparedMediaCheck {
 #[derive(Clone, Debug)]
 pub struct ReceivedMedia {
     state: Rc<RefCell<ReceivedMediaState>>,
-    changes: tokio::sync::watch::Receiver<u64>,
+    changes: Value<()>,
     filter: Option<LocalFilter>,
 }
 
@@ -39,10 +39,8 @@ impl ReceivedMedia {
     }
 
     pub fn protect_view(mut view: MessageView, ctx: &mut Context) -> MessageView {
-        let state = ReceivedMedia::get(ctx).state(ctx, view.author.name, view.id, &view.body);
-        view.obscured = state == MediaState::Covered;
-        view.checking = state == MediaState::Checking;
-        if view.checking {
+        view.state = ReceivedMedia::get(ctx).state(ctx, view.author.name, view.id, &view.body);
+        if view.state == MediaState::Checking {
             let (id, author, body, mut open) =
                 (view.id, view.author.name, view.body.clone(), view.on_click);
             view.on_click = Box::new(move |ctx: &mut Context, theme: &Theme| {
@@ -51,7 +49,7 @@ impl ReceivedMedia {
                 }
             });
         }
-        if view.obscured {
+        if view.state == MediaState::Covered {
             let (id, author, body, mut open) =
                 (view.id, view.author.name, view.body.clone(), view.on_click);
             view.on_click = Box::new(move |ctx: &mut Context, theme: &Theme| {
@@ -88,7 +86,7 @@ impl ReceivedMedia {
 
     pub fn new(filter: Option<LocalFilter>) -> Self {
         let state = Rc::new(RefCell::new(ReceivedMediaState::default()));
-        let changes = state.borrow().changed.subscribe();
+        let changes = state.borrow().changed.clone();
         ReceivedMedia {state, changes, filter}
     }
 
@@ -100,14 +98,16 @@ impl ReceivedMedia {
     }
 
     pub fn subscribe(&self) -> ReceivedMedia {
+        let mut changes = self.state.borrow().changed.clone();
+        changes.value();
         ReceivedMedia {
-            state: self.state.clone(), changes: self.state.borrow().changed.subscribe(),
+            state: self.state.clone(), changes,
             filter: self.filter.clone(),
         }
     }
 
     pub fn notify(&self) {
-        self.state.borrow().changed.send_modify(|revision| *revision = revision.wrapping_add(1));
+        self.state.borrow_mut().changed.set(());
     }
 
     pub fn state(&self, ctx: &mut Context, author: Name, id: Id, body: &MessageContent) -> MediaState {
@@ -193,7 +193,7 @@ impl ReceivedMedia {
 impl Default for ReceivedMedia {
     fn default() -> Self {
         let state = Rc::new(RefCell::new(ReceivedMediaState::default()));
-        let changes = state.borrow().changed.subscribe();
+        let changes = state.borrow().changed.clone();
         ReceivedMedia {state, changes, filter: None}
     }
 }
@@ -211,7 +211,7 @@ impl crate::Watcher for ReceivedMedia {
                     state.active = state.reviews.remove(index);
                     for review in &mut state.reviews {review.requested = false;}
                 }
-                let mut work = FuturesUnordered::new();
+                let mut work = vec![];
                 for review in &mut state.reviews {
                     if (review.requested || review.preparing)
                         && let Some(preparation) = &review.preparation {
@@ -225,13 +225,13 @@ impl crate::Watcher for ReceivedMedia {
                 work
             };
             tokio::select! {
-                changed = self.changes.changed() => return changed.ok().map(|_| ()),
-                _ = work.next(), if !work.is_empty() => {},
+                _ = self.changes.next() => return Some(()),
+                _ = Task::select(&mut work), if !work.is_empty() => {},
             }
         }
     }
 
-    fn get(&mut self, _: &mut Context) {drop(self.changes.borrow_and_update());}
+    fn get(&mut self, _: &mut Context) {self.changes.value();}
 }
 
 struct MediaReview {
@@ -246,10 +246,10 @@ impl MediaReview {
     pub fn new(key: (Name, Id, bool), preparation: MediaPreparation, state: Weak<RefCell<ReceivedMediaState>>) -> Self {
         MediaReview {
             key, check: None, preparing: false, requested: false,
-            preparation: Some(async move {
+            preparation: Some(Task::defer(async move {
                 let prepared = preparation.await;
                 if let Some(state) = state.upgrade() {MediaReview::prepared(&state, key, prepared);}
-            }.boxed_local().shared()),
+            })),
         }
     }
 
@@ -261,7 +261,7 @@ impl MediaReview {
             PreparedMediaCheck::Ready(flagged) => {
                 state.reviews.remove(index);
                 state.checked.insert(key, ReceivedMedia::result(key.2, flagged));
-                state.changed.send_modify(|revision| *revision = revision.wrapping_add(1));
+                state.changed.set(());
                 return;
             }
             PreparedMediaCheck::Scan(check) => check,
@@ -273,11 +273,11 @@ impl MediaReview {
         let review = &mut state.reviews[index];
         review.preparation = None;
         review.preparing = false;
-        review.check = Some(async move {
+        review.check = Some(Task::defer(async move {
             let flagged = check.await;
             if let Some(state) = weak.upgrade() {MediaReview::complete(&state, key, flagged);}
-        }.boxed_local().shared());
-        state.changed.send_modify(|revision| *revision = revision.wrapping_add(1));
+        }));
+        state.changed.set(());
     }
 
     pub fn complete(state: &Rc<RefCell<ReceivedMediaState>>, key: (Name, Id, bool), flagged: bool) {
@@ -291,7 +291,7 @@ impl MediaReview {
         if flagged {state.progress.remove(&key);}
         state.checked.insert(key, result);
         for review in &mut state.reviews {review.requested = false;}
-        state.changed.send_modify(|revision| *revision = revision.wrapping_add(1));
+        state.changed.set(());
     }
 }
 
@@ -327,7 +327,7 @@ struct ReceivedMediaState {
     progress: HashMap<(Name, Id, bool), MediaProgressEntry>,
     reviews: VecDeque<MediaReview>,
     active: Option<MediaReview>,
-    changed: tokio::sync::watch::Sender<u64>,
+    changed: Value<()>,
 }
 
 impl Default for ReceivedMediaState {
@@ -335,7 +335,7 @@ impl Default for ReceivedMediaState {
         ReceivedMediaState {
             revealed: HashSet::new(), checked: HashMap::new(),
             progress: HashMap::new(), reviews: VecDeque::new(), active: None,
-            changed: tokio::sync::watch::channel(0).0,
+            changed: Value::shared(()),
         }
     }
 }

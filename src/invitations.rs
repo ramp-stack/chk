@@ -2,19 +2,19 @@ use air::{DefaultResolver, Location, Resolver, Secret};
 use air::inbox::{Inbox, RequestType};
 use air::names::secp256k1::SecretKey;
 use air_server::Client;
-use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use ptsd::task::Task;
 use prism::{
     air::{Air, Contract, Id, Instance, Name},
-    drawable::{Drawable, Instruction, LayoutTree, Offset, Rect},
-    events::{DynEvent, ListenCallback, ListenFuture},
+    drawable::{Drawable},
+    events::{ListenCallback, ListenFuture},
 };
 
 use std::{
-    any::Any, cell::RefCell, collections::{HashSet, VecDeque}, rc::Rc,
-    sync::Arc, time::Duration,
+    cell::RefCell, collections::{HashSet, VecDeque}, rc::Rc,
+    sync::Arc, time::Duration, future::Future, pin::Pin,
 };
 
-use crate::{Action, Context, Theme};
+use crate::{Action, Context, Theme, Value};
 use crate::blocking::Block;
 
 type InvitationParser<T> = Rc<dyn Fn(&str) -> Option<T>>;
@@ -42,7 +42,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         Self {
             url: Rc::new(url), parse: Rc::new(parse), on_open: Rc::new(on_open),
             inbox: Rc::new(RefCell::new(InvitationInbox {
-                queue: VecDeque::new(), pending: HashSet::new(), changed: Rc::new(tokio::sync::Notify::new()),
+                queue: VecDeque::new(), pending: HashSet::new(), changed: Value::shared(()),
             })),
         }
     }
@@ -59,7 +59,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         if inbox.queue.len() == 16 {return false;}
         inbox.queue.push_back((url.to_owned(), payload));
         inbox.pending.insert(url.to_owned());
-        inbox.changed.notify_waiters();
+        inbox.changed.set(());
         true
     }
 
@@ -69,7 +69,6 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
     }
 }
 
-/// Publishes and receives shared AIR contracts through invitation mailboxes.
 pub struct ContractDelivery;
 
 impl ContractDelivery {
@@ -156,8 +155,7 @@ impl ContractDelivery {
         let request = inbox.requests().remove(&route).unwrap();
         let mut responses = client.send(request).await;
         let mut seen = HashSet::new();
-        let mut candidates: FuturesUnordered<BoxFuture<'static, Option<Location>>> =
-            FuturesUnordered::new();
+        let mut candidates: Vec<Pin<Box<dyn Future<Output = Option<Location>> + Send>>> = vec![];
         loop {
             tokio::select! {
                 response = responses.recv(), if candidates.len() < 8 => {
@@ -174,7 +172,7 @@ impl ContractDelivery {
                         responses = client.send(request).await;
                     }
                 }
-                candidate = candidates.next(), if !candidates.is_empty() => {
+                candidate = Task::select(&mut candidates), if !candidates.is_empty() => {
                     if let Some(Some(location)) = candidate {return location;}
                 }
             }
@@ -196,19 +194,19 @@ impl ContractDelivery {
         let mut resolver = DefaultResolver::default();
         let mut inbox = Inbox::new(mailbox).unwrap();
         inbox.send(&mut resolver, recipient, location).await;
-        let mut pending = FuturesUnordered::new();
+        let mut pending = vec![];
         loop {
             for (route, request) in inbox.requests().into_iter().filter(|(route, _)| {
                 matches!(route, RequestType::Channel(name) | RequestType::Notifying(name)
                     if *name == recipient)
             }) {
                 let client = client.clone();
-                pending.push(async move {
+                pending.push(Box::pin(async move {
                     let responses = client.send(request).await;
                     (route, responses.recv().await.expect("Shared invitation relay transport stopped"))
-                });
+                }));
             }
-            let Some((route, response)) = pending.next().await else {return;};
+            let Some((route, response)) = Task::select(&mut pending).await else {return;};
             inbox.response(&mut resolver, route, response).await;
         }
     }
@@ -236,47 +234,34 @@ impl<T> std::fmt::Debug for InvitationLinks<T> {
     }
 }
 
-impl<T: Clone + std::fmt::Debug + 'static> Drawable for InvitationLinks<T> {
-    fn request_width(&mut self) -> (f32, f32) {self.inner.request_width()}
-    fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
-    fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
-    fn viewport(&mut self, layout: &LayoutTree, offset: Offset, bound: Rect) {
-        self.inner.viewport(layout, offset, bound);
-    }
-    fn draw(&self, layout: &LayoutTree, offset: Offset, bound: Rect) -> Vec<Instruction> {
-        self.inner.draw(layout, offset, bound)
-    }
-    fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
-        self.inner.event(ctx, layout, event);
-    }
-    fn changed(&mut self) -> ListenFuture<'_> {
+impl<T: Clone + std::fmt::Debug + 'static> crate::Controller for InvitationLinks<T> {
+    fn view(&self) -> &dyn Drawable {self.inner.as_ref()}
+    fn view_mut(&mut self) -> &mut dyn Drawable {self.inner.as_mut()}
+    fn changed(&mut self) -> ListenFuture<'_, dyn crate::Controller> {
         Box::pin(async move {
             let inbox = self.inbox.clone();
             let received = async move {
-                let changed = inbox.borrow().changed.clone();
+                let mut changed = inbox.borrow().changed.clone();
                 loop {
-                    let notified = changed.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
                     if let Some((url, payload)) = {
                         let mut inbox = inbox.borrow_mut();
                         let received = inbox.queue.pop_front();
                         if let Some((url, _)) = &received {inbox.pending.remove(url);}
                         received
                     } {return (url, payload);}
-                    notified.await;
+                    changed.next().await;
                 }
             };
             tokio::select! {
                 biased;
-                (_, payload) = received => Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
+                (_, payload) = received => Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
                     let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
                     ((target.on_open)(ctx, payload).get())(ctx, &target.theme);
-                }) as ListenCallback,
+                }) as ListenCallback<dyn crate::Controller>,
                 callback = self.inner.as_mut().changed() => {
-                    Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
+                    Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
                         callback(target.downcast_mut::<InvitationLinks<T>>().unwrap().inner.as_mut().as_any_mut(), ctx);
-                    }) as ListenCallback
+                    }) as ListenCallback<dyn crate::Controller>
                 }
             }
         })
@@ -320,5 +305,5 @@ impl ContactInvitations {
 struct InvitationInbox<T> {
     queue: VecDeque<(String, T)>,
     pending: HashSet<String>,
-    changed: Rc<tokio::sync::Notify>,
+    changed: Value<()>,
 }

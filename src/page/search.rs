@@ -28,10 +28,10 @@ impl SearchSource {
     }
 
     pub fn message_items(
-        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, rooms: Vec<Instance<ChatRoom>>,
+        invitations: &ContactInvitations, ctx: &mut Context, rooms: Vec<Instance<ChatRoom>>,
         profiles: Vec<Instance<Profile>>, reads: Vec<Instance<RoomReadState>>, features: Vec<ProfileFeature>,
     ) -> Vec<ListItem> {
-        SearchEntry::messages(invitations, ctx, theme, rooms, profiles, reads, features).into_iter()
+        SearchEntry::messages(invitations, ctx, rooms, profiles, reads, features).into_iter()
             .map(|entry| entry.item).collect()
     }
 
@@ -45,10 +45,10 @@ impl SearchSource {
                         &[], true, query, features.clone())
                 }),
             SearchSource::Messages(watch) => Page::search("Messages", (watch, ListWatch::<PublicProfile>::default()),
-                move |ctx, theme, ((rooms, profiles, reads, _), _), query| {
-                    let history = SearchMessage::history(ctx, theme, &rooms, &profiles);
+                move |ctx, _, ((rooms, profiles, reads, _), _), query| {
+                    let history = SearchMessage::history(ctx, &rooms, &profiles);
                     SearchEntry::filter(&invitations, &SearchEntry::messages(
-                        &invitations, ctx, theme, rooms, profiles, reads, features.clone(),
+                        &invitations, ctx, rooms, profiles, reads, features.clone(),
                     ), &history, false, query, features.clone())
                 }),
         }
@@ -109,7 +109,7 @@ impl SearchEntry {
     }
 
     pub fn messages(
-        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, rooms: Vec<Instance<ChatRoom>>,
+        invitations: &ContactInvitations, ctx: &mut Context, rooms: Vec<Instance<ChatRoom>>,
         profiles: Vec<Instance<Profile>>, reads: Vec<Instance<RoomReadState>>, features: Vec<ProfileFeature>,
     ) -> Vec<SearchEntry> {
         let me = ctx.air.me();
@@ -129,7 +129,7 @@ impl SearchEntry {
                 let status = requests.status(&room);
                 if status == MessageRequestStatus::Declined {return None;}
                 let chat = Flow::from(Page::messaging(
-                    ctx, invitations, instance.clone(), None, features.clone(),
+                    ctx, invitations, instance.clone(), None, features.clone(), crate::ChatInfo::Show,
                 ));
                 if status == MessageRequestStatus::Pending {
                     let name = room.direct_contact(me)?;
@@ -185,7 +185,7 @@ struct SearchMessage {
 }
 
 impl SearchMessage {
-    pub fn history(ctx: &mut Context, theme: &Theme, rooms: &[Instance<ChatRoom>], profiles: &[Instance<Profile>]) -> Vec<Self> {
+    pub fn history(ctx: &mut Context, rooms: &[Instance<ChatRoom>], profiles: &[Instance<Profile>]) -> Vec<Self> {
         let me = ctx.air.me();
         let requests = MessageRequests::new(&ctx.air, &ctx.hardware);
         let profiles = profiles.iter().filter_map(|instance| {
@@ -254,7 +254,7 @@ impl SearchMessage {
             };
             if visible {
                 Flow::new(vec![Page::messaging(
-                    ctx, &invitations, room.as_ref().clone(), Some(id), features.clone(),
+                    ctx, &invitations, room.as_ref().clone(), Some(id), features.clone(), crate::ChatInfo::Show,
                 )]).show(ctx, theme);
             }
         });

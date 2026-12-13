@@ -156,7 +156,7 @@ impl Input {
     }
 
     pub fn build(&self, theme: &Theme, is_mobile: bool, focused: bool, field: Option<usize>) -> Vec<Box<dyn Drawable>> {
-        let control = |control| Box::new(Control::field(control, field)) as Box<dyn Drawable>;
+        let control = |control| theme.controller(Box::new(Control::field(control, field)));
         let mut children: Vec<Box<dyn Drawable>> = match self {
             Input::Slider { start, label, description } => {
                 vec![control(theme.slider_input(*start, label.as_deref(), description.as_deref()))]
@@ -186,13 +186,13 @@ impl Input {
             Input::Number {kind, instructions, preset} => vec![control(
                 theme.number_input(*kind, instructions, preset.as_deref(), focused),
             )],
-            Input::Avatar {id, content, flair, action} => vec![control(Control::new(
+            Input::Avatar {id, content, flair, action} => vec![control(theme.input_controller(Box::new(
                 AvatarInput::new(theme, *id, content.clone(), *flair, action.clone()),
-            ))],
+            )))],
             Input::Selection(selector) => vec![control(theme.selection_input(selector.clone()))],
-            Input::Camera {on_capture} => vec![Box::new(
+            Input::Camera {on_capture} => vec![theme.controller(Box::new(
                 crate::CameraCapture::new(theme, on_capture.clone()),
-            )],
+            ))],
             Input::QRCodeScanner { preset, instructions, alt, on_find } => {
                 let mut children: Vec<Box<dyn Drawable>> = vec![
                     control(theme.scanner_input(preset.clone(), on_find.clone())),
@@ -241,8 +241,8 @@ impl Input {
         }
     }
 
-    pub fn state(child: &dyn Drawable) -> Option<State> {
-        child.downcast_ref::<Control>().map(Control::state)
+    pub fn state(ctx: &Context, child: &dyn Drawable) -> Option<State> {
+        ctx.resource::<Theme>()?.controller_ref(child)?.downcast_ref::<Control>().map(Control::state)
     }
 }
 
@@ -397,8 +397,8 @@ impl FormItem {
     pub fn selection(title: &str, selector: Selector) -> Self {
         FormItem {
             title: title.into(), input: Input::selection(selector),
-            validation: Box::new(|_: &mut Context, children: Vec<&mut Box<dyn Drawable>>| {
-                children.first().and_then(|child| Input::state(child.as_ref())).is_some_and(
+            validation: Box::new(|ctx: &mut Context, children: Vec<&mut Box<dyn Drawable>>| {
+                children.first().and_then(|child| Input::state(ctx, child.as_ref())).is_some_and(
                     |state| matches!(state, State::Selection(keys) if !keys.is_empty()),
                 )
             }),
@@ -429,8 +429,8 @@ impl FormItem {
             input: Input::qr_code_scanner(
                 instructions, alt, Box::new(|_: &mut Context, _: String| {}),
             ),
-            validation: Box::new(|_: &mut Context, children: Vec<&mut Box<dyn Drawable>>| {
-                children.first().and_then(|child| Input::state(child.as_ref())).is_some_and(
+            validation: Box::new(|ctx: &mut Context, children: Vec<&mut Box<dyn Drawable>>| {
+                children.first().and_then(|child| Input::state(ctx, child.as_ref())).is_some_and(
                     |state| matches!(state, State::ScanCode(Some(value)) if !value.is_empty()),
                 )
             }),
@@ -443,7 +443,9 @@ struct InputValidation(Box<dyn ValidityFn>);
 impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for InputValidation {
     fn validate(&mut self, ctx: &mut Context, mut children: Vec<&mut Box<dyn Drawable>>) -> bool {
         let Some(child) = children.first_mut() else {return false;};
-        let Some(control) = child.downcast_mut::<crate::Control>() else {return true;};
+        let theme = ctx.resource::<Theme>().unwrap();
+        let Some(control) = theme.controller_mut(child.as_mut())
+            .and_then(|controller| controller.downcast_mut::<Control>()) else {return true;};
         let value = match control.state() {
             State::Text(value) | State::Number(value) => value,
             State::Avatar(value) => value.get_image().unwrap_or_default().to_string(),

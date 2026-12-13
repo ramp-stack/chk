@@ -1,6 +1,6 @@
 use air::Secret;
 use air_server::Client;
-use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use ptsd::task::Task;
 use prism::Context;
 use prism::air::{Air, Contract, Id, Instance, Instances, Metadata, Name};
 use prism::drawable::Drawable;
@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::closure::{FormSubmit, ValidityFn};
-use crate::design_system::{AvatarContent, AvatarIconStyle, Icons, Value, ProfileView};
+use crate::design_system::{AvatarContent, AvatarIconStyle, HeaderIcon, Icons, ProfileView};
 use crate::form::{FormItem, FormValues, State};
 use crate::items::{Action, Input};
 use crate::{Display, FormComplete, FormValidState, PageType};
@@ -94,7 +96,7 @@ impl PublicProfile {
     pub fn editing(
         mut profile: Instance<PublicProfile>, mut display: Vec<Display>,
         username_validation: Option<Box<dyn ValidityFn>>, avatar: Option<(Uuid, Action)>,
-        header: Option<(Icons, Action)>, header_badge: Value<bool>,
+        header: Option<HeaderIcon>,
     ) -> PageType {
         let initial = profile.pending().clone();
         let mut saved = initial.clone();
@@ -157,7 +159,7 @@ impl PublicProfile {
             "This is a public profile. All information can be viewed by anyone.",
         ));
         PageType::Edit {
-            title: "My profile".into(), header, header_badge,
+            title: "My profile".into(), header,
             items: vec![avatar, username, about],
             display, on_save: save,
         }
@@ -214,7 +216,7 @@ struct PublicProfiles {
     requests: Instances<PublicProfileRequest>,
     air: Air,
     client: Arc<Client>,
-    pending: FuturesUnordered<BoxFuture<'static, ()>>,
+    pending: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
     requested: HashSet<Option<Name>>,
 }
 
@@ -226,7 +228,7 @@ impl Service for PublicProfiles {
         let requests = air.instances::<PublicProfileRequest>();
         let mut service = PublicProfiles {
             requests, air, client: crate::ContractDelivery::connect().await,
-            pending: FuturesUnordered::new(), requested: HashSet::new(),
+            pending: vec![], requested: HashSet::new(),
         };
         for request in service.requests.list().into_values() {service.request(&request);}
         service
@@ -235,7 +237,7 @@ impl Service for PublicProfiles {
     async fn predicate(&mut self) -> Option<Instance<PublicProfileRequest>> {
         tokio::select! {
             request = self.requests.next() => Some(request),
-            _ = self.pending.next(), if !self.pending.is_empty() => None,
+            _ = Task::select(&mut self.pending), if !self.pending.is_empty() => None,
         }
     }
     async fn handle(&mut self, request: Option<Instance<PublicProfileRequest>>) {

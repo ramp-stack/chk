@@ -1,13 +1,13 @@
 use air::Secret;
-use futures::{StreamExt, stream::FuturesUnordered};
+use ptsd::task::Task;
 use prism::air::Air;
-use prism::drawable::{Drawable, Instruction, LayoutTree, Offset as DrawOffset, Rect};
+use prism::drawable::Drawable;
 use prism::events::{ChildEvent, DynEvent, Event, ListenCallback, ListenFuture};
 use prism::hardware::{Data, Hardware};
 use ptsd::navigation::NavigationEvent;
 use serde::{Deserialize, Serialize};
 
-use std::{any::Any, cell::RefCell, fmt, marker::PhantomData, rc::Rc};
+use std::{cell::RefCell, fmt, marker::PhantomData, rc::Rc};
 
 use crate::design_system::Footer;
 use crate::profiles::{Profile, PublicProfile};
@@ -43,8 +43,8 @@ impl Accounts {
         if badges.is_empty() {return false.into();}
         Value::watch(badges, async |badges| {
             let mut waits = badges.iter_mut().map(|badge| Box::pin(badge.get_mut().changed()))
-                .collect::<FuturesUnordered<_>>();
-            waits.next().await;
+                .collect::<Vec<_>>();
+            Task::select(&mut waits).await;
         }, |badges, _| badges.iter().fold(false, |visible, badge| badge.borrow_mut().value() || visible))
     }
 
@@ -164,7 +164,7 @@ impl<A: App> AccountHost<A> {
         ctx.air = accounts.active();
         ctx.set_resource(accounts.clone());
         let loading = accounts.linking(ctx).then(|| ctx.air.clone());
-        let (inner, theme) = if loading.is_some() {
+        let (inner, theme): (Box<dyn Drawable>, Theme) = if loading.is_some() {
             let theme = A::new(ctx).theme();
             (DeviceLink::loading_page(&theme).build(ctx, &theme, None, 1), theme)
         } else {
@@ -199,24 +199,17 @@ impl<A: App> Clone for AccountHost<A> {
 impl<A: App> fmt::Debug for AccountHost<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {f.debug_struct("AccountHost").finish()}
 }
-impl<A: App> Drawable for AccountHost<A> {
-    fn request_width(&mut self) -> (f32, f32) {self.inner.request_width()}
-    fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
-    fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
-    fn viewport(&mut self, layout: &LayoutTree, offset: DrawOffset, bound: Rect) {
-        self.inner.viewport(layout, offset, bound);
-    }
-    fn draw(&self, layout: &LayoutTree, offset: DrawOffset, bound: Rect) -> Vec<Instruction> {
-        self.inner.draw(layout, offset, bound)
-    }
-    fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
+impl<A: App> crate::Controller for AccountHost<A> {
+    fn view(&self) -> &dyn Drawable {self.inner.as_ref()}
+    fn view_mut(&mut self) -> &mut dyn Drawable {self.inner.as_mut()}
+    fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
         if self.loading.is_some() && (event.downcast_ref::<NavigationEvent>().is_some()
             || event.downcast_ref::<AccountEvent>().is_some()
-            || event.downcast_ref::<LinkOpened>().is_some()) {return;}
+            || event.downcast_ref::<LinkOpened>().is_some()) {return vec![];}
         if let Some(LinkOpened(link)) = event.downcast_ref::<LinkOpened>() {
             if !link.active() || link.owner() != ctx.air.me() {
                 link.cancel();
-                return;
+                return vec![];
             }
             if let Some(previous) = self.link.take() && !previous.same(link) {previous.cancel();}
             self.link = Some(link.clone());
@@ -224,22 +217,21 @@ impl<A: App> Drawable for AccountHost<A> {
                 ctx.hardware.keyboard().hide();
                 drop(ctx.events());
                 self.inner = link.page().build(ctx, &self.theme, None, 1);
-                return;
+                return vec![];
             }
-            self.inner.event(ctx, layout, event);
-            return;
+            return vec![event];
         }
         if event.downcast_ref::<NavigationEvent>().is_some() && let Some(link) = self.link.take() {
             link.cancel();
             if link.receiving() {
                 self.reload(ctx);
-                return;
+                return vec![];
             }
         }
         if let Some(change) = event.downcast_ref::<AccountEvent>() {
             let result = match change {
                 AccountEvent::Import(link) => {
-                    if !self.link.as_ref().is_some_and(|active| active.same(link)) {return;}
+                    if !self.link.as_ref().is_some_and(|active| active.same(link)) {return vec![];}
                     link.credentials(ctx).and_then(|(secret, visibility)| {
                         self.accounts.0.borrow_mut().import(ctx, secret, visibility)
                     }).map(|()| link.imported())
@@ -254,13 +246,14 @@ impl<A: App> Drawable for AccountHost<A> {
                     link.cancel();
                     self.inner = DeviceLink::error(&error).build(ctx, &self.theme, None, 1);
                 } else {ctx.emit(NavigationEvent::Error(error));}
-                return;
+                return vec![];
             }
             if let Some(link) = self.link.take() {link.cancel();}
             self.reload(ctx);
-        } else {self.inner.event(ctx, layout, event);}
+        } else {return vec![event];}
+        vec![]
     }
-    fn changed(&mut self) -> ListenFuture<'_> {
+    fn changed(&mut self) -> ListenFuture<'_, dyn crate::Controller> {
         Box::pin(async move {
             if let Some(air) = &self.loading {
                 if self.prepared.is_none() {
@@ -268,7 +261,7 @@ impl<A: App> Drawable for AccountHost<A> {
                     air.instances::<PublicProfile>();
                 }
                 air.loaded().await;
-                return Box::new(|target: &mut dyn Any, ctx: &mut Context| {
+                return Box::new(|target: &mut dyn crate::Controller, ctx: &mut Context| {
                     let target = target.downcast_mut::<AccountHost<A>>().unwrap();
                     let Some(interface) = target.prepared.take() else {
                         // Building requests the contracts used by this app's features.
@@ -282,12 +275,12 @@ impl<A: App> Drawable for AccountHost<A> {
                         &format!("{}.linking", target.accounts.0.borrow().key), &Data::Text(String::new()),
                     ).expect("Could not save completed profile link");
                     target.loading = None;
-                }) as ListenCallback;
+                }) as ListenCallback<dyn crate::Controller>;
             }
             let callback = self.inner.as_mut().changed().await;
-            Box::new(move |target: &mut dyn Any, ctx: &mut Context| {
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
                 callback(target.downcast_mut::<AccountHost<A>>().unwrap().inner.as_mut().as_any_mut(), ctx);
-            }) as ListenCallback
+            }) as ListenCallback<dyn crate::Controller>
         })
     }
 }

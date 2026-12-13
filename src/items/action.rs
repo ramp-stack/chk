@@ -1,4 +1,4 @@
-use futures::{FutureExt, future::{LocalBoxFuture, Shared}};
+use ptsd::task::{LocalTask, Task};
 use prism::air::{Instance, Name};
 use prism::events::{ChildEvent, Event};
 use prism::hardware::Data;
@@ -19,9 +19,8 @@ use crate::messages::{
 use crate::profiles::Profile;
 use crate::{ContactInvitations, Display, FormComplete, Page, ProfileFeature};
 
-type DeferredCallback = Shared<LocalBoxFuture<'static, Box<dyn ptsd::utils::Callback>>>;
+type DeferredCallback = LocalTask<Box<dyn ptsd::utils::Callback>>;
 
-/// Ready-to-render action data; CHK owns labels and callbacks.
 #[derive(Clone, Debug)]
 pub struct ActionPresentation {
     pub label: String,
@@ -30,15 +29,14 @@ pub struct ActionPresentation {
     pub on_click: Box<dyn Callback>,
 }
 
-/// The active page owns the work and applies its callback while that page is alive.
 #[derive(Clone)]
 pub struct DeferredAction(DeferredCallback);
 impl DeferredAction {
     pub fn new(future: impl Future<Output = Box<dyn ptsd::utils::Callback>> + 'static) -> Self {
-        DeferredAction(future.boxed_local().shared())
+        DeferredAction(Task::defer(future))
     }
 
-    pub async fn complete(&self) -> Box<dyn ptsd::utils::Callback> {self.0.clone().await}
+    pub async fn complete(&self) -> Box<dyn ptsd::utils::Callback> {self.0.clone().await.unwrap()}
 }
 impl fmt::Debug for DeferredAction {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -277,7 +275,9 @@ impl Action {
                     }
                     None => ChatRoom::create(ctx, vec![name]),
                 };
-                let mut flow = Flow::new(vec![Page::messaging(ctx, &invitations, room, None, features.clone())]);
+                let mut flow = Flow::new(vec![Page::messaging(
+                    ctx, &invitations, room, None, features.clone(), crate::ChatInfo::Show,
+                )]);
                 (flow.build(ctx, theme))(ctx, theme);
             }),
         }

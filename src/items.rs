@@ -1,7 +1,7 @@
 use prism::Context;
 use prism::air::Name;
 use prism::drawable::Drawable;
-use ptsd::content::{ContentBuilder, ContentChildren};
+use ptsd::content::{ContentBuilder, ContentChildren, ContentEntry};
 use ptsd::layout::{Column, Offset, Padding, Size};
 use ptsd::selection::{SelectionChange, SelectionEvent, SelectorItem};
 use uuid::Uuid;
@@ -22,7 +22,6 @@ pub use display::*;
 mod input;
 pub use input::*;
 
-/// A labeled value shared by tables and enumerated choices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueItem {
     pub title: String,
@@ -44,7 +43,6 @@ impl ValueItem {
     }
 }
 
-/// Page content keeps editable controls and presentation explicitly distinct.
 #[derive(Debug, Clone)]
 pub enum Item {
     Input(Input),
@@ -54,19 +52,20 @@ pub enum Item {
 impl Item {
     pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<Item>, offset: Offset) -> ContentChildren {
         let focused = items.iter().position(|item| matches!(item, Item::Input(Input::Number {..})));
-        let items = items.into_iter().enumerate().map(|(index, item)| {
-            let display = match item {
-                Item::Input(input) => return (
+        let items = items.into_iter().enumerate().map(|(index, item)| -> ContentEntry {
+            match item {
+                Item::Input(input) => (
                     1, input.build(theme, ctx.window.is_mobile, focused == Some(index), None), None,
                 ),
-                Item::Display(display) => display,
-            };
-            let weight = display.weight();
-            let theme = theme.clone();
-            let build: Box<dyn ContentBuilder> = Box::new(move |ctx: &mut Context, range: Range<usize>| {
-                display.build_range(ctx, &theme, range)
-            });
-            (weight, vec![], Some(build))
+                Item::Display(display) => {
+                    let theme = theme.clone();
+                    (display.weight(), vec![], Some(Box::new(
+                        move |ctx: &mut Context, range: Range<usize>| {
+                            display.build_range(ctx, &theme, range)
+                        },
+                    )))
+                }
+            }
         }).collect();
         ContentChildren::deferred(ctx, offset, items,
             Column::new(24.0, Offset::Center, Size::Fit, Padding::default(), None))
@@ -171,7 +170,6 @@ impl From<ListItem> for SelectorItem {
     }
 }
 
-/// Data for a selectable list. Clones refer to the same input.
 #[derive(Clone, Debug)]
 pub struct Selector {
     pub id: Uuid,
@@ -212,7 +210,6 @@ impl Selector {
         }
     }
 
-    /// Add or update a row and select it without deselecting an existing choice.
     pub fn select(id: Uuid, item: impl Into<SelectorItem>, key: impl Into<String>) -> Box<dyn Callback> {
         let event = SelectionEvent(id, SelectionChange::Select(item.into(), key.into()));
         Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(event.clone()))

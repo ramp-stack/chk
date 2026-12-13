@@ -1,8 +1,8 @@
-use futures::{stream::FuturesUnordered, StreamExt};
+use ptsd::task::Task;
 use prism::Context;
 use prism::drawable::{Drawable, LayoutTree, text::Align};
 use prism::events::{ChildEvent, DynEvent, Event};
-use ptsd::content::{ContentBuilder, ContentChildren, ContentEntry};
+use ptsd::content::{ContentChildren, ContentEntry};
 use ptsd::layout::{Column, Offset, Padding, Size};
 use ptsd::navigation::NavigationEvent;
 use ptsd::utils::ValidationFn;
@@ -95,7 +95,6 @@ impl Submission {
     }
 }
 
-/// Collects form state through events, independently of page wrappers and presentation.
 #[derive(Debug, Clone, Default)]
 pub struct FormQuery {
     values: Rc<RefCell<FormValues>>,
@@ -182,13 +181,11 @@ impl Form {
         let mut entries: Vec<ContentEntry> = page_ranges.into_iter().map(|range| {
             (1, children.by_ref().take(range.len()).collect(), None)
         }).collect();
-        entries.extend(display.into_iter().map(|display| {
-            let weight = display.weight();
+        entries.extend(display.into_iter().map(|display| -> ContentEntry {
             let theme = theme.clone();
-            let build: Box<dyn ContentBuilder> = Box::new(move |ctx: &mut Context, range: Range<usize>| {
+            (display.weight(), vec![], Some(Box::new(move |ctx: &mut Context, range: Range<usize>| {
                 display.build_range(ctx, &theme, range)
-            });
-            (weight, vec![], Some(build))
+            })))
         }));
         (ContentChildren::deferred(
             ctx, Offset::Start, entries,
@@ -197,7 +194,7 @@ impl Form {
     }
 
     pub fn build_edit(page: &PageType, ctx: &mut Context, theme: &Theme, is_root: bool) -> StackPage {
-        let PageType::Edit {title, header, header_badge, items, display, mut on_save} = page.clone() else {
+        let PageType::Edit {title, header, items, display, mut on_save} = page.clone() else {
             panic!("Expected an edit page");
         };
         let focused = items.iter().position(|item| matches!(&item.input, Input::Number {..}));
@@ -207,12 +204,11 @@ impl Form {
         let id = content.id();
         let on_primary: Box<dyn Callback> =
             Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(SubmitRequest(id)));
-        let action = header.map(|(icon, action)| (icon, action.get()));
         let (header, footer) = if is_root {
-            (Header::Home {title, action, badge: header_badge},
+            (Header::Home {title, icon: header},
              Footer::home(Some(("Save".into(), on_primary)), None))
         } else {
-            (Header::Stack {title, action, badge: header_badge},
+            (Header::Stack {title, icon: header},
              Footer::stack(Some("Save"), on_primary, None))
         };
         let event_theme = theme.clone();
@@ -320,8 +316,8 @@ impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for FormValidation {
     fn change(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
         Box::pin(async move {
             let mut waits = self.0.iter_mut().map(|(_, validation)| validation.change())
-                .collect::<FuturesUnordered<_>>();
-            while let Some(changed) = waits.next().await {
+                .collect::<Vec<_>>();
+            while let Some(changed) = Task::select(&mut waits).await {
                 if changed.is_some() {return changed;}
             }
             None

@@ -5,23 +5,25 @@
 Each app chooses a type implementing `chk::DesignSystem`:
 
 ```rust
+use pelican_chk::chk;
+
 impl chk::App for MyApp {
-    type DesignSystem = chk::PelicanUi;
+    type DesignSystem = pelican_chk::PelicanUi;
     type Invitation = MyInvitation;
     // name, new, roots, and the app's other configuration...
 }
 ```
 
-The optional feature makes the bundled Pelican adapter available:
+The Pelican adapter is a separate sibling project:
 
 ```toml
-chk = { version = "2.0.0", features = ["pelican_ui"] }
+pelican-chk = {path = "../pelican-chk"}
 ```
 
-For an external design system, omit that feature and choose the external type:
+For another design system, choose its external bridge type:
 
 ```toml
-chk = { version = "2.0.0", default-features = false }
+chk = "2.0.0"
 my_design_system = "1.0"
 ```
 
@@ -40,11 +42,11 @@ adapter. Explicit theme creation uses `ChkTheme::build::<MyDesignSystem>(assets)
 
 `DesignSystem` maps prepared descriptions to native constructors. For example,
 its `list_item` method reads CHK's public `ListItem` fields and constructs the
-native row. The Pelican mappings live in `src/pelican_ui.rs`. Controls implement
+native row. The Pelican mappings live in `pelican-chk/src/lib.rs`. Controls implement
 `InputControl::state` and the page/avatar/camera/playback surface traits.
-`Control::boxed` preserves their state interface inside a drawable tree.
+`Control` keeps field state and validation; the bridge wraps it in the drawable tree.
 
-`src/pelican_ui.rs` is the complete Pelican adapter template: widget construction,
+`pelican-chk/src/lib.rs` is the complete Pelican adapter template: widget construction,
 callback translation, and control/surface implementations all live there. Other adapters can copy
 its structure and supply their own widgets. Adapters in other crates use `chk::`
 for CHK types and wrap foreign widgets in owned newtypes to implement CHK's traits
@@ -58,8 +60,11 @@ adapter preserves compatible input controls, including their drafts, attachments
 Changing to an alert or removing the footer replaces that control. Pages with creation callbacks
 rebuild their lifecycle and tasks together; ordinary content refreshes keep page-owned work alive.
 Typing panels receive a watched value from CHK and update without rebuilding the conversation.
-Outside that file, Pelican implementation references appear only in the optional
-dependency/feature and module/export declarations.
+CHK contains no Pelican dependency, feature, or implementation. Its `Controller`
+interface owns state, event decisions and asynchronous work without implementing
+`Drawable` or `Component`. Bridges supply rendering, layout, clipping and runtime
+wrappers through the design-system interface. `pelican-chk/src/rendering.rs` is
+the reference renderer. App startup uses `pelican_chk::Application<MyApp>`.
 
 CHK owns page assembly, labels, validation, filtering, navigation, submission,
 read receipts, typing, and media lifecycles. Page composition stays alongside
@@ -72,14 +77,14 @@ use Rust's required visibility syntax. Inline one-use glue instead of adding pri
 helpers. Use concrete type names instead of `Self::` calls, except associated types.
 Constructors initialize their own types directly without chaining constructors of the same type.
 Supply initial configuration through direct arguments or the initial struct literal; setters
-are for runtime changes. Do not add tests to CHK.
+are for runtime changes. Do not add tests or Rust doc comments to CHK.
 Follow Ramp's `STYLE_GUIDE.md`.
 Always update Orange alongside CHK changes, including affected API callers and configuration,
 so Orange stays current. Preserve its existing capabilities when migrating callers.
-CHK uses standard futures and the existing runtime for asynchronous work. Shared completion
-results and dynamic concurrent waits use the existing `futures` library instead of custom
-waker machinery. CHK does not enable the library's executor feature. There is no
-`async_channel` dependency.
+CHK uses standard-library futures and the existing runtime for asynchronous work. PTSD’s
+`Task` owns shared completion results and concurrent waits; `Value::shared` supplies local
+state notifications. CHK has no direct `futures` or `async_channel` dependency and does not
+use Tokio notification or watch channels. Scheduling stays in the shared library.
 
 ## App integration and initial values
 
@@ -240,10 +245,10 @@ Standard screens are associated functions on `Root`, `Page`, `PageType`, and `Fo
 their navigation directly, including the user's avatar on the Profile tab.
 `Root`, `RootInfo`, `RootIcon`, and `ProfileMode` live together in `root.rs` and are
 re-exported at the crate root.
-`Header::Home`, `Header::Stack`, and `Header::Leading` accept a live `badge: Value<bool>`
-for their action icon; the standard constructors default to false. Edit pages forward
-their `header_badge` through the same design-system interface. Badge updates are
-independent of form rebuilding and preserve unsaved edits.
+`Header::Home`, `Header::Stack`, and `Header::Leading` accept an optional `HeaderIcon`
+containing its icon symbol, action, and live `badge: Value<bool>`. Edit pages use the
+same icon configuration; neither pages nor headers have a separate badge field.
+Badge updates are independent of form rebuilding and preserve unsaved edits.
 Root constructors accept `false`, `true`, or `Value::watch(source, listen, value)`;
 the watcher returns whether anything needs attention. Numeric displays use the same
 watching mechanism through `Number = Value<f64>`.
@@ -599,13 +604,13 @@ keeps it selected. Create a fresh `Selector` for each independent input.
 ## Application events
 
 `App::build` constructs the interface without retaining the application in an event callback.
-Handle application events with `#[on_event] impl OnEvent<E>` on the component that owns the
-behavior. Pages handle local actions. App-wide call, file and media runtime integration
+Handle page-local actions with page lifecycle callbacks. Controllers handle their own
+events through `Controller::dispatch`; the bridge forwards remaining events to widgets. App-wide call, file and media runtime integration
 will be designed separately; CHK has no generic app wrapper hook.
 
 ## Refreshing pages
 
-`Page::watching` subscribes to Air changes through Prism's `OnChange`. `ContractWatch::new`
+`Page::watching` subscribes to AIR changes through its controller’s asynchronous listener. `ContractWatch::new`
 watches one instance; `ListWatch::default` watches both new instances and changes to existing
 members. Tuples combine sources, for example a chat room and the block list.
 

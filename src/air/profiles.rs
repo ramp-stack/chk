@@ -7,10 +7,10 @@ use uuid::Uuid;
 use serde::{Deserialize, Serialize};
 
 use crate::closure::FormSubmit;
-use crate::design_system::{AvatarContent, AvatarIconStyle, Header, Icons, ProfileView, Theme};
+use crate::design_system::{AvatarContent, AvatarIconStyle, Header, HeaderIcon, Icons, ProfileView, Theme};
 use crate::form::{FormItem, FormValues, State};
 use crate::items::{Action, Display, Input, Item, ListItem, Selector};
-use crate::{Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Value, Page, PageType};
+use crate::{Bumper, ContactInvitations, Flow, FormComplete, FormValidState, Page, PageType};
 
 mod public;
 pub use public::{PublicProfile, PublicProfileAction};
@@ -169,7 +169,6 @@ impl Profile {
             })
     }
 
-    /// Resolve public presentation without overwriting private contact notes or edits.
     pub fn visible(&self, ctx: &mut Context) -> Profile {
         let mut profile = self.clone();
         if let Some(name) = self.name && let Some(public) = PublicProfile::from_name(ctx, name) {
@@ -202,7 +201,7 @@ impl Profile {
     }
 
     pub fn profile_view(
-        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, profile: Instance<Profile>,
+        invitations: &ContactInvitations, ctx: &mut Context, profile: Instance<Profile>,
         actions: Option<Vec<Display>>, contact: Option<Vec<Display>>, extra: Vec<Display>,
         features: Vec<ProfileFeature>,
     ) -> PageType {
@@ -210,24 +209,25 @@ impl Profile {
         let title = profile.pending().visible(ctx).username;
         let is_me = name == ctx.air.me();
         let items = Display::profile(
-            invitations, ctx, theme, profile.clone(), actions, contact, extra, features.clone(),
+            invitations, ctx, profile.clone(), actions, contact, extra, features.clone(),
         ).into_iter().map(Item::Display).collect();
         let header = (is_me || PublicProfile::find(&ctx.air, name).is_none()).then(|| {
             let invitations = invitations.clone();
-            (Icons::Edit, Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
-                let mut profile = profile.clone();
-                let page = if PublicProfile::from_name(ctx, name).is_some() {
-                    Page::profile(&invitations, ctx, &mut profile, features.clone())
-                } else {
-                    Page::from(Profile::editing(is_me, profile, ctx.window.is_mobile, None, None, false.into()))
-                };
-                Flow::new(vec![page])
-            }))
+            HeaderIcon {
+                icon: Icons::Edit, badge: false.into(),
+                action: Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
+                    let mut profile = profile.clone();
+                    let page = if PublicProfile::from_name(ctx, name).is_some() {
+                        Page::profile(&invitations, ctx, &mut profile, features.clone())
+                    } else {
+                        Page::from(Profile::editing(is_me, profile, ctx.window.is_mobile, None, None))
+                    };
+                    Flow::new(vec![page])
+                }),
+            }
         });
         PageType::Content {
-            header: Header::stack(
-                &title, header.map(|(icon, action)| (icon, action.get())),
-            ),
+            header: Header::stack(&title, header),
             items, bumper: Bumper::None, offset: Offset::Start,
             lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
         }
@@ -235,7 +235,7 @@ impl Profile {
 
     pub fn editing(
         is_me: bool, profile: Instance<Profile>, is_mobile: bool, display: Option<Vec<Display>>,
-        header: Option<(Icons, Action)>, header_badge: Value<bool>,
+        header: Option<HeaderIcon>,
     ) -> PageType {
         let p = (*profile.pending()).clone();
         let mut saved = p.clone();
@@ -282,7 +282,7 @@ impl Profile {
 
         PageType::Edit {
             title: if is_me {"My profile"} else {"Edit profile"}.into(),
-            header, header_badge,
+            header,
             items: vec![avatar, username, FormItem::text_with_preset(
                 "About me", &p.notes, None, None,
                 |_: &mut Context, _: String| FormValidState::Valid,

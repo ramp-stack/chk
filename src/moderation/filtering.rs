@@ -3,7 +3,6 @@ use image::RgbaImage;
 use prism::air::Id;
 use prism::hardware::{Data, Image, Media, Model, ModelLoader};
 use tract_onnx::prelude::*;
-use futures::{FutureExt, future::{BoxFuture, Shared}};
 
 use std::{
     collections::{HashMap, HashSet}, fmt, io::Cursor, sync::{Arc, Mutex},
@@ -13,10 +12,8 @@ use std::{
 use crate::design_system::{MediaProgress, MediaProgressWeak, Task};
 use crate::messages::{MessageContent, Photo, Sticker, VideoClip};
 
-type PendingMediaCheck = Shared<BoxFuture<'static, Result<bool, String>>>;
+type PendingMediaCheck = Task<Result<bool, String>>;
 
-/// Reusable local media checks. Nothing is uploaded to a classifier.
-/// Image models detect sexual imagery and graphic gore, not every kind of harm.
 #[derive(Clone)]
 pub struct LocalFilter {
     cache_namespace: Arc<str>,
@@ -35,8 +32,6 @@ impl fmt::Debug for LocalFilter {
 }
 
 impl LocalFilter {
-    /// Use a stable application namespace so saved verdicts survive app updates.
-    /// Only media fingerprints and verdicts are stored; media stays on-device.
     pub fn new(hardware: &prism::hardware::Hardware, cache_namespace: impl Into<String>) -> Self {
         let filter = Self {
             cache_namespace: Arc::from(cache_namespace.into()),
@@ -214,7 +209,19 @@ impl MediaModels {
     pub fn check_pixels(&self, pixels: &RgbaImage, budget: &mut ScanBudget) -> Result<bool, String> {
         MediaModels::dimensions(pixels.width(), pixels.height())?;
         budget.frame()?;
-        let resized = image::imageops::resize(pixels, 224, 224, image::imageops::FilterType::Triangle);
+        let scale = 224.0 / f64::from(pixels.width().max(pixels.height()));
+        let scaled = image::imageops::resize(
+            pixels, (f64::from(pixels.width()) * scale).round().max(1.0) as u32,
+            (f64::from(pixels.height()) * scale).round().max(1.0) as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        // Preserve the complete image's proportions; stretching portrait frames
+        // into a square can turn ordinary close-ups into false sensitive flags.
+        let mut resized = RgbaImage::from_pixel(224, 224, image::Rgba([127, 127, 127, 255]));
+        image::imageops::replace(
+            &mut resized, &scaled, i64::from((224 - scaled.width()) / 2),
+            i64::from((224 - scaled.height()) / 2),
+        );
         // Identical model inputs share one verdict within an animation, even
         // when the source repeats a frame. Every distinct frame is still checked.
         if !budget.seen.insert(Id::hash(resized.as_raw())) {return Ok(false);}
@@ -406,17 +413,16 @@ impl ScanMedia {
             let mut pending = filter.pending.lock().map_err(|_| LocalFilter::interrupted())?;
             pending.entry(key.clone()).or_insert_with(|| {
                 let filter = filter.clone();
-                let mut task = Task::spawn(move || {
+                Task::spawn(move || {
                     let result = self.check(&filter, progress.as_ref());
                     if let Some(progress) = progress {
                         match &result {Ok(flagged) => progress.finish(*flagged), Err(_) => progress.fail()}
                     }
                     result
-                });
-                async move {task.next().await.ok_or_else(LocalFilter::interrupted)?}.boxed().shared()
+                })
             }).clone()
         };
-        let result = shared.clone().await;
+        let result = shared.clone().await.unwrap_or_else(|| Err(LocalFilter::interrupted()));
         // A joined worker may belong to a just-failed earlier attempt. Resolve
         // this observer too instead of leaving its preview pending forever.
         if let Some(progress) = observing {
@@ -428,7 +434,7 @@ impl ScanMedia {
         }
         // Errors are retryable; never persist an incomplete scan as clear.
         let mut pending = filter.pending.lock().map_err(|_| LocalFilter::interrupted())?;
-        if pending.get(&key).is_some_and(|check| Shared::ptr_eq(check, &shared)) {
+        if pending.get(&key).is_some_and(|check| check.same(&shared)) {
             pending.remove(&key);
         }
         result
@@ -442,7 +448,7 @@ impl ScanMedia {
             // completed checks. Model changes invalidate results automatically.
             *revision.get_or_insert_with(|| Id::hash(&(
                 Models::fingerprints(),
-                "rgb224-triangle-alpha-black-white-media-decoder-sexual-0.60-suggestive-0.85-gore-0.65-v3",
+                "rgb224-fit-gray127-triangle-alpha-black-white-media-decoder-sexual-0.60-suggestive-0.85-gore-0.65-v4",
             )))
         };
         Ok(format!("{}.{revision}.{}", filter.cache_namespace, self.cache_id()))

@@ -1,4 +1,4 @@
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use ptsd::task::Task;
 use prism::Context;
 use prism::air::{Contract, Id, Instance, Instances};
 
@@ -24,7 +24,7 @@ pub trait Watcher: Debug + Clone + 'static {
         // Prime deferred subscriptions before the final snapshot and retain them while hidden.
         let mut pending = Box::pin(async move {(watcher.next().await, watcher)});
         let pending: WatchUpdate<Self> =
-            match pending.as_mut().now_or_never() {
+            match Task::try_poll(pending.as_mut()) {
                 Some(update) => Box::pin(ready(update)), None => pending,
             };
         (self.get(ctx), pending)
@@ -39,8 +39,8 @@ impl<W: Watcher> Watcher for Vec<W> {
     type Output = Vec<W::Output>;
     async fn next(&mut self) -> Option<()> {
         let mut waits = self.iter_mut().map(|watcher| Box::pin(watcher.next()))
-            .collect::<FuturesUnordered<_>>();
-        while let Some(update) = waits.next().await {
+            .collect::<Vec<_>>();
+        while let Some(update) = Task::select(&mut waits).await {
             if update.is_some() {return update;}
         }
         None
@@ -69,11 +69,11 @@ impl<C: Contract> Watcher for ListWatch<C> {
     async fn next(&mut self) -> Option<()> {
         let instances = self.instances.as_mut()?;
         let added = {
-            let waits: FuturesUnordered<ContractUpdate<'_, C>> = self.current.get_mut().values_mut()
+            let mut waits: Vec<ContractUpdate<'_, C>> = self.current.get_mut().values_mut()
                 .map(|instance| Box::pin(async move {instance.next_snapshot().await; None})
                     as ContractUpdate<'_, C>).collect();
             waits.push(Box::pin(async move {Some(instances.next().await)}));
-            waits.into_future().await.0.unwrap()
+            Task::select(&mut waits).await.unwrap()
         };
         if let Some(instance) = added {self.current.get_mut().entry(instance.id()).or_insert(instance);}
         Some(())
@@ -98,8 +98,8 @@ macro_rules! impl_watcher_for_tuple {
                 let waits: Vec<Pin<Box<dyn Future<Output = Option<()>> + '_>>> = vec![
                     $(Box::pin($value.next()),)+
                 ];
-                let mut waits: FuturesUnordered<_> = waits.into_iter().collect();
-                while let Some(update) = waits.next().await {
+                let mut waits = waits;
+                while let Some(update) = Task::select(&mut waits).await {
                     if update.is_some() {return update;}
                 }
                 None
@@ -130,7 +130,6 @@ impl<C: Contract> ListWatch<C> {
         ListWatch {instances: Some(instances), current}
     }
 
-    /// Refresh membership and establish the baseline for subsequent changes.
     pub fn snapshot(&self) -> Vec<Instance<C>> {
         let Some(instances) = &self.instances else {return vec![];};
         let instances = instances.list();

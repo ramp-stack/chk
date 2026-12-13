@@ -6,8 +6,8 @@ use ptsd::navigation::{AppPage, NavigationEvent};
 
 use crate::closure::{FormSubmit, NavFn};
 use crate::design_system::{
-    AvatarIconStyle, Callback, Content, Footer, Header, Icons, PageLifecycle,
-    Value, QrCodeFound, Theme,
+    AvatarIconStyle, Callback, Content, Footer, Header, HeaderIcon, Icons, PageLifecycle,
+    QrCodeFound, Theme,
 };
 use crate::form::{Form, FormItem};
 use crate::items::{Action, Display, Input, Item};
@@ -80,8 +80,7 @@ impl Bumper {
 pub enum PageType {
     Edit {
         title: String,
-        header: Option<(Icons, Action)>,
-        header_badge: Value<bool>,
+        header: Option<HeaderIcon>,
         items: Vec<FormItem>,
         display: Vec<Display>,
         on_save: Box<dyn FormSubmit>,
@@ -125,7 +124,7 @@ impl PageType {
     }
 
     pub fn root(
-        title: &str, input: Vec<Input>, display: Vec<Display>, header: Option<(Icons, Action)>,
+        title: &str, input: Vec<Input>, display: Vec<Display>, header: Option<HeaderIcon>,
         bumper_a: Option<(String, Action)>, bumper_b: Option<(String, Action)>,
     ) -> Self {
         let items = input.into_iter().map(Item::Input)
@@ -140,7 +139,7 @@ impl PageType {
             (ActionItem::format_label(&label), action.get())
         };
         PageType::Content {
-            header: Header::home(title, header.map(|(icon, action)| (icon, action.get()))),
+            header: Header::home(title, header),
             items, bumper: if bumper_a.is_some() || bumper_b.is_some() {
                 Bumper::Footer(Footer::home(bumper_a.map(action), bumper_b.map(action)))
             } else {Bumper::None}, offset, lifecycle: None,
@@ -148,17 +147,17 @@ impl PageType {
         }
     }
 
-    pub fn content(title: &str, items: Vec<Item>, header: Option<(Icons, Action)>, bumper: Bumper, offset: Offset) -> Self {
+    pub fn content(title: &str, items: Vec<Item>, header: Option<HeaderIcon>, bumper: Bumper, offset: Offset) -> Self {
         PageType::Content {
-            header: Header::stack(title, header.map(|(icon, action)| (icon, action.get()))),
+            header: Header::stack(title, header),
             items, bumper, offset, lifecycle: None,
             identity: None, reveal_child: None, edge_to_edge: false,
         }
     }
 
-    pub fn display(title: &str, items: Vec<Display>, header: Option<(Icons, Action)>, bumper: Bumper, offset: Offset) -> Self {
+    pub fn display(title: &str, items: Vec<Display>, header: Option<HeaderIcon>, bumper: Bumper, offset: Offset) -> Self {
         PageType::Content {
-            header: Header::stack(title, header.map(|(icon, action)| (icon, action.get()))),
+            header: Header::stack(title, header),
             items: items.into_iter().map(Item::Display).collect(), bumper, offset,
             lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
         }
@@ -186,16 +185,16 @@ impl PageType {
         PageType::Form {items, first: 0, on_submit}
     }
 
-    pub fn edit(title: &str, header: Option<(Icons, Action)>, items: Vec<FormItem>, display: Vec<Display>, on_save: Box<dyn FormSubmit>) -> Self {
+    pub fn edit(title: &str, header: Option<HeaderIcon>, items: Vec<FormItem>, display: Vec<Display>, on_save: Box<dyn FormSubmit>) -> Self {
         PageType::Edit {
             title: title.to_string(),
-            header, header_badge: false.into(), items, display, on_save,
+            header, items, display, on_save,
         }
     }
 
-    pub fn edge_to_edge(title: &str, items: Vec<Item>, action: Option<(Icons, Action)>) -> Self {
+    pub fn edge_to_edge(title: &str, items: Vec<Item>, action: Option<HeaderIcon>) -> Self {
         PageType::Content {
-            header: Header::stack(title, action.map(|(icon, action)| (icon, action.get()))),
+            header: Header::stack(title, action),
             items, offset: Offset::Start, bumper: Bumper::None, lifecycle: None,
             identity: None, reveal_child: None, edge_to_edge: true,
         }
@@ -210,25 +209,24 @@ impl PageType {
         }
     }
 
-    pub fn photo(photo: Photo, header: Option<(Icons, Action)>) -> Self {
+    pub fn photo(photo: Photo, header: Option<HeaderIcon>) -> Self {
         PageType::Content {
-            header: Header::stack("Photo", header.map(|(icon, action)| (icon, action.get()))),
+            header: Header::stack("Photo", header),
             items: vec![Item::Display(Display::photo(photo))], offset: Offset::Start,
             bumper: Bumper::None, lifecycle: None,
             identity: None, reveal_child: None, edge_to_edge: true,
         }
     }
 
-    pub fn video(video: Video, header: Option<(Icons, Action)>) -> Self {
+    pub fn video(video: Video, header: Option<HeaderIcon>) -> Self {
         PageType::Content {
-            header: Header::stack("Video", header.map(|(icon, action)| (icon, action.get()))),
+            header: Header::stack("Video", header),
             items: vec![Item::Display(Display::video(video))], offset: Offset::Start,
             bumper: Bumper::None, lifecycle: None,
             identity: None, reveal_child: None, edge_to_edge: true,
         }
     }
 
-    /// Reuse CHK's video page with an application-prepared playback timeline.
     pub fn playback(title: &str, player: prism::hardware::Player, size: (u32, u32)) -> Self {
         PageType::Content {
             header: Header::stack(title, None),
@@ -273,7 +271,7 @@ impl PageType {
     }
 
     pub fn chat_info(
-        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
+        invitations: &ContactInvitations, ctx: &mut Context,
         room: Instance<ChatRoom>, features: Vec<ProfileFeature>,
     ) -> PageType {
         if let Some(request) = crate::messages::MessageRequest::page(ctx, &room) {return request;}
@@ -290,15 +288,16 @@ impl PageType {
         drop(view);
         if is_group {
             let active = room.pending().members.contains(&ctx.air.me());
-            let items = Display::group_info(invitations, ctx, theme, room.clone(), features).into_iter()
+            let items = Display::group_info(invitations, ctx, room.clone(), features).into_iter()
                 .map(Item::Display).collect();
-            let header = active.then(|| (Icons::Edit, Action::deferred_flow(
-                move |_: &mut Context, _: &Theme| {
+            let header = active.then(|| HeaderIcon {
+                icon: Icons::Edit, badge: false.into(),
+                action: Action::deferred_flow(move |_: &mut Context, _: &Theme| {
                     Flow::new(vec![Page::Static(Box::new(PageType::edit_group(room.clone())))])
-                },
-            )));
+                }),
+            });
             return PageType::Content {
-                header: Header::stack("Group info", header.map(|(icon, action)| (icon, action.get()))),
+                header: Header::stack("Group info", header),
                 items, bumper: Bumper::None, offset: Offset::Start,
                 lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
             };
@@ -319,13 +318,13 @@ impl PageType {
                 lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
             };
         }
-        Profile::profile_view(invitations, ctx, theme, profile, None, None, vec![], features)
+        Profile::profile_view(invitations, ctx, profile, None, None, vec![], features)
     }
 
     pub fn edit_group(room: Instance<ChatRoom>) -> PageType {
         let saved = room.pending().group_details();
         PageType::Edit {
-            title: "Edit group".into(), header: None, header_badge: false.into(),
+            title: "Edit group".into(), header: None,
             items: vec![FormItem::new("Group photo", Input::avatar_picker(
                 saved.photo, Some((Icons::Edit, AvatarIconStyle::Secondary)),
             ), Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true)), FormItem::text_with_preset(
@@ -342,7 +341,7 @@ impl PageType {
 
     pub fn build(&self, ctx: &mut Context, theme: &Theme, next: Option<NavFn>, flow_len: usize) -> Box<dyn AppPage> {
         match self {
-            PageType::Content { .. } => Box::new(self.build_content(ctx, theme, false, next, flow_len)),
+            PageType::Content { .. } => theme.page_controller(Box::new(self.build_content(ctx, theme, false, next, flow_len))),
             PageType::Form {items, first, on_submit} => {
                 let content = if let [field] = items.as_slice() {
                     Content::new(Offset::Start,
@@ -354,12 +353,12 @@ impl PageType {
                     Content::with_children(Offset::Start, children, validation,
                         items.iter().position(|item| matches!(&item.input, Input::Number {..})))
                 };
-                Box::new(Form::build_form(
+                theme.page_controller(Box::new(Form::build_form(
                     ctx, theme, items.first().map(|item| item.title.as_str()).unwrap_or_default(),
                     content, next, on_submit.clone(),
-                ))
+                )))
             }
-            PageType::Edit { .. } => Box::new(Form::build_edit(self, ctx, theme, false)),
+            PageType::Edit { .. } => theme.page_controller(Box::new(Form::build_edit(self, ctx, theme, false))),
         }
     }
 
@@ -382,8 +381,8 @@ impl PageType {
 
     pub fn build_root(&self, ctx: &mut Context, theme: &Theme) -> Box<dyn AppPage> {
         match self {
-            PageType::Content { .. } => Box::new(self.build_content(ctx, theme, true, None, 1)),
-            PageType::Edit { .. } => Box::new(Form::build_edit(self, ctx, theme, true)),
+            PageType::Content { .. } => theme.page_controller(Box::new(self.build_content(ctx, theme, true, None, 1))),
+            PageType::Edit { .. } => theme.page_controller(Box::new(Form::build_edit(self, ctx, theme, true))),
             PageType::Form { .. } => {
                 panic!("Not an accepted root type");
             }

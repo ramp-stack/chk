@@ -1,6 +1,5 @@
-use prism::drawable::{Component, Drawable, LayoutTree};
-use prism::events::{DynEvent, OnChange, OnEvent, on_change, on_event};
-use ptsd::layout::Stack;
+use prism::drawable::{Drawable, LayoutTree};
+use prism::events::{DynEvent};
 use ptsd::navigation::{
     Flow as NavigationFlow, FlowContainer, NavigationChanged, NavigationEvent,
 };
@@ -82,74 +81,88 @@ impl Flow {
         let flow = self.build_as_flow(ctx, theme);
 
         Box::new(move |ctx: &mut Context, _: &Theme| {
-            ctx.emit(NavigationEvent::push(flow.clone()));
+            ctx.emit(NavigationEvent::Push(Some(flow.clone()), vec![]));
         })
     }
 
     pub fn show(&mut self, ctx: &mut Context, theme: &Theme) {
         let flow = self.build_as_flow(ctx, theme);
-        ctx.emit(NavigationEvent::push(flow));
+        ctx.emit(NavigationEvent::Push(Some(flow), vec![]));
     }
 
-    pub fn build_as_flow(&mut self, ctx: &mut Context, theme: &Theme) -> FlowWrapper {
+    pub fn build_as_flow(&mut self, ctx: &mut Context, theme: &Theme) -> Box<dyn FlowContainer> {
         let length = self.0.len();
         let next = NavFn(Rc::new(RefCell::new(|ctx: &mut Context, _: &Theme| {
             ctx.emit(NavigationEvent::Next);
         })));
-        FlowWrapper::new(NavigationFlow::new(self.0.iter().enumerate().map(|(index, page)| {
+        theme.flow_controller(Box::new(FlowWrapper::new(NavigationFlow::new(self.0.iter().enumerate().map(|(index, page)| {
             page.build(ctx, theme, (index + 1 < length).then(|| next.clone()), length)
-        }).collect()))
+        }).collect()))))
     }
 }
 
-#[derive(Debug, Component, Clone)]
-pub struct FlowWrapper(Stack, NavigationFlow, #[skip] bool);
+#[derive(Debug, Clone)]
+pub struct FlowWrapper(NavigationFlow, bool);
 impl FlowWrapper {
-    pub fn new(flow: NavigationFlow) -> Self {FlowWrapper(Stack::default(), flow, true)}
+    pub fn new(flow: NavigationFlow) -> Self {FlowWrapper(flow, true)}
 
     pub fn refresh(&mut self, ctx: &mut Context) {
         let query = FormQuery::default();
-        for page in self.1.stored.iter_mut().take(self.1.index).chain(self.1.current.iter_mut()) {
+        for page in self.0.stored.iter_mut().take(self.0.index).chain(self.0.current.iter_mut()) {
             page.event(ctx, &LayoutTree::default(), Box::new(query.clone()));
         }
-        if let Some(current) = &mut self.1.current {
+        if let Some(current) = &mut self.0.current {
             current.event(ctx, &LayoutTree::default(), Box::new(query.values()));
         }
     }
-}
 
-#[on_change(async {if !self.2 {std::future::pending::<()>().await;}})]
-impl OnChange<()> for FlowWrapper {
-    fn on_change(&mut self, ctx: &mut Context, _: ()) {
-        self.2 = false;
+    pub fn activate(&mut self, ctx: &mut Context, _: ()) {
+        self.1 = false;
         self.refresh(ctx);
     }
-}
 
-#[on_event]
-impl OnEvent<FormEvent> for FlowWrapper {
-    fn on(&mut self, ctx: &mut Context, event: FormEvent) -> Vec<Box<dyn DynEvent>> {
+    pub fn on_form_event(&mut self, ctx: &mut Context, event: FormEvent) -> Vec<Box<dyn DynEvent>> {
         if matches!(event, FormEvent::Changed(_)) {self.refresh(ctx);}
         prism::events![event]
     }
-}
 
-#[on_event]
-impl OnEvent<NavigationChanged> for FlowWrapper {
-    fn on(&mut self, ctx: &mut Context, event: NavigationChanged) -> Vec<Box<dyn DynEvent>> {
+    pub fn on_navigation_changed(&mut self, ctx: &mut Context, event: NavigationChanged) -> Vec<Box<dyn DynEvent>> {
+        self.refresh(ctx);
+        prism::events![event]
+    }
+
+    pub fn on_page_changed(&mut self, ctx: &mut Context, event: PageChanged) -> Vec<Box<dyn DynEvent>> {
         self.refresh(ctx);
         prism::events![event]
     }
 }
 
-#[on_event]
-impl OnEvent<PageChanged> for FlowWrapper {
-    fn on(&mut self, ctx: &mut Context, event: PageChanged) -> Vec<Box<dyn DynEvent>> {
-        self.refresh(ctx);
-        prism::events![event]
+impl crate::Controller for FlowWrapper {
+    fn view(&self) -> &dyn prism::drawable::Drawable {&self.0}
+    fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {&mut self.0}
+    fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
+        if let Some(value) = event.downcast_ref::<FormEvent>() {return self.on_form_event(ctx, value.clone());}
+        if let Some(value) = event.downcast_ref::<NavigationChanged>() {return self.on_navigation_changed(ctx, value.clone());}
+        if let Some(value) = event.downcast_ref::<PageChanged>() {return self.on_page_changed(ctx, value.clone());}
+        vec![event]
     }
-}
-
-impl FlowContainer for FlowWrapper {
-    fn flow(&mut self) -> &mut NavigationFlow {&mut self.1}
+    fn navigation(&mut self) -> Option<&mut NavigationFlow> {Some(&mut self.0)}
+    fn changed(&mut self) -> prism::events::ListenFuture<'_, dyn crate::Controller> {
+        let mut waits: Vec<prism::events::ListenFuture<'_, dyn crate::Controller>> = vec![];
+        let source = &mut self.1;
+        waits.push(Box::pin(async move {
+            let update = (async {if !*source {std::future::pending::<()>().await;}}).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                target.downcast_mut::<FlowWrapper>().unwrap().activate(ctx, update);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        let view = &mut self.0;
+        waits.push(Box::pin(async move {
+            let callback = prism::drawable::Drawable::changed(view).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                callback(target.view_mut().as_any_mut(), ctx);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        Box::pin(prism::events::ChangeHandler::select(waits))
+    }
 }

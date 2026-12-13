@@ -13,7 +13,6 @@ pub enum TypingAction {
     Activity {active: bool, at: u64},
 }
 
-/// Activity only, never draft text. Separate from chat history and notifications.
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub struct TypingState {
     pub room: Id,

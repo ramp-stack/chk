@@ -1,8 +1,8 @@
 use prism::air::{Id, Instance};
 use prism::Context;
-use prism::drawable::{Component, Drawable};
+use prism::drawable::Drawable;
 use prism::events::{DynEvent, ListenCallback};
-use ptsd::layout::{Stack, Offset};
+use ptsd::layout::Offset;
 use ptsd::navigation::AppPage;
 
 use std::{
@@ -29,6 +29,9 @@ mod media;
 pub use media::*;
 mod video;
 pub use video::*;
+
+#[derive(Clone, Copy, Debug)]
+pub enum ChatInfo {Show, Hide}
 
 pub trait PageBuilder: Debug + dyn_clone::DynClone {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>>;
@@ -73,7 +76,7 @@ impl Page {
                 page.watch(ctx, watcher, move |ctx, page, value| {
                     *current.borrow_mut() = Some(value.clone());
                     let query = page.content().children().first()
-                        .and_then(|input| Input::state(&**input));
+                        .and_then(|input| Input::state(ctx, &**input));
                     let results = update(ctx, &style, value, match &query {
                         Some(State::Text(query)) => query.as_str(), _ => "",
                     });
@@ -122,11 +125,11 @@ impl Page {
             true => match PublicProfile::find(&ctx.air, my_name) {
                 Some(public) => Page::Refreshing(Box::new(Watching::new(ContractWatch::new(public),
                     |_: &mut Context, _: &Theme, profile: Instance<PublicProfile>| {
-                        PublicProfile::editing(profile, vec![], None, None, None, false.into())
+                        PublicProfile::editing(profile, vec![], None, None, None)
                     }))),
                 None => Page::Refreshing(Box::new(Watching::new(ContractWatch::new(profile.clone()),
                     |ctx: &mut Context, _: &Theme, profile: Instance<Profile>| {
-                        Profile::editing(true, profile, ctx.window.is_mobile, None, None, false.into())
+                        Profile::editing(true, profile, ctx.window.is_mobile, None, None)
                     }))),
             },
             false => Page::Refreshing(Box::new(Watching::new(
@@ -134,9 +137,9 @@ impl Page {
                  ListWatch::<ChatRoom>::default(),
                  (ListWatch::<RoomNotificationState>::default(),
                   ListWatch::<ContactNotificationState>::default(), ListWatch::<PublicProfile>::default())),
-                move |ctx: &mut Context, theme: &Theme, (profile, _, _, _): (Instance<Profile>, _, _, _)| {
+                move |ctx: &mut Context, _: &Theme, (profile, _, _, _): (Instance<Profile>, _, _, _)| {
                     Profile::profile_view(
-                        &invitations, ctx, theme, profile, None, None, vec![], features.clone(),
+                        &invitations, ctx, profile, None, None, vec![], features.clone(),
                     )
                 },
             ))),
@@ -145,7 +148,7 @@ impl Page {
 
     pub fn messaging(
         ctx: &Context, invitations: &ContactInvitations, room: Instance<ChatRoom>,
-        target: Option<Id>, features: Vec<ProfileFeature>,
+        target: Option<Id>, features: Vec<ProfileFeature>, info: ChatInfo,
     ) -> Page {
         let invitations = invitations.clone();
         let receipts = MessageReceipts::default();
@@ -156,8 +159,8 @@ impl Page {
              ListWatch::<Profile>::default(),
              (receipts.clone(), ListWatch::<MessageRequest>::default(),
               ListWatch::<ChatRoom>::default(), ListWatch::<PublicProfile>::default()))),
-            move |ctx: &mut Context, theme: &Theme, (_, (room, _, _, _)): (_, (Instance<ChatRoom>, _, _, _))| {
-                ChatRoom::page(&invitations, ctx, theme, room, target, receipts.clone(), features.clone())
+            move |ctx: &mut Context, _: &Theme, (_, (room, _, _, _)): (_, (Instance<ChatRoom>, _, _, _))| {
+                ChatRoom::page(&invitations, ctx, room, target, receipts.clone(), features.clone(), info)
             },
         )))
     }
@@ -165,9 +168,9 @@ impl Page {
     pub fn build(&self, ctx: &mut Context, theme: &Theme, next_fn: Option<NavFn>, length: usize) -> Box<dyn AppPage> {
         match self {
             Page::Static(page) => page.build(ctx, theme, next_fn, length),
-            Page::Refreshing(page_builder) => Box::new(Listener::new(
+            Page::Refreshing(page_builder) => theme.page_controller(Box::new(Listener::new(
                 ctx, theme, page_builder.clone(), false, next_fn, length,
-            )),
+            ))),
         }
     }
 
@@ -175,7 +178,7 @@ impl Page {
         match self {
             Page::Static(page) => page.clone().build_root(ctx, theme),
             Page::Refreshing(page_builder) => {
-                Box::new(Listener::new(ctx, theme, page_builder.clone(), true, None, 1))
+                theme.page_controller(Box::new(Listener::new(ctx, theme, page_builder.clone(), true, None, 1)))
             }
         }
     }
@@ -189,8 +192,8 @@ impl Page {
              (ListWatch::<RoomNotificationState>::default(),
               ListWatch::<ContactNotificationState>::default(),
               ListWatch::<MessageRequest>::default(), ListWatch::<ChatRoom>::default())),
-            move |ctx: &mut Context, theme: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
-                PageType::chat_info(&invitations, ctx, theme, room, features.clone())
+            move |ctx: &mut Context, _: &Theme, (room, _, _, _): (Instance<ChatRoom>, _, _, _)| {
+                PageType::chat_info(&invitations, ctx, room, features.clone())
             },
         )))
     }
@@ -198,24 +201,19 @@ impl Page {
 
 }
 
-#[derive(Debug, Component, Clone)]
-pub struct StackPage(Stack, PageView);
+#[derive(Debug, Clone)]
+pub struct StackPage(PageView);
 
-impl AppPage for StackPage {
-    fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
-        !self.1.handle_event(ctx, event)
-    }
-}
 impl Deref for StackPage {
     type Target = PageView;
-    fn deref(&self) -> &PageView {&self.1}
+    fn deref(&self) -> &PageView {&self.0}
 }
 impl DerefMut for StackPage {
-    fn deref_mut(&mut self) -> &mut PageView {&mut self.1}
+    fn deref_mut(&mut self) -> &mut PageView {&mut self.0}
 }
 
 impl StackPage {
-    pub fn new(content: PageView) -> Self {StackPage(Stack::default(), content)}
+    pub fn new(content: PageView) -> Self {StackPage(content)}
 
     #[allow(clippy::too_many_arguments, reason = "Page setup is supplied directly at construction.")]
     pub fn content(
@@ -229,9 +227,31 @@ impl StackPage {
             .position(|item| matches!(item, Item::Input(Input::Number {..}))));
         let content = Content::with_children(offset, Item::collection(ctx, theme, items, offset),
             Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), reveal_child);
-        StackPage(Stack::default(), theme.page(
+        StackPage(theme.page(
             ctx, header, content, footer, false, identity, on_event, on_show, on_create,
             edge_to_edge,
         ))
+    }
+}
+
+impl crate::Controller for StackPage {
+    fn view(&self) -> &dyn Drawable {self.0.view()}
+    fn view_mut(&mut self) -> &mut dyn Drawable {self.0.view_mut()}
+    fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
+        self.0.dispatch(ctx, event)
+    }
+    fn changed(&mut self) -> prism::events::ListenFuture<'_, dyn crate::Controller> {
+        Box::pin(async move {
+            let callback = self.0.changed().await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                callback(&mut target.downcast_mut::<StackPage>().unwrap().0, ctx);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        })
+    }
+    fn retain(&mut self, ctx: &mut Context, old: &dyn crate::Controller) {
+        if let Some(old) = old.downcast_ref::<StackPage>() {self.0.retain(ctx, &old.0);}
+    }
+    fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
+        !self.0.handle_event(ctx, event)
     }
 }

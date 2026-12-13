@@ -6,7 +6,6 @@ use std::{collections::BTreeSet, future::pending};
 
 use super::messages::{ChatRoom, MessageRequest, MessageRequestStatus};
 
-/// Private direct-message preference, saved even before a conversation exists.
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub struct ContactNotificationState {
     pub contact: Name,
@@ -67,7 +66,6 @@ impl ContactNotificationState {
     }
 }
 
-/// Private group preferences and legacy DM preferences; never shared with other members.
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub struct RoomNotificationState {
     pub room: Id,

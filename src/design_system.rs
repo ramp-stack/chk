@@ -1,5 +1,3 @@
-//! Design-independent presentation data and constructor mappings.
-//! An application supplies its design system; CHK keeps its controllers and flows.
 pub use prism::Context;
 pub use ptsd::{colors, Color, TextSize, image};
 pub use ptsd::utils::{Assets, Timestamp, ValidationFn};
@@ -24,7 +22,7 @@ use uuid::Uuid;
 use std::{any::Any, fmt::Debug, ops::Range, rc::Rc};
 
 pub use crate::design::{PageView, AvatarView, CameraView, VideoView};
-use crate::design::{Control, PageSurface};
+use crate::design::{Control, Controller, PageSurface};
 pub use crate::Selector;
 
 pub type PageCallbacks = (
@@ -49,10 +47,7 @@ pub struct ProfileView {
 pub struct MessageView {
     pub id: Id,
     pub body: MessageContent,
-    pub obscured: bool,
-    pub checking: bool,
-    /// Play only this source's approved prefix. A completed handle may remain
-    /// attached to preserve the current playhead when `checking` becomes false.
+    pub state: MediaState,
     pub progress: Option<MediaProgress>,
     pub timestamp: Timestamp,
     pub author: ProfileView,
@@ -96,6 +91,8 @@ macro_rules! constructors {
     ($($(#[$attribute:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $result:ty;)+) => {
         pub trait DesignSystem: Debug + Any {
             fn new(config: crate::ChkTheme, assets: Assets) -> Self where Self: Sized;
+            fn controller_ref<'a>(&self, view: &'a dyn Drawable) -> Option<&'a dyn Controller>;
+            fn controller_mut<'a>(&self, view: &'a mut dyn Drawable) -> Option<&'a mut dyn Controller>;
             fn colors(&self) -> &ptsd::ColorResources;
             fn image(&self, name: &str) -> Option<prism::hardware::Image>;
             fn image_names(&self) -> Vec<String>;
@@ -120,6 +117,12 @@ macro_rules! constructors {
             pub fn downcast_ref<D: DesignSystem>(&self) -> Option<&D> {
                 (self.0.as_ref() as &dyn Any).downcast_ref()
             }
+            pub fn controller_ref<'a>(&self, view: &'a dyn Drawable) -> Option<&'a dyn Controller> {
+                self.0.controller_ref(view)
+            }
+            pub fn controller_mut<'a>(&self, view: &'a mut dyn Drawable) -> Option<&'a mut dyn Controller> {
+                self.0.controller_mut(view)
+            }
             pub fn colors(&self) -> &ptsd::ColorResources {self.0.colors()}
             pub fn fonts(&self) -> &ptsd::FontResources {self.0.fonts()}
             #[allow(clippy::too_many_arguments, reason = "Page setup is supplied directly at construction.")]
@@ -143,6 +146,10 @@ macro_rules! constructors {
 }
 
 constructors! {
+    fn controller(controller: Box<dyn Controller>) -> Box<dyn Drawable>;
+    fn page_controller(controller: Box<dyn Controller>) -> Box<dyn ptsd::navigation::AppPage>;
+    fn flow_controller(controller: Box<dyn Controller>) -> Box<dyn ptsd::navigation::FlowContainer>;
+    fn input_controller(controller: Box<dyn Controller>) -> Control;
     fn interface(ctx: &mut Context, roots: Vec<crate::RootInfo>, keyboard: Option<Box<dyn Drawable>>) -> Box<dyn Drawable>;
     fn slider_input(start: f32, label: Option<&str>, description: Option<&str>) -> Control;
     fn text_input(id: Uuid, preset: Option<&str>, label: Option<&str>, placeholder: &str) -> Control;
@@ -187,11 +194,18 @@ constructors! {
 }
 
 #[derive(Debug, Clone)]
+pub struct HeaderIcon {
+    pub icon: Icons,
+    pub action: crate::Action,
+    pub badge: Value<bool>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Header {
-    Stack {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Value<bool>},
+    Stack {title: String, icon: Option<HeaderIcon>},
     End {title: String},
-    Home {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Value<bool>},
-    Leading {title: String, action: Option<(Icons, Box<dyn Callback>)>, badge: Value<bool>},
+    Home {title: String, icon: Option<HeaderIcon>},
+    Leading {title: String, icon: Option<HeaderIcon>},
     Messaging {
         title: String, profiles: Vec<ProfileView>, avatar: Option<AvatarContent>,
         steps: usize, info: Option<Box<dyn Callback>>,
@@ -202,8 +216,8 @@ impl Header {
     pub fn for_page(mut self, is_root: bool, end: bool, steps: usize) -> Header {
         if let Header::Messaging {steps: count, ..} = &mut self {*count = steps;}
         match self {
-            Header::Stack {title, action, badge} if is_root => Header::Home {title, action, badge},
-            Header::End {title} if is_root => Header::Home {title, action: None, badge: false.into()},
+            Header::Stack {title, icon} if is_root => Header::Home {title, icon},
+            Header::End {title} if is_root => Header::Home {title, icon: None},
             Header::Stack {title, ..} if end => Header::End {title},
             header => header,
         }
@@ -216,15 +230,15 @@ impl Header {
         }
     }
 
-    pub fn stack(title: &str, action: Option<(Icons, Box<dyn Callback>)>) -> Self {
-        Header::Stack {title: title.into(), action, badge: false.into()}
+    pub fn stack(title: &str, icon: Option<HeaderIcon>) -> Self {
+        Header::Stack {title: title.into(), icon}
     }
     pub fn stack_end(title: &str) -> Self {Header::End {title: title.into()}}
-    pub fn home(title: &str, action: Option<(Icons, Box<dyn Callback>)>) -> Self {
-        Header::Home {title: title.into(), action, badge: false.into()}
+    pub fn home(title: &str, icon: Option<HeaderIcon>) -> Self {
+        Header::Home {title: title.into(), icon}
     }
-    pub fn home_leading(title: &str, action: Option<(Icons, Box<dyn Callback>)>) -> Self {
-        Header::Leading {title: title.into(), action, badge: false.into()}
+    pub fn home_leading(title: &str, icon: Option<HeaderIcon>) -> Self {
+        Header::Leading {title: title.into(), icon}
     }
     pub fn messaging(title: String, profiles: Vec<ProfileView>, avatar: Option<AvatarContent>, steps: usize, info: Option<Box<dyn Callback>>) -> Self {
         Header::Messaging {title, profiles, avatar, steps, info}

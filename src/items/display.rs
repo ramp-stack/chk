@@ -1,8 +1,8 @@
 use prism::air::{Instance, Name};
-use prism::drawable::{Drawable, Instruction, LayoutTree, Rect, text::Align};
-use prism::events::{ChangeHandler, DynEvent, ListenCallback, ListenFuture};
+use prism::drawable::{Drawable, text::Align};
+use prism::events::{ChangeHandler, ListenCallback, ListenFuture};
 use ptsd::layout::{Column, Offset};
-use ptsd::content::{ContentBuilder, ContentChildren};
+use ptsd::content::ContentChildren;
 
 use std::ops::Range;
 
@@ -114,7 +114,6 @@ impl Display {
         Display::Table { label: label.to_string(), items, actions }
     }
 
-    /// List rows inside a data item, with optional instructions and quick actions.
     pub fn data_list(label: &str, instructions: Option<&str>, items: Vec<ListItem>, actions: Option<Vec<ActionItem>>) -> Self {
         Display::DataList {
             label: label.to_string(), instructions: instructions.map(str::to_string), items,
@@ -158,7 +157,7 @@ impl Display {
     }
 
     pub fn group_info(
-        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
+        invitations: &ContactInvitations, ctx: &mut Context,
         room: Instance<ChatRoom>, features: Vec<ProfileFeature>,
     ) -> Vec<Self> {
         let data = RoomView::new(ctx, &room);
@@ -217,7 +216,7 @@ impl Display {
     }
 
     pub fn profile(
-        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, profile: Instance<Profile>,
+        invitations: &ContactInvitations, ctx: &mut Context, profile: Instance<Profile>,
         actions: Option<Vec<Display>>, contact: Option<Vec<Display>>, extra: Vec<Display>,
         features: Vec<ProfileFeature>,
     ) -> Vec<Self> {
@@ -300,11 +299,12 @@ impl Display {
             Display::Deferred {count, ..} => {
                 let display = self.clone();
                 let theme = theme.clone();
-                let build: Box<dyn ContentBuilder> = Box::new(move |ctx: &mut Context, range: Range<usize>| {
-                    display.build_range(ctx, &theme, range)
-                });
                 vec![Box::new(ContentChildren::deferred(
-                    ctx, Offset::Start, vec![(*count, vec![], Some(build))], Column::center(24.0),
+                    ctx, Offset::Start, vec![(*count, vec![], Some(Box::new(
+                        move |ctx: &mut Context, range: Range<usize>| {
+                            display.build_range(ctx, &theme, range)
+                        },
+                    )))], Column::center(24.0),
                 ))]
             }
             Display::Alert {text, action} => vec![theme.alert_view(
@@ -313,10 +313,10 @@ impl Display {
             Display::Icon { icon } => vec![theme.icon_view(*icon, 128.0)],
             Display::Image { image, width } => vec![theme.image_view(image, *width)],
             Display::Photo(photo) => vec![theme.photo_view(photo)],
-            Display::Video(video) => vec![Box::new(crate::VideoPlayback::new(ctx, theme, video.clone()))],
-            Display::Playback {player, size} => vec![Box::new(
+            Display::Video(video) => vec![theme.controller(Box::new(crate::VideoPlayback::new(ctx, theme, video.clone())))],
+            Display::Playback {player, size} => vec![theme.controller(Box::new(
                 crate::VideoPlayback::from_player(theme, player.clone(), *size),
-            )],
+            ))],
             Display::Text { text, size, style, align } if !text.is_empty() => {
                 vec![theme.text_view(text, *size, *style, *align)]
             }
@@ -378,7 +378,7 @@ impl Display {
                     message.author.name != ctx.air.me() && matches!(message.body,
                         MessageContent::Photo(_) | MessageContent::Sticker(_) | MessageContent::Gif(_) | MessageContent::Video(_))
                 }) {
-                    vec![Box::new(CoveredMessages::new(ctx, theme, messages.clone(), *group, *room))]
+                    vec![theme.controller(Box::new(CoveredMessages::new(ctx, theme, messages.clone(), *group, *room)))]
                 } else {
                     vec![theme.message_group(ctx, messages.clone(), *group, *room)]
                 }
@@ -389,8 +389,6 @@ impl Display {
     }
 }
 
-/// Rebuild only this group when local consent changes; keep the conversation,
-/// composer, and scroll position intact.
 #[derive(Clone, Debug)]
 struct CoveredMessages {
     inner: Box<dyn Drawable>,
@@ -406,9 +404,7 @@ impl CoveredMessages {
     pub fn new(ctx: &mut Context, theme: &Theme, mut messages: Vec<MessageView>, group: bool, room: bool) -> Self {
         let media = ReceivedMedia::get(ctx);
         for message in &mut messages {
-            let state = media.state(ctx, message.author.name, message.id, &message.body);
-            message.obscured = state == MediaState::Covered;
-            message.checking = state == MediaState::Checking;
+            message.state = media.state(ctx, message.author.name, message.id, &message.body);
             message.progress = media.progress(ctx, message.id, &message.body);
         }
         let clips = messages.iter().any(|message| matches!(message.body, MessageContent::Video(_)))
@@ -426,12 +422,11 @@ impl CoveredMessages {
         let _ = self.updates.get(ctx);
         for message in &mut self.messages {
             let state = self.updates.0.state(ctx, message.author.name, message.id, &message.body);
-            let (obscured, checking) = (state == MediaState::Covered, state == MediaState::Checking);
             let progress = self.updates.0.progress(ctx, message.id, &message.body);
             // A completed progressive player already owns its verified source
             // and playhead. Keep it until this group leaves the page; ReceivedMedia
             // retains only a weak reference once a view binds the source.
-            let retain_player = state == MediaState::Visible && !message.obscured
+            let retain_player = state == MediaState::Visible && message.state != MediaState::Covered
                 && message.progress.as_ref().is_some_and(|previous| {
                     progress.as_ref().is_none_or(|next| previous.same(next))
                 });
@@ -440,10 +435,8 @@ impl CoveredMessages {
                 (None, None) => true,
                 _ => retain_player,
             };
-            changed |= message.obscured != obscured
-                || (!retain_player && message.checking != checking) || !same_progress;
-            message.obscured = obscured;
-            message.checking = checking;
+            changed |= (!retain_player && message.state != state) || !same_progress;
+            message.state = state;
             if !retain_player {message.progress = progress;}
         }
         if !changed {return;}
@@ -453,23 +446,13 @@ impl CoveredMessages {
     }
 }
 
-impl Drawable for CoveredMessages {
-    fn request_width(&mut self) -> (f32, f32) {self.inner.request_width()}
-    fn request_height(&mut self, width: f32) -> (f32, f32) {self.inner.request_height(width)}
-    fn layout(&mut self, size: (f32, f32)) -> LayoutTree {self.inner.layout(size)}
-    fn viewport(&mut self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) {
-        if bound.2 > 0.0 && bound.3 > 0.0 {
-            self.updates.0.request(self.owner, self.messages.iter().map(|message| message.id));
-        }
-        self.inner.viewport(layout, offset, bound);
+impl crate::Controller for CoveredMessages {
+    fn view(&self) -> &dyn Drawable {self.inner.as_ref()}
+    fn view_mut(&mut self) -> &mut dyn Drawable {self.inner.as_mut()}
+    fn visible(&mut self, visible: bool) {
+        if visible {self.updates.0.request(self.owner, self.messages.iter().map(|message| message.id));}
     }
-    fn draw(&self, layout: &LayoutTree, offset: (f32, f32), bound: Rect) -> Vec<Instruction> {
-        self.inner.draw(layout, offset, bound)
-    }
-    fn event(&mut self, ctx: &mut Context, layout: &LayoutTree, event: Box<dyn DynEvent>) {
-        self.inner.event(ctx, layout, event);
-    }
-    fn changed(&mut self) -> ListenFuture<'_> {
+        fn changed(&mut self) -> ListenFuture<'_, dyn crate::Controller> {
         let inner: ListenFuture<'_, Self> = Box::pin(async {
             // Listen on the concrete drawable that receives the callback below.
             let callback = self.inner.as_mut().changed().await;
@@ -483,9 +466,9 @@ impl Drawable for CoveredMessages {
         });
         Box::pin(async move {
             let callback = ChangeHandler::select(vec![inner, updates]).await;
-            Box::new(move |target: &mut dyn std::any::Any, ctx: &mut Context| {
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
                 callback(target.downcast_mut::<Self>().unwrap(), ctx);
-            }) as ListenCallback
+            }) as ListenCallback<dyn crate::Controller>
         })
     }
 }

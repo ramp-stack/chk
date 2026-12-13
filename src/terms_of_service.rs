@@ -34,10 +34,10 @@ impl TermsOfService {
         Page::from(PageType::Content {
             header: Header::Home {
                 title: "Terms of Service".into(),
-                action: accounts.as_ref().map(|accounts| {
-                    (Icons::Accounts, accounts.picker_action(|_, _| false.into()).get())
+                icon: accounts.as_ref().map(|accounts| crate::HeaderIcon {
+                    icon: Icons::Accounts, action: accounts.picker_action(|_, _| false.into()),
+                    badge: false.into(),
                 }),
-                badge: false.into(),
             },
             items,
             bumper: Bumper::Footer(Footer::home(Some((

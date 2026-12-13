@@ -23,8 +23,6 @@ type SendStates = Rc<RefCell<HashMap<(Name, Id), Weak<RefCell<ApprovedSend>>>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageRequestStatus {Pending, Accepted, Declined}
 
-/// Private consent for a contact's DMs, independent of any particular room.
-/// Never share this contract or enable its notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MessageRequest {
     pub owner: Name,
@@ -124,7 +122,6 @@ impl MessageRequest {
     }
 }
 
-/// One snapshot per list build, so checking each row does not reread all history.
 pub struct MessageRequests {
     owner: Name,
     decisions: HashMap<Name, MessageRequestStatus>,
@@ -352,7 +349,9 @@ impl ChatRoom {
             }
             let room = ChatRoom::create(ctx, recipients);
             super::notifications::RoomNotificationState::apply_to(ctx, &room);
-            crate::FormComplete::Replace(Page::messaging(ctx, &invitations, room, None, features.clone()))
+            crate::FormComplete::Replace(Page::messaging(
+                ctx, &invitations, room, None, features.clone(), crate::ChatInfo::Show,
+            ))
         })
     }
 
@@ -523,8 +522,9 @@ impl ChatRoom {
     }
 
     pub fn page(
-        invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
-        room: Instance<ChatRoom>, target: Option<Id>, receipts: MessageReceipts, features: Vec<ProfileFeature>,
+        invitations: &ContactInvitations, ctx: &mut Context,
+        room: Instance<ChatRoom>, target: Option<Id>, receipts: MessageReceipts,
+        features: Vec<ProfileFeature>, info: crate::ChatInfo,
     ) -> PageType {
         // Do not create previews, readers, media checks, typing or a composer
         // until the recipient has chosen to open this conversation.
@@ -543,8 +543,10 @@ impl ChatRoom {
         let has_left = !room.pending().members.contains(&my_name);
         let reads = RoomReadState::open(ctx, room.id());
         let messages: Vec<Message> = room_data.messages(my_name).cloned().collect();
-        let received: Vec<Id> = messages.iter().filter(|message| message.author != my_name)
-            .map(|message| message.id).collect();
+        let received: Vec<Id> = messages.iter().filter(|message| {
+            message.author != my_name
+                || matches!(message.body, MessageContent::System(SystemMessage::Announcement {..}))
+        }).map(|message| message.id).collect();
 
         let mut profiles = room_data.members.clone().into_iter()
             .map(|name| Profile::from_name(ctx, name))
@@ -565,14 +567,16 @@ impl ChatRoom {
         let display_profiles = profiles.iter_mut()
             .map(|profile| profile.pending().visible(ctx).to_view()).collect();
 
-        let info_room = room.clone();
-        let info_invitations = invitations.clone();
-        let info_features = features.clone();
-        let info = Some(Box::new(move |ctx: &mut Context, theme: &Theme| {
-            Flow::new(vec![Page::chat_info(
-                &info_invitations, info_room.clone(), info_features.clone(),
-            )]).show(ctx, theme);
-        }) as Box<dyn Callback>);
+        let info = matches!(info, crate::ChatInfo::Show).then(|| {
+            let room = room.clone();
+            let invitations = invitations.clone();
+            let features = features.clone();
+            Box::new(move |ctx: &mut Context, theme: &Theme| {
+                Flow::new(vec![Page::chat_info(
+                    &invitations, room.clone(), features.clone(),
+                )]).show(ctx, theme);
+            }) as Box<dyn Callback>
+        });
         let title = room_data.name(ctx);
         let avatar = is_group.then(|| room_data.group_details().photo);
         let notice = if has_left {Some("You left this group.".to_string())}

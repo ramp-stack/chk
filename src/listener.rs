@@ -1,6 +1,6 @@
-use prism::{Context, drawable::Component};
-use prism::events::{on_change, on_event, OnChange, OnEvent, Event, ChildEvent, DynEvent};
-use ptsd::{layout::Stack, navigation::AppPage};
+use prism::Context;
+use prism::events::{Event, ChildEvent, DynEvent};
+use ptsd::navigation::AppPage;
 use uuid::Uuid;
 
 use std::mem::{Discriminant, discriminant};
@@ -17,43 +17,25 @@ impl Event for PageChanged {
     }
 }
 
-#[derive(Debug, Component, Clone)]
+#[derive(Debug, Clone)]
 pub struct Listener {
-    layout: Stack,
     page: Box<dyn AppPage>,
-    #[skip]
     builder: Box<dyn PageBuilder>,
-    #[skip]
     theme: Theme,
-    #[skip]
     is_root: bool,
-    #[skip]
     next: Option<NavFn>,
-    #[skip]
     flow_len: usize,
-    #[skip]
     id: Uuid,
-    #[skip]
     kind: Discriminant<PageType>,
-    #[skip]
     edge_to_edge: bool,
-    #[skip]
     deferred: bool,
-    #[skip]
     retry: bool,
-}
-
-impl AppPage for Listener {
-    fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
-        self.page.before_navigation(ctx, event)
-    }
 }
 
 impl Listener {
     pub fn new(ctx: &mut Context, theme: &Theme, mut builder: Box<dyn PageBuilder>, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Self {
         let page_type = builder.build(ctx, theme);
         Listener {
-            layout: Stack::default(),
             page: if is_root {
                 page_type.build_root(ctx, theme)
             } else {
@@ -79,7 +61,7 @@ impl Listener {
         }
         self.deferred = false;
         if edge_to_edge == self.edge_to_edge
-            && let Some(page) = self.page.downcast_mut::<StackPage>()
+            && let Some(page) = self.theme.controller_mut(self.page.as_mut()).and_then(|controller| controller.downcast_mut::<StackPage>())
             && page_type.refresh_content(ctx, &self.theme, page,
                 self.is_root, self.next.clone(), self.flow_len) {
             ctx.emit(PageChanged(self.id));
@@ -97,24 +79,52 @@ impl Listener {
         self.page = page;
         ctx.emit(PageChanged(self.id));
     }
-}
 
-#[on_change(async {
-    if self.builder.next().await.is_none() {std::future::pending::<()>().await;}
-})]
-impl OnChange<()> for Listener {
-    fn on_change(&mut self, ctx: &mut Context, _: ()) {self.refresh(ctx);}
-}
+    pub fn on_builder_changed(&mut self, ctx: &mut Context, _: ()) {self.refresh(ctx);}
 
-#[on_change(async {if !self.retry {std::future::pending::<()>().await;}})]
-impl OnChange<()> for Listener {
-    fn on_change(&mut self, ctx: &mut Context, _: ()) {self.refresh(ctx);}
-}
+    pub fn on_retry_changed(&mut self, ctx: &mut Context, _: ()) {self.refresh(ctx);}
 
-#[on_event]
-impl OnEvent<FormEvent> for Listener {
-    fn on(&mut self, _: &mut Context, event: FormEvent) -> Vec<Box<dyn DynEvent>> {
+    pub fn on_form_event(&mut self, _: &mut Context, event: FormEvent) -> Vec<Box<dyn DynEvent>> {
         if self.deferred {self.retry = true;}
         prism::events![event]
+    }
+}
+
+impl crate::Controller for Listener {
+    fn view(&self) -> &dyn prism::drawable::Drawable {self.page.as_ref()}
+    fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {self.page.as_mut()}
+    fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
+        if let Some(value) = event.downcast_ref::<FormEvent>() {return self.on_form_event(ctx, value.clone());}
+        vec![event]
+    }
+    fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
+        self.page.before_navigation(ctx, event)
+    }
+    fn changed(&mut self) -> prism::events::ListenFuture<'_, dyn crate::Controller> {
+        let mut waits: Vec<prism::events::ListenFuture<'_, dyn crate::Controller>> = vec![];
+        let source = &mut self.builder;
+        waits.push(Box::pin(async move {
+            let update = (async {
+                if source.next().await.is_none() {std::future::pending::<()>().await;}
+            }).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                target.downcast_mut::<Listener>().unwrap().on_builder_changed(ctx, update);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        let source = &mut self.retry;
+        waits.push(Box::pin(async move {
+            let update = (async {if !*source {std::future::pending::<()>().await;}}).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                target.downcast_mut::<Listener>().unwrap().on_retry_changed(ctx, update);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        let view = self.page.as_mut();
+        waits.push(Box::pin(async move {
+            let callback = prism::drawable::Drawable::changed(view).await;
+            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                callback(target.view_mut().as_any_mut(), ctx);
+            }) as prism::events::ListenCallback<dyn crate::Controller>
+        }));
+        Box::pin(prism::events::ChangeHandler::select(waits))
     }
 }
