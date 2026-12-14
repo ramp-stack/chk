@@ -1,20 +1,20 @@
 use prism::{Context, drawable::{Drawable, LayoutTree}};
-use prism::events::{DynEvent, ListenFuture, ListenCallback, WindowEvent};
+use prism::events::{ChangeHandler, DynEvent, ListenFuture, ListenCallback, WindowEvent};
 use ptsd::content::Content;
 pub use ptsd::input::ComposerDraft;
 pub use ptsd::display::Controller;
 use uuid::Uuid;
 
-use std::{fmt, ops::{Deref, DerefMut}, rc::Rc};
+use std::{fmt, mem::{Discriminant, discriminant}, ops::{Deref, DerefMut}, rc::Rc};
 
-use crate::{State, FormValidState, FormValues};
+use crate::{State, FormValues, Item, Page, PageBuilder};
 use crate::form::FormQuery;
 use crate::design_system::{
-    Theme, Bumper, Header, PageEvent,
+    Theme, Bumper, Callback, Header, PageEvent,
 };
 
 type ReadInput = Rc<dyn Fn(&dyn Drawable) -> State>;
-type InputFeedback = Rc<dyn Fn(&mut dyn Drawable, &FormValidState)>;
+type InputFeedback = Rc<dyn Fn(&mut dyn Drawable, &Result<String, String>)>;
 type ReadContent = Rc<dyn Fn(&dyn Drawable) -> &Content>;
 type EditContent = Rc<dyn Fn(&mut dyn Drawable) -> &mut Content>;
 type UpdatePageHeaderFooter = Rc<dyn Fn(&mut dyn Drawable, &Theme, Header, Option<Bumper>)>;
@@ -77,13 +77,13 @@ pub struct Control {
 }
 impl Control {
     pub fn new<W: Drawable + 'static>(
-        widget: W, read_value: fn(&W) -> State, show_feedback: Option<fn(&mut W, &FormValidState)>,
+        widget: W, read_value: fn(&W) -> State, show_feedback: Option<fn(&mut W, &Result<String, String>)>,
     ) -> Self {
         Control {
             inner: Box::new(widget),
             read_value: Rc::new(move |widget| read_value(widget.downcast_ref::<W>().unwrap())),
             show_feedback: show_feedback.map(|feedback| {
-                Rc::new(move |widget: &mut dyn Drawable, result: &FormValidState| {
+                Rc::new(move |widget: &mut dyn Drawable, result: &Result<String, String>| {
                     feedback(widget.downcast_mut::<W>().unwrap(), result);
                 }) as InputFeedback
             }),
@@ -92,7 +92,7 @@ impl Control {
     }
     pub fn field(control: Control, field: Option<usize>) -> Self {Control {field, ..control}}
     pub fn state(&self) -> State {(self.read_value)(self.inner.as_ref())}
-    pub fn feedback(&mut self, result: &FormValidState) {
+    pub fn feedback(&mut self, result: &Result<String, String>) {
         if let Some(feedback) = &self.show_feedback {feedback(self.inner.as_mut(), result);}
     }
 }
@@ -136,6 +136,13 @@ pub struct PageView {
     activation: Option<Box<dyn ptsd::utils::Callback>>,
     activate: bool,
     focused: bool,
+    builders: Vec<Box<dyn PageBuilder>>,
+    theme: Option<Theme>,
+    is_root: bool,
+    next: Option<Box<dyn Callback>>,
+    flow_len: usize,
+    kind: Option<Discriminant<Page>>,
+    edge_to_edge: bool,
 }
 impl PageView {
     pub fn new(
@@ -145,12 +152,77 @@ impl PageView {
     ) -> Self {
         let mut page = PageView {
             surface: widget, identity, events: on_event, activate: on_show.is_some(),
-            activation: on_show, focused: true,
+            activation: on_show, focused: true, builders: vec![], theme: None,
+            is_root: false, next: None, flow_len: 1, kind: None, edge_to_edge: false,
         };
         if let Some(on_create) = on_create {on_create(&mut page, ctx);}
         page
     }
-    pub fn identity(&self) -> Option<&str> {self.identity.as_deref()}
+    pub fn watching(
+        ctx: &mut Context, theme: &Theme, mut builder: Box<dyn PageBuilder>,
+        is_root: bool, next: Option<Box<dyn Callback>>, flow_len: usize,
+    ) -> Self {
+        let definition = builder.build(ctx, theme);
+        let page = definition.view(ctx, theme, is_root, next.clone(), flow_len);
+        PageView {
+            kind: page.kind.or(Some(discriminant(&definition))),
+            edge_to_edge: if page.builders.is_empty() {
+                matches!(definition, Page::Content {edge_to_edge: true, ..})
+            } else {page.edge_to_edge},
+            builders: std::iter::once(builder).chain(page.builders).collect(),
+            theme: Some(theme.clone()), is_root, next, flow_len, ..page
+        }
+    }
+
+    pub fn rebuild(&mut self, ctx: &mut Context, index: usize) {
+        let theme = self.theme.clone().unwrap();
+        let mut builders = std::mem::take(&mut self.builders);
+        let definition = builders[index].build(ctx, &theme);
+        builders.truncate(index + 1);
+        if self.refresh_content(ctx, &definition) {
+            self.builders = builders;
+            return;
+        }
+        let mut page = definition.view(ctx, &theme, self.is_root, self.next.clone(), self.flow_len);
+        let kind = page.kind.or(Some(discriminant(&definition)));
+        let edge_to_edge = if page.builders.is_empty() {
+            matches!(definition, Page::Content {edge_to_edge: true, ..})
+        } else {page.edge_to_edge};
+        if kind == self.kind {page.retain(ctx, self);}
+        builders.append(&mut page.builders);
+        *self = PageView {
+            builders, theme: Some(theme), is_root: self.is_root, next: self.next.clone(),
+            flow_len: self.flow_len, kind, edge_to_edge, ..page
+        };
+    }
+
+    pub fn refresh_content(&mut self, ctx: &mut Context, definition: &Page) -> bool {
+        let Page::Content {
+            header, items, offset, lifecycle, bumper, identity, reveal_child, edge_to_edge,
+        } = definition else {return false;};
+        if self.kind != Some(discriminant(definition)) || self.edge_to_edge != *edge_to_edge
+            || self.identity != *identity || (identity.is_none() && lifecycle.is_some()) {return false;}
+        let theme = self.theme.clone().unwrap();
+        let (events, activation, on_create) = lifecycle.as_ref()
+            .map(|build| build(ctx, &theme, self.next.clone(), self.flow_len))
+            .unwrap_or((None, None, None));
+        if on_create.is_some() {return false;}
+        let mut content = Content::with_children(*offset,
+            Item::collection(ctx, &theme, items.clone(), *offset),
+            Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), *reveal_child);
+        content.retain_scroll_from(ctx, self.content());
+        content.retain_identity(self.content());
+        *self.content_mut() = content;
+        (self.surface.update_header_footer)(self.surface.widget.as_mut(), &theme,
+            header.clone().for_page(self.is_root, matches!(bumper, Bumper::Done)
+                || matches!(bumper, Bumper::Default) && self.next.is_none(), self.flow_len),
+            bumper.resolve(self.is_root, self.next.clone(), self.flow_len));
+        self.events = events;
+        self.activation = activation;
+        self.activate = self.focused && self.activation.is_some();
+        true
+    }
+
     pub fn focused(&self) -> bool {self.focused}
 
     pub fn handle_event(&mut self, ctx: &mut Context, event: &dyn DynEvent) -> bool {
@@ -171,20 +243,7 @@ impl PageView {
         } else {false};
         consumed || event.is::<FormQuery>()
     }
-    #[allow(clippy::too_many_arguments, reason = "Page configuration uses direct arguments.")]
-    pub fn refresh(
-        &mut self, ctx: &mut Context, theme: &Theme, mut content: Content,
-        header: Header, footer: Option<Bumper>, events: Option<Box<dyn PageEvent>>,
-        activation: Option<Box<dyn ptsd::utils::Callback>>,
-    ) {
-        content.retain_scroll_from(ctx, self.content());
-        content.retain_identity(self.content());
-        *self.content_mut() = content;
-        (self.surface.update_header_footer)(self.surface.widget.as_mut(), theme, header, footer);
-        self.events = events;
-        self.activation = activation;
-        self.activate = self.focused && self.activation.is_some();
-    }
+
 }
 
 impl Deref for PageView {
@@ -219,10 +278,23 @@ impl Controller for PageView {
                     if let Some(callback) = &mut target.activation {callback(ctx);}
                 }) as ListenCallback<dyn Controller>;
             }
-            let callback = self.surface.widget.changed().await;
-            Box::new(move |target: &mut dyn Controller, ctx: &mut Context| {
-                callback(target.downcast_mut::<PageView>().unwrap().surface.widget.as_mut().as_any_mut(), ctx);
-            }) as ListenCallback<dyn Controller>
+            let mut waits: Vec<ListenFuture<'_, dyn Controller>> = self.builders.iter_mut()
+                .enumerate().map(|(index, builder)| -> ListenFuture<'_, dyn Controller> {
+                    Box::pin(async move {
+                        if builder.next().await.is_none() {std::future::pending::<()>().await;}
+                        Box::new(move |target: &mut dyn Controller, ctx: &mut Context| {
+                            target.downcast_mut::<PageView>().unwrap().rebuild(ctx, index);
+                        }) as ListenCallback<dyn Controller>
+                    })
+                }).collect();
+            let widget = &mut self.surface.widget;
+            waits.push(Box::pin(async move {
+                let callback = widget.changed().await;
+                Box::new(move |target: &mut dyn Controller, ctx: &mut Context| {
+                    callback(target.view_mut().as_any_mut(), ctx);
+                }) as ListenCallback<dyn Controller>
+            }));
+            ChangeHandler::select(waits).await
         })
     }
     fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {

@@ -2,22 +2,19 @@
 
 pub use prism::{Context, events::{DynEvent, Event, OnEvent}};
 use prism::drawable::Drawable;
-pub use ptsd::{Validate, Validator, Watched, layout::Offset, utils::{Timestamp, Assets}};
+pub use prism::service::ContractDelivery;
+pub use ptsd::{Invitations, Validate, Validator, Watched, layout::Offset, utils::{Timestamp, Assets}};
+use ptsd::invitations::InvitationLinks;
 
 use std::{fmt, rc::Rc};
 
 pub mod design_system;
 pub use design_system::{DesignSystem, Theme, Color, HeaderIcon, Icons, Bumper, PhotoCaptured, image};
 
-pub mod invitations;
-pub use invitations::{Invitations, InvitationLinks, ContactInvitations, ContractDelivery};
-
 pub mod moderation;
 pub use moderation::{Moderation, ModerationConfig};
 pub use moderation::ReceivedMedia;
 
-pub mod listener;
-pub use listener::*;
 pub mod closure;
 pub use closure::*;
 pub mod flow;
@@ -30,9 +27,10 @@ pub mod page;
 pub use page::*;
 pub mod air;
 pub use air::*;
+pub use air::profile::ContactInvitations;
 
 pub mod root;
-pub use root::{Root, RootInfo, RootIcon, ProfileMode};
+pub use root::{RootInfo, RootIcon, ProfileMode};
 
 pub mod accounts;
 pub use accounts::{Accounts, ProfileVisibility};
@@ -64,7 +62,7 @@ pub trait App: Sized + 'static {
 
     fn build(self, ctx: &mut Context) -> Box<dyn Drawable> {
         let invitations = self.invitations(ctx);
-        if let Some(invitations) = &invitations {invitations.attach(ctx);}
+        if let Some(invitations) = &invitations {invitations.attach(&ctx.hardware);}
         Application::<Self>::interface(Rc::new(self), ctx, invitations)
     }
 }
@@ -104,7 +102,7 @@ impl<A: App> Application<A> {
                 let mut resume = ready.clone();
                 let page = TermsOfService::page(ctx, profile, terms,
                     Box::new(move |_: &mut Context| resume.set(true)));
-                let root = RootInfo::icon(ctx, &theme, Icons::Info, "Terms", Root(page), false);
+                let root = RootInfo::icon(ctx, &theme, Icons::Info, "Terms", page, false);
                 return Box::new(ptsd::display::Bin::controlled(Application {
                     inner: theme.interface(ctx, vec![root], None),
                     app: Some(app), invitations, ready,
@@ -117,7 +115,7 @@ impl<A: App> Application<A> {
         let roots = app.roots(ctx, &theme, invitations.as_ref());
         let interface = theme.interface(ctx, roots, keyboard);
         match invitations {
-            Some(invitations) => Box::new(ptsd::display::Bin::controlled(InvitationLinks::new(interface, theme.clone(), invitations))),
+            Some(invitations) => Box::new(ptsd::display::Bin::controlled(InvitationLinks::new(interface, invitations))),
             None => interface,
         }
     }
@@ -138,14 +136,6 @@ impl<A: App> fmt::Debug for Application<A> {
     }
 }
 
-impl<A: App> Application<A> {
-    pub fn on_ready_changed(&mut self, ctx: &mut Context, _: ()) {
-        if let Some(app) = self.app.take() {
-            self.inner = Application::<A>::interface(app, ctx, self.invitations.take());
-        }
-    }
-}
-
 impl<A: App> crate::Controller for Application<A> {
     fn view(&self) -> &dyn prism::drawable::Drawable {self.inner.as_ref()}
     fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {self.inner.as_mut()}
@@ -155,7 +145,10 @@ impl<A: App> crate::Controller for Application<A> {
         waits.push(Box::pin(async move {
             source.changed().await;
             Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
-                target.downcast_mut::<Application<A>>().unwrap().on_ready_changed(ctx, ());
+                let target = target.downcast_mut::<Application<A>>().unwrap();
+                if let Some(app) = target.app.take() {
+                    target.inner = Application::<A>::interface(app, ctx, target.invitations.take());
+                }
             }) as prism::events::ListenCallback<dyn crate::Controller>
         }));
         let view = self.inner.as_mut();
@@ -170,7 +163,8 @@ impl<A: App> crate::Controller for Application<A> {
 }
 
 // Current WIPS:
+// AccountHost (Account Switching)
 // Video playback
 // Camera capture
-// Account linking
+// App invitations
 // Media Filtering

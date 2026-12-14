@@ -3,7 +3,6 @@ use ::moderation::contracts::{BanRegistry, ReportKind, UserReport};
 pub use ::moderation::filtering::{LocalFilter, MediaState};
 use ::moderation::{filtering::MediaChecks, models::ScanMedia};
 use prism::air::{Air, Id, Instance, Name};
-use prism::drawable::Drawable;
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
@@ -13,7 +12,7 @@ use crate::design_system::{MediaProgress, MessageView};
 use crate::messages::{MessageContent, VideoClip};
 use crate::{
     Action, ActionItem, App, Bumper, Context, ContractWatch, Display, Flow, FormComplete,
-    FormItem, FormValidState, FormValues, Icons, Input, InputValidation, ListItem, ListWatch,
+    FormItem, FormValues, Icons, Input, ListItem, ListWatch,
     Offset, Page, State, Theme, Watcher,
 };
 
@@ -59,31 +58,31 @@ impl Moderation {
                 FormItem::new("Reason", Input::text(
                     Uuid::new_v4(), "Briefly describe your appeal (up to 160 characters).",
                     None, false, None, None,
-                ), Box::new(InputValidation::new(|_: &mut Context, state: State| {
-                let State::Text(value) = state else {return FormValidState::Invalid;};
+                ), Box::new(|_: &mut Context, state: State| {
+                let State::Text(value) = state else {return Err(String::new());};
                     Moderation::validate_text(&value, 160)
-                }))),
+                })),
                 FormItem::new("Details", Input::text(
                     Uuid::new_v4(), "Explain your appeal (up to 8,000 characters).",
                     None, false, None, None,
-                ), Box::new(InputValidation::new(|_: &mut Context, state: State| {
-                let State::Text(value) = state else {return FormValidState::Invalid;};
+                ), Box::new(|_: &mut Context, state: State| {
+                let State::Text(value) = state else {return Err(String::new());};
                     Moderation::validate_text(&value, 8000)
-                }))),
+                })),
             ]
         } else {
             vec![
-                FormItem::new("Why are you reporting this?", Input::selection(
+                FormItem::required("Why are you reporting this?", Input::selection(
                     Uuid::new_v4(), "a reason", ModerationConfig::reasons().into_iter().map(|reason| {
                         (ListItem::plain(reason, "", None, None, false, None), reason.to_string())
-                    }).collect(), vec![], 1, vec![], false, false), InputValidation::required()),
+                    }).collect(), vec![], 1, vec![], false, false)),
                 FormItem::new("Details (optional)", Input::text(
                     Uuid::new_v4(), "Add anything else you’d like us to know.", None, false, None, None,
-                ), Box::new(InputValidation::new(|_: &mut Context, state: State| {
-                let State::Text(value) = state else {return FormValidState::Invalid;};
-                        if value.trim().is_empty() {FormValidState::Valid}
+                ), Box::new(|_: &mut Context, state: State| {
+                let State::Text(value) = state else {return Err(String::new());};
+                        if value.trim().is_empty() {Ok(String::new())}
                         else {Moderation::validate_text(&value, 8000)}
-                    }))),
+                    })),
             ]
         };
         let disclosure = match kind {
@@ -102,9 +101,7 @@ impl Moderation {
             if submitted.get() {return FormComplete::Continue;}
             let Some(reason) = Moderation::reason(values, kind) else {return FormComplete::Stay;};
             let Some(State::Text(details)) = values.get(1) else {return FormComplete::Stay;};
-            let report = match moderation.config.submit(&ctx.air, owner, subject, kind, reason, details) {
-                Ok(report) => report, Err(error) => return FormComplete::Error(error),
-            };
+            let report = moderation.config.submit(&ctx.air, owner, subject, kind, reason, details).unwrap();
             submitted.set(true);
             if kind == ReportKind::Appeal {
                 FormComplete::Reset(Box::new(|_: &mut Context, _: &Theme| {}))
@@ -138,12 +135,12 @@ impl Moderation {
         None
     }
 
-    pub fn validate_text(value: &str, maximum: usize) -> FormValidState {
+    pub fn validate_text(value: &str, maximum: usize) -> Result<String, String> {
         if value.trim().is_empty() {
-            FormValidState::Invalid
+            Err(String::new())
         } else if value.chars().count() > maximum {
-            FormValidState::InvalidWithData(format!("Use no more than {maximum} characters."))
-        } else {FormValidState::Valid}
+            Err(format!("Use no more than {maximum} characters."))
+        } else {Ok(String::new())}
     }
 
     pub fn status(&self, report: Instance<UserReport>) -> Page {
@@ -184,9 +181,9 @@ impl Moderation {
         Moderation::get(ctx)?.config.restricted(&ctx.air).then(|| "You have been banned".into())
     }
 
-    pub fn restriction_page(&self) -> Option<Page> {
+    pub fn restriction_page(&self) -> Page {
         let moderation = self.clone();
-        Some(Page::watching(ContractWatch::new(self.config.registry(&self.air)?), move |
+        Page::watching(ContractWatch::new(self.config.registry(&self.air).unwrap()), move |
             ctx: &mut Context, _: &Theme, registry: Instance<BanRegistry>,
         | {
             let reason = registry.confirmed().and_then(|registry| {
@@ -217,7 +214,7 @@ impl Moderation {
                 ]),
             };
             Page::display(title, items, None, Bumper::Done, Offset::Start)
-        }))
+        })
     }
 
     pub fn report_action(ctx: &Context, name: Name) -> Option<ActionItem> {
@@ -273,21 +270,11 @@ impl ReceivedMedia {
     }
 
     pub fn get(ctx: &Context) -> MediaChecks {
-        match ctx.resource::<Rc<dyn Fn(&Context) -> MediaChecks>>() {
-            Some(initialize) => initialize(ctx),
-            None => ctx.resource_or_default::<MediaChecks>().subscribe(),
-        }
+        ctx.resource::<Rc<dyn Fn(&Context) -> MediaChecks>>().unwrap()(ctx)
     }
 
     pub fn state(ctx: &mut Context, author: Name, id: Id, body: &MessageContent) -> MediaState {
         ReceivedMedia::watch(ctx, author, id, body.clone()).value().0
-    }
-
-    pub fn progress(ctx: &mut Context, id: Id, body: &MessageContent) -> Option<MediaProgress> {
-        let complete = match body {
-            MessageContent::Video(video) => VideoClip::find(ctx, video.clip).is_some(), _ => true,
-        };
-        ReceivedMedia::get(ctx).progress(ctx.air.me(), id, complete)
     }
 
     pub fn watch(ctx: &Context, author: Name, id: Id, body: MessageContent) -> crate::Watch<(MediaState, Option<MediaProgress>)> {
@@ -333,10 +320,4 @@ impl ReceivedMedia {
         )
     }
 
-    pub fn build(
-        ctx: &mut Context, theme: &Theme, messages: Vec<MessageView>, group: bool, room: bool,
-    ) -> Box<dyn Drawable> {
-        let messages = messages.into_iter().map(|view| ReceivedMedia::protect_view(view, ctx)).collect();
-        theme.message_group(ctx, messages, group, room)
-    }
 }

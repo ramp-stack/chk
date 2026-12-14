@@ -11,12 +11,12 @@ use uuid::Uuid;
 
 use std::{cell::RefCell, future::Future, ops::Range, pin::Pin, rc::Rc};
 
-use crate::closure::{FormSubmit, NavFn, ValidityFn};
+use crate::closure::{FormSubmit, ValidityFn};
 use crate::design_system::{
     Bumper, Callback, Content, FormEvent, Header, HeaderIcon, PageView, Theme,
 };
 use crate::items::{Action, Display, Input};
-pub use crate::items::{FormItem, FormValidState, NumberVariant, State};
+pub use crate::items::{FormItem, NumberVariant, State};
 use crate::{Control, Controller, Flow, Page};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -75,20 +75,16 @@ impl FormValues {
 pub enum FormComplete {
     Replace(Box<Page>),
     Action(Action),
-    Error(String),
-    Reset(Box<dyn crate::design_system::Callback>),
+    Reset(Box<dyn Callback>),
     Continue,
     Stay,
 }
 
 impl FormComplete {
-    pub fn then(self, next: Option<crate::NavFn>) -> Self {
+    pub fn then(self, next: Option<Box<dyn Callback>>) -> Self {
         match self {
-            FormComplete::Continue => next.map(|next| {
-                    FormComplete::Action(Action::custom(move |ctx: &mut Context, theme: &Theme| {
-                        (next.borrow_mut())(ctx, theme);
-                    }))
-                }).unwrap_or(FormComplete::Continue),
+            FormComplete::Continue => next.map(|action| FormComplete::Action(Action::Custom {action}))
+                .unwrap_or(FormComplete::Continue),
             other => other,
         }
     }
@@ -107,12 +103,6 @@ impl FormComplete {
                 ctx.emit(NavigationEvent::Restart(Some(flow)));
             }
             FormComplete::Action(action) => (action.get())(ctx, theme),
-            FormComplete::Error(message) => {
-                (Flow::new(vec![crate::Page::display(
-                    "Unable to complete", vec![Display::instructions(message)], None,
-                    crate::Bumper::Done, crate::Offset::Center,
-                )]).build(ctx, theme))(ctx, theme);
-            }
             FormComplete::Continue | FormComplete::Stay => {}
         }
     }
@@ -142,7 +132,7 @@ impl Event for FormQuery {
 impl PageView {
     pub fn build_form(
         ctx: &mut Context, theme: &Theme, is_root: bool, items: Vec<FormItem>, first: usize,
-        next: Option<NavFn>, mut on_submit: Option<Box<dyn FormSubmit>>,
+        next: Option<Box<dyn Callback>>, mut on_submit: Option<Box<dyn FormSubmit>>,
     ) -> PageView {
         let title = items.first().unwrap().title.clone();
         let content = if let [field] = items.as_slice() {
@@ -274,8 +264,8 @@ impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for FormValidation {
             let state = control.state();
             let empty = state.is_empty();
             let result = validation.validate(ctx, state);
-            control.feedback(if empty {&FormValidState::Valid} else {&result});
-            valid &= matches!(result, FormValidState::Valid | FormValidState::ValidWithData(_));
+            if empty {control.feedback(&Ok(String::new()));} else {control.feedback(&result);}
+            valid &= result.is_ok();
         }
         valid
     }

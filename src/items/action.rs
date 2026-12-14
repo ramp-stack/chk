@@ -34,14 +34,14 @@ impl Action {
 
     pub fn messaging_restriction() -> Action {
         Action::Custom {action: Box::new(|ctx: &mut Context, theme: &Theme| {
-            (Flow::new(vec![Page::messaging_restriction(ctx)]).build(ctx, theme))(ctx, theme);
+            Flow::from(Page::messaging_restriction(ctx)).show(ctx, theme);
         })}
     }
 
     pub fn pick_photo(id: Uuid) -> Self {
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
-                Flow::avatar_picker(theme, id).build(ctx, theme)(ctx, theme);
+                Flow::avatar_picker(theme, id).show(ctx, theme);
             }),
         }
     }
@@ -76,7 +76,7 @@ impl Action {
     pub fn deferred_flow(mut build: impl FnMut(&mut Context, &Theme) -> Flow + Clone + 'static) -> Self {
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
-                (build(ctx, theme).build(ctx, theme))(ctx, theme);
+                build(ctx, theme).show(ctx, theme);
             }),
         }
     }
@@ -85,7 +85,7 @@ impl Action {
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
                 let profile = profile.pending().visible(ctx);
-                let name = profile.name.unwrap();
+                let name = profile.name;
                 Flow::action_target(
                     ("Block user", &format!("Are you sure you want to block {}?", profile.username)),
                     Display::avatar(profile.avatar.clone(),
@@ -106,7 +106,7 @@ impl Action {
         Action::Custom {
             action: Box::new(move |ctx: &mut Context, theme: &Theme| {
                 let profile = profile.pending().visible(ctx);
-                let name = profile.name.unwrap();
+                let name = profile.name;
                 Flow::action_target(
                     ("Unblock user", &format!("Are you sure you want to unblock {}?", profile.username)),
                     Display::avatar(profile.avatar.clone(),
@@ -138,15 +138,12 @@ impl Action {
                 })
             }
 
-            Action::Custom { action } => {
-                let mut action = action.clone();
-                Box::new(move |ctx: &mut Context, theme: &Theme| (action)(ctx, theme))
-            }
+            Action::Custom { action } => action.clone(),
 
             Action::Flow { flow } => {
                 let mut flow = flow.clone();
                 Box::new(move |ctx: &mut Context, theme: &Theme| {
-                    flow.build(ctx, theme)(ctx, theme);
+                    flow.show(ctx, theme);
                 })
             }
 
@@ -160,10 +157,9 @@ impl Action {
             Action::Paste { id } => {
                 let id = *id;
                 Box::new(move |ctx: &mut Context, _: &Theme| {
-                    ctx.emit(TextInputEvent::Set { id, value: match ctx.hardware.get_clipboard() {
-                        Some(Data::Text(text)) => text,
-                        _ => String::new(),
-                    } });
+                    if let Some(Data::Text(value)) = ctx.hardware.get_clipboard() {
+                        ctx.emit(TextInputEvent::Set {id, value});
+                    }
                 })
             }
 
@@ -185,15 +181,14 @@ impl Action {
                 let room = match ChatRoom::find_direct(ctx, name) {
                     Some(room) => room,
                     None if crate::Moderation::restriction(ctx).is_some() => {
-                        (Flow::new(vec![Page::messaging_restriction(ctx)]).build(ctx, theme))(ctx, theme);
+                        Flow::from(Page::messaging_restriction(ctx)).show(ctx, theme);
                         return;
                     }
                     None => ChatRoom::create(ctx, vec![name]),
                 };
-                let mut flow = Flow::new(vec![Page::messaging(
+                Flow::from(Page::messaging(
                     ctx, &invitations, room, None, features.clone(),
-                )]);
-                (flow.build(ctx, theme))(ctx, theme);
+                )).show(ctx, theme);
             }),
         }
     }
@@ -309,10 +304,8 @@ impl ActionItem {
         Some(ActionItem(action, "Copy".into(), Some("copied".into()), Icons::Copy))
     }
 
-    pub fn icon_action(&self) -> (Icons, Box<dyn Callback>) {(self.3, self.0.get())}
-
     pub fn block_profile(ctx: &mut Context, profile: &Instance<Profile>) -> Self {
-        let name = profile.pending().name.unwrap();
+        let name = profile.pending().name;
         let (action, label, icon) = if name != ctx.air.me() && Block::did_i_block(ctx, name) {
             (Action::unblock(profile.clone()), "Unblock", Icons::Unblock)
         } else {(Action::block(profile.clone()), "Block", Icons::Block)};

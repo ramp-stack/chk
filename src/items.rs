@@ -1,5 +1,4 @@
 use prism::Context;
-use prism::air::Name;
 use prism::drawable::Drawable;
 use ptsd::content::{ContentBuilder, ContentChildren, ContentEntry};
 use ptsd::layout::{Column, Offset, Padding, Size};
@@ -58,31 +57,26 @@ impl Item {
 
 #[derive(Debug, Clone)]
 pub struct ListItem {
-    pub avatar: Option<AvatarContent>,
-    pub title: String,
-    pub subtitle: String,
-    pub secondary: Option<String>,
+    pub content: SelectorItem,
     pub action: Option<Action>,
-    pub badge: bool,
-    pub flair: Option<(Icons, Color)>,
 }
 
 impl PartialEq for ListItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.avatar == other.avatar
-            && self.title == other.title
-            && self.subtitle == other.subtitle
-            && self.secondary == other.secondary
-            && self.badge == other.badge
-            && self.flair == other.flair
-    }
+    fn eq(&self, other: &Self) -> bool {self.content == other.content}
 }
 
 impl ListItem {
     pub fn plain(title: &str, subtitle: &str, secondary: Option<&str>, action: Option<Action>, badge: bool, flair: Option<(Icons, Color)>) -> Self {
         ListItem {
-            avatar: None, title: title.to_string(), subtitle: subtitle.to_string(),
-            secondary: secondary.map(|s| s.to_string()), action, badge, flair,
+            content: SelectorItem {
+                avatar: None,
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+                secondary: secondary.map(|s| s.to_string()),
+                badge,
+                flair,
+            },
+            action,
         }
     }
 
@@ -91,18 +85,23 @@ impl ListItem {
         action: Option<Action>, badge: bool, flair: Option<(Icons, Color)>,
     ) -> Self {
         ListItem {
-            avatar: Some(avatar), title: title.to_string(), subtitle: subtitle.to_string(),
-            secondary: secondary.map(|s| s.to_string()), action, badge, flair,
+            content: SelectorItem {
+                avatar: Some(avatar),
+                title: title.to_string(),
+                subtitle: subtitle.to_string(),
+                secondary: secondary.map(|s| s.to_string()),
+                badge,
+                flair,
+            },
+            action,
         }
     }
-
-    pub fn build(&self, theme: &Theme) -> Box<dyn Drawable> {theme.list_item(self)}
 
     pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<ListItem>) -> ContentChildren {
         ContentChildren::deferred(ctx, Offset::Start, items.into_iter().map(|item| {
             let theme = theme.clone();
             let build: Box<dyn ContentBuilder> = Box::new(move |_: &mut Context, _: Range<usize>| {
-                vec![item.build(&theme)]
+                vec![theme.list_item(&item)]
             });
             (1, vec![], Some(build))
         }).collect(), Column::start(0.0))
@@ -110,40 +109,26 @@ impl ListItem {
 
     pub fn recipient(ctx: &mut Context, theme: &Theme, profile: &Profile) -> Option<Self> {
         let profile = profile.visible(ctx);
-        let name = profile.name?;
+        let name = profile.name;
         if Block::am_i_blocked(ctx, name) {return None;}
         let blocked = Block::did_i_block(ctx, name);
         Some(ListItem {
-            avatar: Some(profile.avatar.clone()), title: if name == ctx.air.me() {
-                format!("{} (You)", profile.username)
-            } else {profile.username.clone()},
-            subtitle: if blocked {"You blocked this user".into()} else {profile.name()},
-            secondary: None, action: None,
-            badge: false,
-            flair: blocked.then(|| (Icons::Block, theme.colors().get(ptsd::Status::Danger))),
+            content: SelectorItem {
+                avatar: Some(profile.avatar.clone()),
+                title: if name == ctx.air.me() {
+                    format!("{} (You)", profile.username)
+                } else {profile.username.clone()},
+                subtitle: if blocked {"You blocked this user".into()} else {profile.name()},
+                secondary: None,
+                badge: false,
+                flair: blocked.then(|| (Icons::Block, theme.colors().get(ptsd::Status::Danger))),
+            },
+            action: None,
         })
     }
 
-    pub fn profile_row(profile: &Profile, me: Name) -> Option<(ListItem, String)> {
-        let name = profile.name?;
-        Some((
-            ListItem {
-                avatar: Some(profile.avatar.clone()), title: if name == me {
-                    format!("{} (You)", profile.username)
-                } else {profile.username.clone()}, subtitle: profile.name(),
-                secondary: None, action: None, badge: false, flair: None,
-            },
-            name.to_string(),
-        ))
-    }
 }
 
 impl From<ListItem> for SelectorItem {
-    fn from(item: ListItem) -> SelectorItem {
-        SelectorItem {
-            title: item.title, subtitle: item.subtitle, avatar: item.avatar,
-            secondary: item.secondary, badge: item.badge, flair: item.flair,
-        }
-    }
+    fn from(item: ListItem) -> SelectorItem {item.content}
 }
-

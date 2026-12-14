@@ -129,10 +129,10 @@ Profile display constructors accept app-provided action and identity sections,
 plus additional displays. `None` selects the standard section and `Some(vec![])`
 omits it. `Profile::editing` accepts a complete display section. Public-profile
 editing also accepts optional username validation and an avatar ID/action pair. Both editors
-accept their header action and badge during construction. `Root::profile` and
+accept their header action and badge during construction. `Page::root_profile` and
 `RootInfo::profile` take a `ProfileMode` and a separate badge callback.
 `ProfileMode::Multiple` enables switching and linking; `ProfileMode::Single` omits these controls.
-The callback supplies unread state for each account. Orange supplies `Root::message_badge`;
+The callback supplies unread state for each account. Orange supplies `RoomReadState::badge`;
 other apps can supply their own watched boolean or `|_, _| false.into()`.
 Applications supply their data and actions directly rather than parsing labels
 or changing the constructed widget tree.
@@ -207,8 +207,10 @@ Use `FormItem` for fields requiring validation and submission. `Page::edit`
 accepts those fields directly with optional display content and a header action;
 there is no separate `EditAndDisplay` variant. `Form::page` uses the same editor.
 `FormItem::new(title, input, validation)` combines an existing input with its validator.
-`InputValidation::required()` and `optional()` cover presence-only validation;
-`InputValidation::new(validator)` adapts a string validator and keeps empty fields free of errors.
+`FormItem::required(title, input)` and `optional(title, input)` cover presence-only validation.
+`FormItem::new(title, input, Box::new(validator))` accepts a validator directly. Validators read
+`State` and return `Result<String, String>`: `Ok` enables submission, `Err` disables it, and
+the string supplies optional feedback. Empty fields never display validation errors.
 `Form::flow(inputs, pages, on_submit)` provides one field per step followed by ordinary pages.
 `Page::review(title, primary_label, getter, on_submit)` composes a review from displays and a
 submit callback. `Page::success(title, getter)` composes a confirmation. It never submits or
@@ -244,10 +246,10 @@ content page. Its renderer receives context, theme, the current watched value, a
 query text, and returns `Vec<Display>`. It retains the search input while updating
 results and introduces no result limit. Contacts and messages use this same composition.
 
-Standard screens are associated functions on `Root`, `Page`, and `Form`. Chat applications can construct
+Standard screens are associated functions on `Page` and `Flow`. Chat applications can construct
 their navigation directly, including the user's avatar on the Profile tab.
-`Root`, `RootInfo`, `RootIcon`, and `ProfileMode` live together in `root.rs` and are
-re-exported at the crate root.
+`RootInfo`, `RootIcon`, and `ProfileMode` live together in `root.rs` and are
+re-exported at the crate root. Root constructors accept an ordinary `Page`.
 `Header::Home`, `Header::Stack`, and `Header::Leading` accept an optional `HeaderIcon`
 containing its icon symbol, action, and live `badge: Watch<bool>`. Edit pages use the
 same icon configuration; neither pages nor headers have a separate badge field.
@@ -267,7 +269,7 @@ vec![
     RootInfo::messages(ctx, theme, invitations, features.clone()),
     RootInfo::contacts(ctx, theme, invitations, features),
     RootInfo::profile(
-        ctx, theme, invitations, chk::ProfileMode::Multiple, chk::Root::message_badge,
+        ctx, theme, invitations, chk::ProfileMode::Multiple, chk::messages::RoomReadState::badge,
     ),
 ]
 ```
@@ -281,7 +283,7 @@ and affects that chat. Declining a message request or leaving a group disables i
 accepting a request enables them.
 Mute settings belong to AIR's per-installation instance cache; CHK does not synchronize
 a separate person-wide preference or automatically re-enable a previously disabled chat.
-`Root::{messages, contacts, profile}` supplies the underlying root pages.
+`Page::{root_messages, root_contacts, root_profile}` supplies the underlying root pages.
 Group conversations support `ChatRoomAction::Announce { id, text }` for system messages.
 Only existing room members can submit them. Supply a stable event ID; repeated submissions
 with that ID do not add another message. Announcements use the normal system-message
@@ -310,7 +312,10 @@ Construct the invitation service directly in `App::invitations` when the app doe
 otherwise need to retain it. CHK calls this once during setup and retains the shared
 instance for incoming links and root actions, including across terms acceptance.
 
-Apps keep their own payload type and link routing in `Invitations<T>`.
+PTSD owns `Invitations<T>`, re-exported by CHK. Apps supply URL construction, parsing,
+and an open callback receiving `(&mut Context, payload)`. The callback performs the
+app action directly. PTSD queues links received through Maverick’s hardware API and
+dispatches them when the interface is ready; it does not depend on CHK actions or themes.
 `prism::service::ContractDelivery` owns AIR transport and is re-exported by CHK: `publish(instance, publisher, token)`
 waits for confirmed initialization and a stored, authenticated invitation before
 returning; `receive_contract(air, sender, token, id)` receives that exact contract
@@ -402,9 +407,11 @@ Creating a profile generates a new AirName; **Link** opens the scanner to import
 The standard My Profile page includes a **Link to device** action beneath the
 AirName to show a linking QR code. On the receiving device, open **Profiles → Link**
 to scan it. Scanning the source device's code opens **Linking profile...**.
-This uses `Page::loading(title, text)`, a
-standalone page with a plain header and centered text, no header buttons, bumper,
-or navigation tabs. No approval, code comparison, or Continue step is required.
+`Page::scan_device_link` builds the scanner; `Page::device_link` builds the watched
+QR or transfer page. `DeviceLink` owns the AIR operation, and the page handles navigation
+and account-import events. There are no linking error pages or retry controls. Parsing,
+transport, and import failures use ordinary unwraps. No approval, code comparison,
+or Continue step is required.
 Showing and scanning codes use the same flows on all hardware targets.
 The source shows its locally generated QR immediately while AIR publishes the session in the
 background. Scanning can begin before publication completes; session authentication and the
@@ -435,8 +442,7 @@ the account host waits for those histories before revealing the interface. App a
 provide a registration function or duplicate a list of contract types.
 Terms acceptance is checked after profile history has loaded.
 Already accepted terms are not shown again; an account that never accepted still
-needs to accept. A separate local linking marker resumes this loading step after
-an interrupted import without changing the saved accounts format.
+needs to accept. Saved accounts use the existing account-loading path after an app restart.
 
 The loading barrier covers AIR-backed records, including inline images and video
 posters. External GIF downloads and device-local caches, including left-group
@@ -489,8 +495,8 @@ fields can keep Continue or Save disabled, while optional empty fields remain va
 This rule applies to every design-system adapter through shared input validation.
 
 Return `FormComplete::Continue` on success to advance to the next flow step, or
-`FormComplete::Error(message)` to show a failure and retain the draft.
-Use `Stay` to remain on the current page, `Replace(page)` to replace the flow, and
+`FormComplete::Stay` to keep the current page without advancing.
+Use `Replace(page)` to replace the flow and
 `Reset(callback)` to return to the root and run a callback. Return a completion outcome
 instead of navigating from inside the submit callback.
 Form callbacks run directly. Refreshing data uses `Page::watching`; pages do not own a task registry.
@@ -588,7 +594,7 @@ let selector_id = uuid::Uuid::new_v4();
 let selector = Input::selection(selector_id, "passwords", vec![
     (ListItem::plain("Amazon", "family@example.test", None, None, false, None), "login-123".into()),
 ], vec![], 32, vec![], true, true);
-let items = vec![FormItem::new("Choose passwords", selector, InputValidation::required())];
+let items = vec![FormItem::required("Choose passwords", selector)];
 // In the callback: if let Some(State::Selection(keys)) = values.get(0) { ... }
 ```
 
@@ -626,13 +632,14 @@ Local sends remain immediate. A new contract can show its initial shell while it
 loads; separate rooms are still discovered independently. Newly linked profiles retain
 their separate `Air::loaded()` gate. No timer is added and no messages are skipped.
 
-`Listener::new` receives navigation information before building its initial page, so
+`PageView` receives navigation information before building a watched page, so
 construction builds once. Subsequent notifications rebuild the page with the same
 navigation and preserve message drafts. Notifications coalesce while a page is hidden;
 reactivation reloads its snapshot before consuming a potentially lagged queue. Idle polls do not clone or compare contract
 snapshots, and watched contracts no longer need `PartialEq`.
 
-`Listener` remains the owner of the built page and its builder. Custom `PageBuilder`
+`PageView` owns its refresh builders directly, without an additional page wrapper.
+Nested watchers share the same page view. Custom `PageBuilder`
 implementations provide a cancelable `next()` future returning `Some(())` when a rebuild is
 needed, or `None` when there are no further notifications. A cloned watched page refreshes
 once on activation to reconcile changes that preceded its new subscriptions.
@@ -654,21 +661,22 @@ after the source completes and when the user edits an input again.
 For example, a source delivering available amounts as `u64` can validate a number:
 
 ```rust
-use chk::{Context, FormItem, FormValidState, Input, InputValidation, Validator, Watched};
+use chk::{Context, FormItem, Input, State, Validator, Watched};
 
 struct Payment;
 impl Payment {
     fn amount<S: Clone + 'static>(balance: S, listen: impl AsyncFnMut(&mut S) -> u64 + Clone + 'static) -> FormItem {
         let valid = Validator::watch(
-            balance, listen, |_: &mut Context, balance: &Watched<S, u64>, value: String| {
-                let Some(available) = balance.latest() else {return FormValidState::Invalid};
+            balance, listen, |_: &mut Context, balance: &Watched<S, u64>, state: State| {
+                let State::Number(value) = state else {return Err(String::new());};
+                let Some(available) = balance.latest() else {return Err(String::new())};
                 match value.parse::<u64>() {
-                    Ok(amount) if amount > 0 && amount <= *available => FormValidState::Valid,
-                    _ => FormValidState::Invalid,
+                    Ok(amount) if amount > 0 && amount <= *available => Ok(String::new()),
+                    _ => Err(String::new()),
                 }
             },
         );
-        FormItem::new("Amount", Input::number("Amount"), Box::new(InputValidation::new(valid)))
+        FormItem::new("Amount", Input::number("Amount"), Box::new(valid))
     }
 }
 ```
@@ -677,7 +685,7 @@ For an Air instance, the listener can be `async |instance| instance.next().await
 Sources and callbacks must be clonable because forms are clonable. Cloning a
 validator follows the source's clone semantics and retains its last update;
 updates themselves do not need to implement `Clone`. A player emits frame updates,
-so a validator watching it runs as frames arrive. Listener futures must be safe to
+so a validator watching it runs as frames arrive. Change-listening futures must be safe to
 cancel and recreate. When an optional source is absent or a one-shot source has finished,
 the listener should await `std::future::pending()` until the component changes its source.
 

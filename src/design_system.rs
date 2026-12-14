@@ -63,7 +63,7 @@ macro_rules! callback {
 
 callback!(Callback, FnMut(&mut Context, &Theme));
 callback!(DisplayContent, Fn(&mut Context, &Theme, Range<usize>) -> Vec<crate::Display>);
-callback!(PageLifecycle, Fn(&mut Context, &Theme, Option<crate::NavFn>, usize) -> PageCallbacks);
+callback!(PageLifecycle, Fn(&mut Context, &Theme, Option<Box<dyn Callback>>, usize) -> PageCallbacks);
 callback!(PageEvent, FnMut(&mut Context, &mut PageView, &dyn prism::events::DynEvent) -> bool);
 callback!(QrCodeFound, FnMut(&mut Context, String));
 
@@ -250,13 +250,13 @@ pub enum Bumper {
 }
 
 impl Bumper {
-    pub fn resolve(&self, is_root: bool, next: Option<crate::NavFn>, flow_len: usize) -> Option<Bumper> {
+    pub fn resolve(&self, is_root: bool, next: Option<Box<dyn Callback>>, flow_len: usize) -> Option<Bumper> {
         match self.clone() {
             Bumper::Custom { label, action, secondary } => {
                 let on_click = match next {
-                    Some(next) => Box::new(move |ctx: &mut Context, theme: &Theme| {
+                    Some(mut next) => Box::new(move |ctx: &mut Context, theme: &Theme| {
                         (action.clone().get())(ctx, theme);
-                        (next.borrow_mut())(ctx, theme);
+                        next(ctx, theme);
                     }) as Box<dyn Callback>,
                     None => Box::new(move |ctx: &mut Context, theme: &Theme| {
                         (action.clone().get())(ctx, theme)
@@ -274,10 +274,7 @@ impl Bumper {
                 Some(Bumper::stack(Some(&crate::ActionItem::format_label(&label)), on_click, secondary))
             }
             Bumper::Default => match next {
-                Some(next) => Some(Bumper::stack(None,
-                    Box::new(move |ctx: &mut Context, theme: &Theme| {
-                        (next.borrow_mut())(ctx, theme);
-                    }), None)),
+                Some(next) => Some(Bumper::stack(None, next, None)),
                 None => {
                     Some(Bumper::stack_end(Some(flow_len)))
                 }

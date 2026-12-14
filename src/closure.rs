@@ -1,20 +1,17 @@
 use prism::Context;
 use ptsd::Validate;
 
-use std::{rc::Rc, cell::RefCell, future::Future, pin::Pin};
+use std::{future::Future, pin::Pin};
 
-use crate::design_system::Theme;
 use crate::{Display, State};
-use crate::form::{FormValues, FormValidState, FormComplete};
+use crate::form::{FormValues, FormComplete};
 
-pub type NavFnInner = Rc<RefCell<dyn FnMut(&mut Context, &Theme)>>;
-
-pub trait ValidityFn: Validate<State, FormValidState> {}
-impl<V: Validate<State, FormValidState>> ValidityFn for V {}
+pub trait ValidityFn: Validate<State, Result<String, String>> {}
+impl<V: Validate<State, Result<String, String>>> ValidityFn for V {}
 dyn_clone::clone_trait_object!(ValidityFn);
 
-impl Validate<State, FormValidState> for Box<dyn ValidityFn> {
-    fn validate(&mut self, ctx: &mut Context, value: State) -> FormValidState {
+impl Validate<State, Result<String, String>> for Box<dyn ValidityFn> {
+    fn validate(&mut self, ctx: &mut Context, value: State) -> Result<String, String> {
         self.as_mut().validate(ctx, value)
     }
     fn change(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
@@ -45,20 +42,4 @@ impl std::fmt::Debug for dyn FormSubmit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "FormSubmit Closure")
     }
-}
-
-#[derive(Clone)]
-pub struct NavFn(pub NavFnInner);
-
-impl PartialEq for NavFn {
-    fn eq(&self, other: &Self) -> bool {Rc::ptr_eq(&self.0, &other.0)}
-}
-
-impl std::ops::Deref for NavFn {
-    type Target = NavFnInner;
-    fn deref(&self) -> &NavFnInner {&self.0}
-}
-
-impl std::fmt::Debug for NavFn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {write!(f, "NavFN")}
 }

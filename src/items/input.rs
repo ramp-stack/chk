@@ -1,11 +1,8 @@
 use prism::drawable::Drawable;
 use prism::air::Name;
 use ptsd::layout::Offset;
-use ptsd::Validate;
 use ptsd::selection::SelectorItem;
 use uuid::Uuid;
-
-use std::{future::Future, pin::Pin};
 
 use crate::design_system::{
     AvatarContent, AvatarIconStyle, Callback, Context, Icons, QrCodeFound,
@@ -260,34 +257,6 @@ impl Input {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum FormValidState {
-    InvalidWithData(String),
-    Invalid,
-    Valid,
-    ValidWithData(String),
-}
-
-impl FormValidState {
-    pub fn eval(&self) -> Result<String, String> {
-        match self {
-            FormValidState::InvalidWithData(s) => Err(s.to_string()),
-            FormValidState::Invalid => Err(String::new()),
-            FormValidState::Valid => Ok(String::new()),
-            FormValidState::ValidWithData(s) => Ok(s.to_string()),
-        }
-    }
-
-    pub fn from(r: Result<String, String>) -> Self {
-        match r {
-            Ok(e) if e.is_empty() => FormValidState::Valid,
-            Ok(e) => FormValidState::ValidWithData(e),
-            Err(e) if e.is_empty() => FormValidState::Invalid,
-            Err(e) => FormValidState::InvalidWithData(e),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct FormItem {
     pub title: String,
@@ -308,38 +277,34 @@ impl FormItem {
                     crate::Action::scan_qr("Scan an AirName QR code", input_id), "Scan QR code", crate::Icons::QrCode,
                 ),
             ])),
-            validation: Box::new(crate::InputValidation::new(move |ctx: &mut Context, state: State| {
-                let State::Text(value) = state else {return FormValidState::Invalid;};
-                if value.trim().is_empty() {return crate::FormValidState::Invalid;}
+            validation: Box::new(move |ctx: &mut Context, state: State| {
+                let State::Text(value) = state else {return Err(String::new());};
+                if value.trim().is_empty() {return Err(String::new());}
                 match invitations.validate_contact(ctx, &value, &excluded, allow_self) {
-                    Ok(_) => crate::FormValidState::Valid,
-                    Err(error) => crate::FormValidState::InvalidWithData(error.into()),
+                    Ok(_) => Ok(String::new()),
+                    Err(error) => Err(error.into()),
                 }
-            })),
+            }),
+        }
+    }
+
+    pub fn required(title: &str, input: Input) -> Self {
+        FormItem {
+            title: title.into(), input,
+            validation: Box::new(|_: &mut Context, state: State| {
+                if state.is_empty() {Err(String::new())} else {Ok(String::new())}
+            }),
+        }
+    }
+
+    pub fn optional(title: &str, input: Input) -> Self {
+        FormItem {
+            title: title.into(), input,
+            validation: Box::new(|_: &mut Context, _: State| Ok(String::new())),
         }
     }
 
     pub fn new(title: &str, input: Input, validation: Box<dyn ValidityFn>) -> Self {
         FormItem {title: title.into(), input, validation}
     }
-}
-
-#[derive(Clone)]
-pub struct InputValidation(Box<dyn ValidityFn>);
-impl InputValidation {
-    pub fn new(valid: impl ValidityFn + 'static) -> Self {InputValidation(Box::new(valid))}
-
-    pub fn required() -> Box<dyn ValidityFn> {
-        Box::new(|_: &mut Context, state: State| {
-            if state.is_empty() {FormValidState::Invalid} else {FormValidState::Valid}
-        })
-    }
-
-    pub fn optional() -> Box<dyn ValidityFn> {
-        Box::new(|_: &mut Context, _: State| FormValidState::Valid)
-    }
-}
-impl Validate<State, FormValidState> for InputValidation {
-    fn validate(&mut self, ctx: &mut Context, state: State) -> FormValidState {self.0.validate(ctx, state)}
-    fn change(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {self.0.change()}
 }

@@ -4,17 +4,16 @@ use ptsd::navigation::{
     Flow as NavigationFlow, FlowContainer, NavigationEvent,
 };
 
-use std::{cell::RefCell, fmt::Debug, path::Path, rc::Rc};
+use std::{fmt::Debug, path::Path};
 
 use crate::design_system::{Callback, Context, Theme};
 use crate::form::FormValues;
 use crate::page::Page;
 use crate::messages::ChatRoom;
 use crate::profile::Profile;
-use crate::closure::NavFn;
 use crate::{
     Action, ActionItem, AvatarContent, AvatarEvent, Bumper, ContactInvitations, Display, FormItem,
-    Icons, Input, InputValidation, ListItem, Offset, ProfileFeature,
+    Icons, Input, ListItem, Offset, ProfileFeature,
 };
 
 #[derive(Debug, Clone)]
@@ -54,14 +53,6 @@ impl Flow {
         Flow(fields)
     }
 
-    pub fn build(&mut self, ctx: &mut Context, theme: &Theme) -> Box<dyn Callback> {
-        let flow = self.build_as_flow(ctx, theme);
-
-        Box::new(move |ctx: &mut Context, _: &Theme| {
-            ctx.emit(NavigationEvent::Push(Some(flow.clone()), vec![]));
-        })
-    }
-
     pub fn show(&mut self, ctx: &mut Context, theme: &Theme) {
         let flow = self.build_as_flow(ctx, theme);
         ctx.emit(NavigationEvent::Push(Some(flow), vec![]));
@@ -69,9 +60,9 @@ impl Flow {
 
     pub fn build_as_flow(&mut self, ctx: &mut Context, theme: &Theme) -> Box<dyn FlowContainer> {
         let length = self.0.len();
-        let next = NavFn(Rc::new(RefCell::new(|ctx: &mut Context, _: &Theme| {
+        let next: Box<dyn Callback> = Box::new(|ctx: &mut Context, _: &Theme| {
             ctx.emit(NavigationEvent::Next);
-        })));
+        });
         let flow = NavigationFlow::new(self.0.iter().enumerate().map(|(index, page)| {
             page.build(ctx, theme, false, (index + 1 < length).then(|| next.clone()), length)
         }).collect(), Some(FormValues::dispatch));
@@ -83,7 +74,7 @@ impl Flow {
     pub fn new_message(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, features: Vec<ProfileFeature>) -> Flow {
         let items = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
                 let profile = profile.pending();
-                Some((ListItem::recipient(ctx, theme, &profile)?, profile.name?))
+                Some((ListItem::recipient(ctx, theme, &profile)?, profile.name))
             }).map(|(item, name)| (item, name.to_string())).collect();
 
         let selector_id = Uuid::new_v4();
@@ -93,13 +84,13 @@ impl Flow {
             selector_id, invitations, theme, vec![], input_id,
         );
         Flow(vec![Page::Form {
-            items: vec![FormItem::new("New message", Input::selection(
+            items: vec![FormItem::required("New message", Input::selection(
                 selector_id, "contacts", items, vec![], usize::MAX,
                 vec![ActionItem::new(
                     Action::flow(Flow(vec![Page::Form {
                         items: vec![contact], first: 0, on_submit: Some(on_submit),
                     }])), "New contact", Icons::Add,
-                )], false, true), InputValidation::required())],
+                )], false, true))],
             first: 0, on_submit: Some(ChatRoom::submit_message(invitations.clone(), features)),
         }])
     }
@@ -123,7 +114,7 @@ impl Flow {
         let mut items: Vec<_> = ctx.air.instances::<Profile>().list().into_values()
             .filter_map(|profile| {
                 let profile = profile.pending();
-                let name = profile.name?;
+                let name = profile.name;
                 if members.contains(&name) {return None;}
                 ListItem::recipient(ctx, theme, &profile).map(|row| (row, name))
             }).collect();
@@ -136,14 +127,14 @@ impl Flow {
             selector_id, invitations, theme, members, input_id,
         );
         Flow(vec![Page::Form {
-            items: vec![FormItem::new("Add members", Input::selection(
+            items: vec![FormItem::required("Add members", Input::selection(
                 selector_id, "contacts",
                 items.into_iter().map(|(item, name)| (item, name.to_string())).collect(),
                 vec![], usize::MAX, vec![ActionItem::new(
                     Action::flow(Flow(vec![Page::Form {
                         items: vec![contact], first: 0, on_submit: Some(on_submit),
                     }])), "New contact", Icons::Add,
-                )], false, true), InputValidation::required())],
+                )], false, true))],
             first: 0, on_submit: Some(ChatRoom::submit_members(room)),
         }])
     }

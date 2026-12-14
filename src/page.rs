@@ -9,17 +9,16 @@ use ptsd::navigation::AppPage;
 use std::{cell::Cell, fmt::Debug, future::Future, pin::Pin, rc::Rc};
 
 use crate::blocking::Block;
-use crate::closure::{FormSubmit, NavFn, ReviewItemGetter};
+use crate::closure::{FormSubmit, ReviewItemGetter};
 use crate::design_system::{
-    Bumper, Content, Header, HeaderIcon, Icons, PageCallbacks, PageLifecycle, PageView,
+    Bumper, Callback, Content, Header, HeaderIcon, Icons, PageCallbacks, PageLifecycle, PageView,
     PhotoCaptured, QrCodeFound, TextInputEvent, Theme,
 };
 use crate::messages::{ChatRoom, Photo, Video};
 use crate::form::{FormItem, FormValues, SubmitRequest};
 use crate::items::{Action, ActionItem, Display, Input, Item};
-pub use crate::Root;
 use crate::profile::{Profile, PublicProfile};
-use crate::{ContactInvitations, Listener, Watch};
+use crate::{ContactInvitations, Watch};
 
 mod message_requests;
 mod link;
@@ -27,7 +26,7 @@ mod profile;
 pub use profile::ProfileFeature;
 mod message;
 mod messages;
-pub use messages::ChatComposer;
+pub use messages::ChatTyping;
 mod watch;
 pub use watch::*;
 
@@ -72,7 +71,7 @@ impl Page {
     ) -> Page {
         let request_id = Uuid::new_v4();
         let lifecycle = Box::new(move |
-            _: &mut Context, theme: &Theme, next: Option<NavFn>, _: usize,
+            _: &mut Context, theme: &Theme, next: Option<Box<dyn Callback>>, _: usize,
         | -> PageCallbacks {
             let event_theme = theme.clone();
             let mut getter = getter.clone();
@@ -105,26 +104,6 @@ impl Page {
             offset: Offset::Start, lifecycle: Some(lifecycle),
             identity: None, reveal_child: None, edge_to_edge: false,
         }
-    }
-
-    pub fn refresh_content(
-        &self, ctx: &mut Context, theme: &Theme, page: &mut crate::PageView,
-        is_root: bool, next: Option<NavFn>, flow_len: usize,
-    ) -> bool {
-        let Page::Content {
-            header, items, offset, lifecycle, bumper, identity, reveal_child, ..
-        } = self else {return false;};
-        if page.identity() != identity.as_deref() || (identity.is_none() && lifecycle.is_some()) {return false;}
-        let (events, activation, on_create) = lifecycle.as_ref()
-            .map(|build| build(ctx, theme, next.clone(), flow_len)).unwrap_or((None, None, None));
-        // Lifecycle-created content must be rebuilt together with its handlers.
-        if on_create.is_some() {return false;}
-        let content = Content::with_children(*offset, Item::collection(ctx, theme, items.clone(), *offset),
-            Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), *reveal_child);
-        page.refresh(ctx, theme, content, header.clone().for_page(is_root, matches!(bumper, Bumper::Done)
-            || matches!(bumper, Bumper::Default) && next.is_none(), flow_len),
-            bumper.resolve(is_root, next, flow_len), events, activation);
-        true
     }
 
     pub fn root(
@@ -274,11 +253,15 @@ impl Page {
         }
     }
 
-    pub fn build(&self, ctx: &mut Context, theme: &Theme, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Box<dyn AppPage> {
+    pub fn build(&self, ctx: &mut Context, theme: &Theme, is_root: bool, next: Option<Box<dyn Callback>>, flow_len: usize) -> Box<dyn AppPage> {
+        Box::new(ptsd::display::Bin::controlled(self.view(ctx, theme, is_root, next, flow_len)))
+    }
+
+    pub fn view(&self, ctx: &mut Context, theme: &Theme, is_root: bool, next: Option<Box<dyn Callback>>, flow_len: usize) -> PageView {
         match self {
-            Page::Refreshing(builder) => Box::new(ptsd::display::Bin::controlled(Listener::new(
+            Page::Refreshing(builder) => PageView::watching(
                 ctx, theme, builder.clone(), is_root, next, flow_len,
-            ))),
+            ),
             Page::Content {header, items, offset, bumper, lifecycle, identity, reveal_child, edge_to_edge} => {
                 let header = header.clone().for_page(is_root, matches!(bumper, Bumper::Done)
                     || matches!(bumper, Bumper::Default) && next.is_none(), flow_len);
@@ -289,26 +272,22 @@ impl Page {
                     .position(|item| matches!(item, Item::Input(Input::Number {..}))));
                 let content = Content::with_children(*offset, Item::collection(ctx, theme, items.clone(), *offset),
                     Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), reveal_child);
-                Box::new(ptsd::display::Bin::controlled(theme.page(
+                theme.page(
                     ctx, header, content, footer, false, identity.clone(),
                     on_event, on_show, on_create, *edge_to_edge,
-                )))
+                )
             }
-            Page::Form {items, first, on_submit} => {
-                Box::new(ptsd::display::Bin::controlled(PageView::build_form(
-                    ctx, theme, is_root, items.clone(), *first, next, on_submit.clone(),
-                )))
-            }
-            Page::Edit {title, header, items, display, on_save} => {
-                Box::new(ptsd::display::Bin::controlled(PageView::build_edit(
-                    ctx, theme, is_root, title.clone(), header.clone(), items.clone(), display.clone(), on_save.clone(),
-                )))
-            }
+            Page::Form {items, first, on_submit} => PageView::build_form(
+                ctx, theme, is_root, items.clone(), *first, next, on_submit.clone(),
+            ),
+            Page::Edit {title, header, items, display, on_save} => PageView::build_edit(
+                ctx, theme, is_root, title.clone(), header.clone(), items.clone(), display.clone(), on_save.clone(),
+            ),
         }
     }
 
     pub fn messaging_restriction(ctx: &mut Context) -> Page {
-        crate::Moderation::get(ctx).unwrap().restriction_page().unwrap()
+        crate::Moderation::get(ctx).unwrap().restriction_page()
     }
 
     pub fn watching<W: Watcher>(watcher: W, builder: impl FnMut(&mut Context, &Theme, W::Output) -> Page + Clone + 'static) -> Self {
@@ -347,7 +326,7 @@ impl Page {
 
     pub fn profile(invitations: &ContactInvitations, ctx: &mut Context, profile: &mut Instance<Profile>, features: Vec<ProfileFeature>) -> Self {
         let invitations = invitations.clone();
-        let my_name = profile.pending().name.unwrap();
+        let my_name = profile.pending().name;
         match my_name == ctx.air.me() {
             true => match PublicProfile::find(&ctx.air, my_name) {
                 Some(public) => Page::Refreshing(Box::new(Watching::new(ContractWatch::new(public),
@@ -392,7 +371,7 @@ impl Page {
                     })).chain(render(ctx, theme, value, &text).into_iter().map(Item::Display)).collect(),
                     bumper: Bumper::None, offset: Offset::Start,
                     lifecycle: Some(Box::new(move |
-                        _: &mut Context, _: &Theme, _: Option<NavFn>, _: usize,
+                        _: &mut Context, _: &Theme, _: Option<Box<dyn Callback>>, _: usize,
                     | -> PageCallbacks {
                         let mut query = query.clone();
                         let first_show = first_show.clone();

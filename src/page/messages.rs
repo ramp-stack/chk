@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::HashMap, rc::{Rc, Weak}};
 use crate::air::profile::{Profile, PublicProfile};
 use crate::blocking::Block;
 use crate::design_system::{
-    Bumper, Header, MessageBarEvent, PageCallbacks, PageView,
+    Bumper, Callback, Header, MessageBarEvent, PageCallbacks, PageView,
     Photo, SendEvent, TextInputEvent, Theme,
 };
 use crate::items::{Action, Display, Item, ListItem};
@@ -15,7 +15,7 @@ use crate::messages::{ChatRoom, ChatRoomAction, Message, MessageContent,
     RoomReadState, RoomView, SystemMessage};
 use crate::{ContactInvitations, Flow, ListWatch, Page, ProfileFeature};
 
-type ChatComposers = Rc<RefCell<HashMap<(Name, Id), Weak<RefCell<ChatComposer>>>>>;
+type ChatTypingStates = Rc<RefCell<HashMap<(Name, Id), Weak<RefCell<ChatTyping>>>>>;
 
 impl ChatRoom {
     pub fn send(mut room: Instance<ChatRoom>) -> impl crate::design_system::SendFn {
@@ -54,9 +54,9 @@ impl ChatRoom {
             let mut messages = Vec::new();
             if !terms.is_empty() {
                 let me = ctx.air.me();
-                let names = profiles.iter().filter_map(|instance| {
+                let names = profiles.iter().map(|instance| {
                     let profile = instance.pending().visible(ctx);
-                    Some((profile.name?, profile.username.clone()))
+                    (profile.name, profile.username.clone())
                 }).collect::<HashMap<_, _>>();
                 for instance in &rooms {
                     let room = RoomView::new(ctx, instance);
@@ -75,9 +75,14 @@ impl ChatRoom {
                         let invitations = invitations.clone();
                         let features = features.clone();
                         messages.push(((std::cmp::Reverse(message.timestamp), instance.id(), id), ListItem {
-                            avatar: Some(avatar.clone()), title: title.clone(),
-                            subtitle: format!("{} · {}\n{}", timestamp.date(), timestamp.time(), excerpt),
-                            secondary: None, badge: false, flair: None,
+                            content: ptsd::selection::SelectorItem {
+                                avatar: Some(avatar.clone()),
+                                title: title.clone(),
+                                subtitle: format!("{} · {}\n{}", timestamp.date(), timestamp.time(), excerpt),
+                                secondary: None,
+                                badge: false,
+                                flair: None,
+                            },
                             action: Some(Action::custom(move |ctx: &mut Context, theme: &Theme| {
                                 // A result can become stale between its last refresh and the tap.
                                 let visible = {
@@ -140,14 +145,14 @@ impl ChatRoom {
 
         let mut profiles = room_data.members.clone().into_iter()
             .map(|name| Profile::from_name(ctx, name))
-            .filter(|profile| profile.pending().name != Some(my_name)).collect::<Vec<_>>();
+            .filter(|profile| profile.pending().name != my_name).collect::<Vec<_>>();
         let did_i_block = if !is_group && profiles.len() == 1 {
             let profile = profiles[0].pending().visible(ctx);
-            Block::did_i_block(ctx, profile.name.unwrap()).then_some(profile.username.to_string())
+            Block::did_i_block(ctx, profile.name).then_some(profile.username.to_string())
         } else {None};
         let am_i_blocked = if !is_group && profiles.len() == 1 {
             let profile = profiles[0].pending().visible(ctx);
-            Block::am_i_blocked(ctx, profile.name.unwrap()).then_some(profile.username.to_string())
+            Block::am_i_blocked(ctx, profile.name).then_some(profile.username.to_string())
         } else {None};
         let restriction = crate::Moderation::restriction(ctx);
         let restriction_action = restriction.as_ref().filter(|_| !has_left).map(|_| (
@@ -215,7 +220,7 @@ impl ChatRoom {
                 )).show(ctx, theme);
             })
         }));
-        let composer = ChatComposer::get(ctx, room.id());
+        let typing = ChatTyping::get(ctx, room.id());
         let footer = match notice {
             Some(notice) => Bumper::Alert {notice, action: restriction_action},
             None => Bumper::input("Message...",
@@ -223,23 +228,44 @@ impl ChatRoom {
                 |_: &mut Context, value: &mut String| value.is_empty()),
         };
         let identity = Some(room.id().to_string());
-        let lifecycle = Box::new(move |ctx: &mut Context, theme: &Theme, _: Option<crate::NavFn>, _: usize| -> PageCallbacks {
+        let lifecycle = Box::new(move |
+            ctx: &mut Context, theme: &Theme, _: Option<Box<dyn Callback>>, _: usize,
+        | -> PageCallbacks {
             let read_room = room.clone();
             let mut reads = reads.clone();
             let received = received.clone();
             let on_show = Box::new(move |ctx: &mut Context| {
-            let data = read_room.pending();
-            if !data.members.contains(&ctx.air.me())
-                || data.acceptance(ctx.air.me()) != Some(true) {return;}
-            drop(data);
-            let unread = {
-                let reads = reads.pending();
-                received.iter().copied().filter(|id| !reads.read.contains(id)).collect::<Vec<_>>()
-            };
-            if !unread.is_empty() {reads.send(unread);}
-        });
+                let data = read_room.pending();
+                if !data.members.contains(&ctx.air.me())
+                    || data.acceptance(ctx.air.me()) != Some(true) {return;}
+                drop(data);
+                let unread = {
+                    let reads = reads.pending();
+                    received.iter().copied().filter(|id| !reads.read.contains(id)).collect::<Vec<_>>()
+                };
+                if !unread.is_empty() {reads.send(unread);}
+            });
 
-            let on_event = ChatComposer::events(ctx, theme, room.clone(), composer.clone());
+            let mut on_typing = ChatTyping::events(ctx, room.clone(), typing.clone());
+            let typing = typing.clone();
+            let room = room.clone();
+            let event_theme = theme.clone();
+            let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
+                let consumed = on_typing(ctx, page, event);
+                if event.downcast_ref::<MessageBarEvent>() != Some(&MessageBarEvent::Capture) {
+                    return consumed;
+                }
+                typing.borrow_mut().stop_typing();
+                if crate::Moderation::restriction(ctx).is_some() || !room.pending().can_message(ctx) {
+                    return true;
+                }
+                Flow::from(Page::camera(|ctx: &mut Context, photo: Photo| {
+                    ctx.emit(ptsd::navigation::NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                        ctx.emit(crate::design_system::AttachmentEvent(SendEvent::Photo(photo.clone())));
+                    }));
+                })).show(ctx, &event_theme);
+                true
+            });
             (Some(on_event), Some(on_show), None)
         });
         Page::Content {
@@ -255,9 +281,9 @@ impl ChatRoom {
     ) -> Vec<ListItem> {
         let me = ctx.air.me();
         let query = query.to_lowercase();
-        let profiles = profiles.into_iter().filter_map(|instance| {
+        let profiles = profiles.into_iter().map(|instance| {
             let profile = instance.pending().visible(ctx);
-            Some((profile.name?, profile.username.clone()))
+            (profile.name, profile.username.clone())
         }).collect::<HashMap<Name, String>>();
         let reads = reads.into_iter().filter_map(|instance| {
             let read = instance.pending();
@@ -284,9 +310,15 @@ impl ChatRoom {
                     return query.split_whitespace().all(|term| text.contains(term)).then(|| (
                         room.messages(me).last().map_or(0, |message| message.timestamp), id,
                         ListItem {
-                            avatar: profile.map(|profile| profile.pending().avatar.clone()),
-                            title: "Message request".into(), subtitle: "Tap to preview".into(),
-                            secondary: None, action: Some(chat), badge: true, flair: None,
+                            content: ptsd::selection::SelectorItem {
+                                avatar: profile.map(|profile| profile.pending().avatar.clone()),
+                                title: "Message request".into(),
+                                subtitle: "Tap to preview".into(),
+                                secondary: None,
+                                badge: true,
+                                flair: None,
+                            },
+                            action: Some(chat),
                         },
                     ));
                 }
@@ -322,11 +354,11 @@ impl ChatRoom {
 }
 
 #[derive(Debug, Default)]
-pub struct ChatComposer {
+pub struct ChatTyping {
     typing: Option<Instance<ChatRoom>>,
 }
 
-impl ChatComposer {
+impl ChatTyping {
     pub fn typing(&mut self, ctx: &Context, room: &Instance<ChatRoom>, active: bool) {
         if !active {self.stop_typing(); return;}
         let mut room = room.clone();
@@ -338,59 +370,40 @@ impl ChatComposer {
         if let Some(mut room) = self.typing.take() {room.send(ChatRoomAction::Typing(false));}
     }
 
-    pub fn get(ctx: &Context, room: Id) -> Rc<RefCell<ChatComposer>> {
-        let sending = ctx.resource_or_default::<ChatComposers>();
-        let mut sending = sending.borrow_mut();
-        sending.retain(|_, state| state.strong_count() > 0);
+    pub fn get(ctx: &Context, room: Id) -> Rc<RefCell<ChatTyping>> {
+        let states = ctx.resource_or_default::<ChatTypingStates>();
+        let mut states = states.borrow_mut();
+        states.retain(|_, state| state.strong_count() > 0);
         let key = (ctx.air.me(), room);
-        if let Some(state) = sending.get(&key).and_then(Weak::upgrade) {return state;}
-        let state = Rc::new(RefCell::new(ChatComposer::default()));
-        sending.insert(key, Rc::downgrade(&state));
+        if let Some(state) = states.get(&key).and_then(Weak::upgrade) {return state;}
+        let state = Rc::new(RefCell::new(ChatTyping::default()));
+        states.insert(key, Rc::downgrade(&state));
         state
     }
 
-    pub fn events(
-        ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>,
-        composer: Rc<RefCell<ChatComposer>>,
-    ) -> Box<dyn crate::design_system::PageEvent> {
-        let event_theme = theme.clone();
+    pub fn events(ctx: &mut Context, room: Instance<ChatRoom>, typing: Rc<RefCell<ChatTyping>>) -> Box<dyn crate::design_system::PageEvent> {
         if crate::Moderation::restriction(ctx).is_some() || !room.pending().can_message(ctx) {
-            composer.borrow_mut().stop_typing();
+            typing.borrow_mut().stop_typing();
         }
         Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
             if event.is::<ptsd::navigation::NavigationEvent>()
                 || matches!(event.downcast_ref::<WindowEvent>(), Some(WindowEvent::Focused(false)))
                 || matches!(event.downcast_ref::<ptsd::events::TextInput>(),
                     Some(ptsd::events::TextInput::Focused(false))) {
-                composer.borrow_mut().stop_typing();
+                typing.borrow_mut().stop_typing();
             }
-            let text = event.downcast_ref::<TextInputEvent>();
-            let capture = event.downcast_ref::<MessageBarEvent>() == Some(&MessageBarEvent::Capture);
-            if text.is_none() && !capture {return false;}
+            let Some(text) = event.downcast_ref::<TextInputEvent>() else {return false;};
             let allowed = crate::Moderation::restriction(ctx).is_none() && room.pending().can_message(ctx);
-            if let Some(text) = text && let Some((field, focused)) = page.composer_state() {
+            if let Some((field, focused)) = page.composer_state() {
                 match text {
                     TextInputEvent::Changed {id, value} if *id == field => {
                         if page.focused() && allowed && focused {
-                            composer.borrow_mut().typing(ctx, &room, !value.is_empty());
-                        } else {composer.borrow_mut().stop_typing();}
+                            typing.borrow_mut().typing(ctx, &room, !value.is_empty());
+                        } else {typing.borrow_mut().stop_typing();}
                     }
-                    TextInputEvent::Submit {id} if *id == field => composer.borrow_mut().stop_typing(),
+                    TextInputEvent::Submit {id} if *id == field => typing.borrow_mut().stop_typing(),
                     _ => {}
                 }
-            }
-            if capture {
-                composer.borrow_mut().stop_typing();
-                if !allowed {return true;}
-                let camera = Page::camera(|ctx: &mut Context, photo: Photo| {
-                    ctx.emit(ptsd::navigation::NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
-                        ctx.emit(crate::design_system::AttachmentEvent(SendEvent::Photo(photo.clone())));
-                    }));
-                });
-                (Flow::new(vec![camera]).build(ctx, &event_theme))(
-                    ctx, &event_theme,
-                );
-                return true;
             }
             false
         })
@@ -398,6 +411,6 @@ impl ChatComposer {
 
 }
 
-impl Drop for ChatComposer {
+impl Drop for ChatTyping {
     fn drop(&mut self) {self.stop_typing();}
 }

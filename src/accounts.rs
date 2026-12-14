@@ -30,8 +30,6 @@ impl Event for AccountEvent {
 pub struct Accounts(Rc<RefCell<AccountState>>);
 
 impl Accounts {
-    pub fn get(ctx: &Context) -> Option<Accounts> {ctx.resource()}
-
     pub fn can_switch(&self) -> bool {self.0.borrow().profiles.len() > 1}
 
     pub fn visibility(&self) -> ProfileVisibility {
@@ -74,7 +72,7 @@ impl Accounts {
                 Bumper::stack(
                     Some("Create"), Action::flow(Flow::new(vec![Accounts::create_page()])).get(),
                     Some(("Link".into(), Action::deferred_flow(move |_: &mut Context, theme: &Theme| {
-                        Flow::new(vec![DeviceLink::scan(app.clone(), theme)])
+                        Flow::new(vec![Page::scan_device_link(app.clone(), theme)])
                     }).get())),
                 ), Offset::Start)
         })
@@ -92,7 +90,7 @@ impl Accounts {
             let visibility = state.profiles[state.selected].visibility;
             let app = state.app.clone();
             drop(state);
-            Flow::from(DeviceLink::show(ctx, visibility, app))
+            Flow::from(Page::device_link(DeviceLink::offer(ctx.air.clone(), visibility, app)))
         })
     }
 
@@ -106,16 +104,17 @@ impl Accounts {
                 move |ctx: &mut Context, _: &Theme| ctx.emit(AccountEvent::Create(visibility)),
             ))
         });
-        Page::form(vec![FormItem::new("New Profile", crate::Input::enumerator((vec![
+        
+        Page::form(vec![FormItem::optional("New Profile", crate::Input::enumerator(vec![
             (
-                "Private",
-                "Your profile details stay private. Others can personalize how you appear to them.",
+                "Private".to_string(),
+                "Your profile details stay private. Others can personalize how you appear to them.".to_string(),
             ),
             (
-                "Public",
-                "Anyone can view your profile information. Updates are visible to other people.",
+                "Public".to_string(),
+                "Anyone can view your profile information. Updates are visible to other people.".to_string(),
             ),
-        ]).into_iter().map(|(title, data)| (title.to_string(), data.to_string())).collect()), crate::InputValidation::optional())], Some(submit))
+        ]))], Some(submit))
     }
 
     pub fn load(ctx: &Context, app: String) -> Accounts {
@@ -145,16 +144,15 @@ impl Accounts {
         let account = &state.profiles[state.selected];
         account.secret.is_some() && match account.visibility {
             ProfileVisibility::Private => !account.air.instances::<Profile>().list().values()
-                .any(|profile| profile.pending().name == Some(account.air.me())),
+                .any(|profile| profile.pending().name == account.air.me()),
             ProfileVisibility::Public => PublicProfile::find(&account.air, account.air.me()).is_none(),
         }
     }
 
-    pub fn import(&self, ctx: &Context, link: &DeviceLink) -> Result<(), String> {
-        let (secret, visibility) = link.credentials()?;
-        self.0.borrow_mut().insert(ctx, secret, visibility)?;
-        link.imported();
-        Ok(())
+    pub fn import(&self, ctx: &Context, link: &DeviceLink) {
+        let (secret, visibility) = link.credentials().unwrap();
+        self.0.borrow_mut().insert(ctx, secret, visibility);
+        link.complete();
     }
 
 }
@@ -221,17 +219,13 @@ impl<A: App> crate::Controller for AccountHost<A> {
             return vec![];
         }
         if let Some(change) = event.downcast_ref::<AccountEvent>() {
-            let result = match change {
+            match change {
                 AccountEvent::Import(link) => {
-                    if !link.active(ctx) {return vec![];}
-                    self.accounts.import(ctx, link)
+                    if !link.active(ctx.air.me()) {return vec![];}
+                    self.accounts.import(ctx, link);
                 }
                 AccountEvent::Switch(index) => self.accounts.0.borrow_mut().save(ctx, *index, None),
                 AccountEvent::Create(visibility) => self.accounts.0.borrow_mut().create(ctx, *visibility),
-            };
-            if let Err(error) = result {
-                ctx.emit(NavigationEvent::Error(error));
-                return vec![];
             }
             self.reload(ctx);
         } else {return vec![event];}
@@ -314,26 +308,24 @@ struct AccountState {
     selected: usize,
 }
 impl AccountState {
-    pub fn save(&mut self, ctx: &Context, selected: usize, addition: Option<(Secret, ProfileVisibility)>) -> Result<(), String> {
+    pub fn save(&mut self, ctx: &Context, selected: usize, addition: Option<(Secret, ProfileVisibility)>) {
         let mut profiles = self.profiles.iter().map(|profile| {
             (profile.secret.clone(), profile.visibility)
         }).collect::<Vec<_>>();
         if let Some((secret, visibility)) = &addition {
             profiles.push((Some(secret.clone()), *visibility));
         }
-        if selected >= profiles.len() {return Err("This profile is unavailable.".into());}
         ctx.hardware.set_cache(&self.key, &Data::Text(
             serde_json::to_string(&StoredAccounts {profiles, selected}).unwrap(),
-        ))?;
+        )).unwrap();
         if let Some((secret, visibility)) = addition {
             let air = self.profiles[0].air.with_identity(secret.clone());
             self.profiles.push(Account {secret: Some(secret), visibility, air});
         }
         self.selected = selected;
-        Ok(())
     }
 
-    pub fn create(&mut self, ctx: &Context, visibility: ProfileVisibility) -> Result<(), String> {
+    pub fn create(&mut self, ctx: &Context, visibility: ProfileVisibility) {
         let secret = Secret::new();
         let air = ctx.air.with_identity(secret.clone());
         match visibility {
@@ -343,7 +335,7 @@ impl AccountState {
         self.insert(ctx, secret, visibility)
     }
 
-    pub fn insert(&mut self, ctx: &Context, secret: Secret, visibility: ProfileVisibility) -> Result<(), String> {
+    pub fn insert(&mut self, ctx: &Context, secret: Secret, visibility: ProfileVisibility) {
         let index = self.profiles.iter().position(|profile| profile.air.me() == secret.name())
             .unwrap_or(self.profiles.len());
         self.save(ctx, index, (index == self.profiles.len()).then_some((secret, visibility)))

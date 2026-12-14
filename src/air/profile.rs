@@ -1,7 +1,9 @@
 use prism::{Context, air::{Air, Metadata, Contract, Id, Name, Instance}};
+use ptsd::Invitations;
 use rand::{seq::SliceRandom, Rng};
 use serde::{Deserialize, Serialize};
 
+use crate::blocking::Block;
 use crate::design_system::AvatarContent;
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
@@ -13,7 +15,7 @@ pub enum ProfileAction {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Profile {
-    pub name: Option<Name>,
+    pub name: Name,
     pub username: String,
     pub about: String,
     pub avatar: AvatarContent,
@@ -30,7 +32,7 @@ impl Contract for Profile {
 
     fn init(init: Name, _metadata: Metadata) -> Self {
         Profile {
-            name: Some(init), username: "Orange Profile".to_string(), about: String::new(),
+            name: init, username: "Orange Profile".to_string(), about: String::new(),
             avatar: AvatarContent::default(), init: false, terms_of_service_accepted: false,
         }
     }
@@ -47,7 +49,7 @@ impl Contract for Profile {
                 }
             }
             ProfileAction::AcceptTermsOfService => {
-                if self.name == Some(metadata.signer) {self.terms_of_service_accepted = true;}
+                if self.name == metadata.signer {self.terms_of_service_accepted = true;}
             }
         }
     }
@@ -71,7 +73,7 @@ impl Profile {
 
     pub fn for_air(air: &Air, name: Name) -> Instance<Profile> {
         air.instances::<Profile>().list().into_values()
-            .find(|profile| profile.pending().name == Some(name)).unwrap_or_else(|| {
+            .find(|profile| profile.pending().name == name).unwrap_or_else(|| {
                 let mut profile = air.instances::<Profile>().create(name);
                 profile.send(ProfileAction::Initialize(Username::generate()));
                 profile
@@ -80,7 +82,7 @@ impl Profile {
 
     pub fn visible(&self, ctx: &mut Context) -> Profile {
         let mut profile = self.clone();
-        if let Some(name) = self.name && let Some(public) = PublicProfile::find(&ctx.air, name) {
+        if let Some(public) = PublicProfile::find(&ctx.air, self.name) {
             let public = public.pending();
             profile.username = public.username.clone();
             profile.avatar = public.avatar.clone();
@@ -89,12 +91,40 @@ impl Profile {
         profile
     }
 
-    pub fn try_from_name(ctx: &mut Context, name: Name) -> Option<Instance<Profile>> {
-        ctx.air.instances::<Profile>().list().iter_mut().find_map(|profile| {
-            if profile.1.pending().name == Some(name) {Some(profile.1.clone())} else {None}
-        })
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContactInvitations {
+    invitations: Option<Invitations<Name>>,
+}
+
+impl ContactInvitations {
+    pub fn new(invitations: Invitations<Name>) -> Self {
+        ContactInvitations {invitations: Some(invitations)}
     }
 
+    pub fn contact_url(&self, name: Name) -> String {
+        self.invitations.as_ref()
+            .map_or_else(|| name.to_string(), |invitations| invitations.url(name))
+    }
+
+    pub fn parse_contact(&self, value: &str) -> Option<Name> {
+        match &self.invitations {
+            Some(invitations) => invitations.parse_invite(value)
+                .or_else(|| value.trim().parse().ok()),
+            None => value.trim().parse().ok(),
+        }
+    }
+
+    pub fn validate_contact(&self, ctx: &mut Context, value: &str, excluded: &[Name], allow_self: bool) -> Result<Name, &'static str> {
+        let name = self.parse_contact(value).ok_or("Enter a valid AirName or contact link.")?;
+        if !allow_self && name == ctx.air.me() {return Err("You cannot add yourself as a contact.");}
+        if excluded.contains(&name) {return Err("Already in this group.");}
+        if Block::am_i_blocked(ctx, name) {
+            return Err("This user blocked you. You cannot add them as a contact.");
+        }
+        Ok(name)
+    }
 }
 
 pub struct Username;

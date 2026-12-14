@@ -8,11 +8,10 @@ use std::collections::HashSet;
 use crate::closure::{FormSubmit, ValidityFn};
 use crate::design_system::{AvatarIconStyle, Header, HeaderIcon, Icons, ProfileView, Theme};
 use crate::form::{FormItem, FormValues, State};
-use crate::items::{Action, ActionItem, Display, Input, InputValidation, Item, ListItem};
+use crate::items::{Action, ActionItem, Display, Input, Item, ListItem};
 use crate::messages::{ChatRoom, ChatRoomAction, RoomView};
 use crate::air::profile::{Profile, ProfileAction, PublicProfile};
-use crate::{Bumper, ContactInvitations, Flow, FormComplete, FormValidState,
-    ListWatch, Page};
+use crate::{Bumper, ContactInvitations, Flow, FormComplete, ListWatch, Page};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileFeature {Message, Mute, Block, Report}
@@ -32,7 +31,7 @@ impl Profile {
                     ctx.emit(crate::design_system::TextInputEvent::Changed {
                         id: input_id, value: value.to_string(),
                     });
-                    return FormComplete::Action(Action::None);
+                    return FormComplete::Stay;
                 }
             };
             let profile = Profile::from_name(ctx, name);
@@ -62,12 +61,12 @@ impl Profile {
 
     pub fn to_view(&self) -> ProfileView {
         ProfileView {
-            name: self.name.unwrap(), username: self.username.clone(), pfp: self.avatar.clone(),
+            name: self.name, username: self.username.clone(), pfp: self.avatar.clone(),
         }
     }
 
     pub fn name(&self) -> String {
-        let c: Vec<_> = self.name.unwrap().to_string().chars().collect();
+        let c: Vec<_> = self.name.to_string().chars().collect();
         format!(
             "{}...{}", c[..17].iter().collect::<String>(),
             c[c.len() - 4..].iter().collect::<String>()
@@ -80,7 +79,7 @@ impl Profile {
         features: Vec<ProfileFeature>,
     ) -> Page {
         let visible = profile.pending().visible(ctx);
-        let name = visible.name.unwrap();
+        let name = visible.name;
         let is_me = name == ctx.air.me();
 
         let mut display =
@@ -103,14 +102,12 @@ impl Profile {
             }
             if actions.is_empty() {vec![]} else {vec![Display::Actions {actions, as_icons: true}]}
         }));
-        display.push(Display::Cta {
+        if !visible.about.is_empty() {
+            display.push(Display::Cta {
                 label: "About me".into(), data: None,
-                instructions: match visible.about.is_empty() {
-                    true => "No bio yet.".to_string(),
-                    false => visible.about.to_string(),
-                },
-                actions: vec![],
+                instructions: visible.about.to_string(), actions: vec![],
             });
+        }
         display.extend(contact.unwrap_or_else(|| vec![Display::airname(
             name, Page::display_qr_code(
                 "Share AirName", &name.to_string(), "Scan to share AirName.", ctx.window.is_mobile,
@@ -149,18 +146,16 @@ impl Profile {
     ) -> Page {
         let p = (*profile.pending()).clone();
         let mut profile = profile;
-        let avatar = FormItem::new("Avatar", Input::avatar_picker(
+        let avatar = FormItem::optional("Avatar", Input::avatar_picker(
             p.avatar.clone(), Some((Icons::Edit, AvatarIconStyle::Secondary)),
-        ), InputValidation::optional());
-        let username = FormItem::new("Username", Input::text(
+        ));
+        let username = FormItem::required("Username", Input::text(
             Uuid::new_v4(), "Username", None, true, Some(p.username.clone()), None,
-        ), InputValidation::required());
+        ));
         let closure = Box::new(move |ctx: &mut Context, objects: &FormValues| {
-            let name = profile.pending().name.unwrap();
+            let name = profile.pending().name;
             if name != ctx.air.me() && PublicProfile::find(&ctx.air, name).is_some() {
-                return FormComplete::Error(
-                    "Only the profile owner can edit this public profile.".into(),
-                );
+                return FormComplete::Stay;
             }
             if let Some(State::Text(result)) = objects.get(1) && *result != profile.pending().username {
                 profile.send(ProfileAction::ChangeUsername(result.to_string()));
@@ -174,7 +169,7 @@ impl Profile {
             FormComplete::Continue
         }) as Box<dyn FormSubmit>;
 
-        let my_name = p.name.unwrap();
+        let my_name = p.name;
         let display = display.unwrap_or_else(|| if is_me {
             vec![Display::airname(my_name, Page::display_qr_code(
                 "Share AirName", &my_name.to_string(), "Scan to share AirName.", is_mobile,
@@ -186,9 +181,9 @@ impl Profile {
         Page::Edit {
             title: if is_me {"My profile"} else {"Edit profile"}.into(),
             header,
-            items: vec![avatar, username, FormItem::new("About me", Input::text(
+            items: vec![avatar, username, FormItem::optional("About me", Input::text(
                 Uuid::new_v4(), "About me", None, true, Some(p.about), None,
-            ), InputValidation::optional())],
+            ))],
             display, on_save: closure,
         }
     }
@@ -211,25 +206,25 @@ impl PublicProfile {
         });
         let username_validation = username_validation.unwrap_or_else(|| Box::new(
             |_: &mut Context, state: State| {
-                let State::Text(username) = state else {return FormValidState::Invalid;};
+                let State::Text(username) = state else {return Err(String::new());};
                 if username.trim().is_empty() {
-                    FormValidState::Invalid
-                } else {FormValidState::Valid}
+                    Err(String::new())
+                } else {Ok(String::new())}
             },
         ));
-        let avatar = FormItem::new("Avatar", Input::avatar_with_id(
+        let avatar = FormItem::optional("Avatar", Input::avatar_with_id(
             avatar_id, initial.avatar, Some((Icons::Edit, AvatarIconStyle::Secondary)),
             Some(avatar_action),
-        ), InputValidation::optional());
+        ));
         let username = FormItem::new("Username", Input::text(
             Uuid::new_v4(), "Username", None, true, Some(initial.username), None,
-        ), Box::new(InputValidation::new(username_validation)));
-        let about = FormItem::new("About me", Input::text(
+        ), username_validation);
+        let about = FormItem::optional("About me", Input::text(
             Uuid::new_v4(), "About me", None, true, Some(initial.about), None,
-        ), InputValidation::optional());
+        ));
         let save = Box::new(move |ctx: &mut Context, values: &FormValues| {
             if profile.pending().name != ctx.air.me() {
-                return FormComplete::Error("Only the profile owner can edit this profile.".into());
+                return FormComplete::Stay;
             }
             if let Some(State::Text(value)) = values.get(1) && value.trim().is_empty() {
                 return FormComplete::Stay;
@@ -273,7 +268,7 @@ impl Profile {
         let me = ctx.air.me();
         let query = query.to_lowercase();
         let mut entries = profiles.into_iter().filter_map(|instance| {
-            let name = instance.pending().name?;
+            let name = instance.pending().name;
             if name == me {return None;}
             let profile = instance.pending().visible(ctx);
             let text = format!("{} {}", profile.username, name).to_lowercase();
@@ -286,7 +281,7 @@ impl Profile {
                     })), false, None),
             ))
         }).collect::<Vec<_>>();
-        entries.sort_by_cached_key(|(name, entry)| (entry.title.to_lowercase(), *name));
+        entries.sort_by_cached_key(|(name, entry)| (entry.content.title.to_lowercase(), *name));
         entries.into_iter().map(|(_, entry)| entry).collect()
     }
 }
@@ -305,13 +300,13 @@ impl ChatRoom {
 
     pub fn submit_message(invitations: ContactInvitations, features: Vec<ProfileFeature>) -> Box<dyn crate::FormSubmit> {
         Box::new(move |ctx: &mut Context, values: &crate::FormValues| {
-            if let Some(reason) = crate::Moderation::restriction(ctx) {
-                return crate::FormComplete::Error(reason);
+            if crate::Moderation::restriction(ctx).is_some() {
+                return crate::FormComplete::Stay;
             }
             let recipients = ChatRoom::recipients(values, 0);
             if recipients.is_empty() {return crate::FormComplete::Stay;}
             if recipients.iter().any(|name| Block::am_i_blocked(ctx, *name)) {
-                return crate::FormComplete::Error("A selected user has blocked you.".into());
+                return crate::FormComplete::Stay;
             }
             let room = ChatRoom::create(ctx, recipients);
             crate::FormComplete::Replace(Box::new(Page::messaging(
@@ -322,16 +317,16 @@ impl ChatRoom {
 
     pub fn submit_members(mut room: Instance<ChatRoom>) -> Box<dyn crate::FormSubmit> {
         Box::new(move |ctx: &mut Context, values: &crate::FormValues| {
-            if let Some(reason) = crate::Moderation::restriction(ctx) {
-                return crate::FormComplete::Error(reason);
+            if crate::Moderation::restriction(ctx).is_some() {
+                return crate::FormComplete::Stay;
             }
             if !room.pending().members.contains(&ctx.air.me()) {
-                return crate::FormComplete::Error("You are no longer a member of this group.".into());
+                return crate::FormComplete::Stay;
             }
             let names = ChatRoom::recipients(values, 0);
             if names.is_empty() {return crate::FormComplete::Stay;}
             if names.iter().any(|name| Block::am_i_blocked(ctx, *name)) {
-                return crate::FormComplete::Error("A selected user has blocked you.".into());
+                return crate::FormComplete::Stay;
             }
             ChatRoom::add_members(ctx, &mut room, names);
             crate::FormComplete::Action(Action::custom(|ctx: &mut Context, _: &Theme| {
@@ -342,11 +337,11 @@ impl ChatRoom {
 
     pub fn save_group(mut room: Instance<ChatRoom>) -> Box<dyn crate::FormSubmit> {
         Box::new(move |ctx: &mut Context, values: &crate::FormValues| {
-            if let Some(reason) = crate::Moderation::restriction(ctx) {
-                return crate::FormComplete::Error(reason);
+            if crate::Moderation::restriction(ctx).is_some() {
+                return crate::FormComplete::Stay;
             }
             if !room.pending().members.contains(&ctx.air.me()) {
-                return crate::FormComplete::Error("You are no longer a member of this group.".into());
+                return crate::FormComplete::Stay;
             }
             if let Some(crate::State::Avatar(photo)) = values.get(0)
                 && *photo != room.pending().group.as_ref().unwrap().photo {
@@ -459,17 +454,17 @@ impl ChatRoom {
         let saved = room.pending().group.clone().unwrap();
         Page::Edit {
             title: "Edit group".into(), header: None,
-            items: vec![FormItem::new("Group photo", Input::avatar_picker(
+            items: vec![FormItem::optional("Group photo", Input::avatar_picker(
                 saved.photo, Some((Icons::Edit, AvatarIconStyle::Secondary)),
-            ), InputValidation::optional()), FormItem::new("Group name", Input::text(
+            )), FormItem::new("Group name", Input::text(
                 Uuid::new_v4(), "Group name", None, true, Some(saved.name), None,
-            ), Box::new(InputValidation::new(|_: &mut Context, state: State| {
-                let State::Text(name) = state else {return FormValidState::Invalid;};
-                    if name.trim().is_empty() {FormValidState::Invalid}
+            ), Box::new(|_: &mut Context, state: State| {
+                let State::Text(name) = state else {return Err(String::new());};
+                    if name.trim().is_empty() {Err(String::new())}
                     else if name.trim().chars().count() > 80 {
-                        FormValidState::InvalidWithData("Use 80 characters or fewer.".into())
-                    } else {FormValidState::Valid}
-                })))], display: vec![], on_save: ChatRoom::save_group(room),
+                        Err("Use 80 characters or fewer.".into())
+                    } else {Ok(String::new())}
+                }))], display: vec![], on_save: ChatRoom::save_group(room),
         }
     }
 

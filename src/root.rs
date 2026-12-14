@@ -28,24 +28,27 @@ pub struct RootInfo {
 
 impl RootInfo {
     pub fn messages(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>, features: Vec<ProfileFeature>) -> Self {
-        let page = Root::messages(ctx, &ContactInvitations::new(invitations.clone()), features);
+        let page = Page::root_messages(ctx, &ContactInvitations::new(invitations.clone()), features);
         let badge = RoomReadState::badge(&ctx.air, &ctx.hardware);
         RootInfo {
             icon: RootIcon::Icon(Icons::Messages), label: "Messages".into(),
-            page: page.0.build(ctx, theme, true, None, 1), badge,
+            page: page.build(ctx, theme, true, None, 1), badge,
         }
     }
 
     pub fn contacts(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>, features: Vec<ProfileFeature>) -> Self {
-        let page = Root::contacts(&ContactInvitations::new(invitations.clone()), features);
+        let page = Page::root_contacts(&ContactInvitations::new(invitations.clone()), features);
         RootInfo {
             icon: RootIcon::Icon(Icons::Group), label: "Contacts".into(),
-            page: page.0.build(ctx, theme, true, None, 1), badge: false.into(),
+            page: page.build(ctx, theme, true, None, 1), badge: false.into(),
         }
     }
 
-    pub fn profile(ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>, mode: ProfileMode, badge: fn(&Air, &Hardware) -> Watch<bool>) -> Self {
-        let accounts = Accounts::get(ctx);
+    pub fn profile(
+        ctx: &mut Context, theme: &Theme, invitations: &Invitations<prism::air::Name>,
+        mode: ProfileMode, badge: fn(&Air, &Hardware) -> Watch<bool>,
+    ) -> Self {
+        let accounts = ctx.resource::<Accounts>();
         let avatar = if accounts.as_ref().is_some_and(|a| a.visibility() == ProfileVisibility::Public) {
             Watch::new(
                 profile::PublicProfile::me(&ctx.air).coalesced(),
@@ -58,51 +61,39 @@ impl RootInfo {
                 |profile| profile.pending().avatar.clone(),
             )
         };
-        let page = Root::profile(ctx, &ContactInvitations::new(invitations.clone()), mode, badge);
+        let page = Page::root_profile(ctx, &ContactInvitations::new(invitations.clone()), mode, badge);
         let badge = match (accounts, mode) {
             (Some(accounts), ProfileMode::Multiple) => accounts.badge(ctx, badge),
             _ => false.into(),
         };
         RootInfo {
             icon: RootIcon::Avatar(avatar), label: "Profile".into(),
-            page: page.0.build(ctx, theme, true, None, 1), badge,
+            page: page.build(ctx, theme, true, None, 1), badge,
         }
     }
 
-    pub fn icon(ctx: &mut Context, theme: &Theme, icon: Icons, label: &str, page: Root, badge: impl Into<Watch<bool>>) -> RootInfo {
+    pub fn icon(ctx: &mut Context, theme: &Theme, icon: Icons, label: &str, page: Page, badge: impl Into<Watch<bool>>) -> RootInfo {
         RootInfo {
             icon: RootIcon::Icon(icon), label: label.into(),
-            page: page.0.build(ctx, theme, true, None, 1), badge: badge.into(),
+            page: page.build(ctx, theme, true, None, 1), badge: badge.into(),
         }
     }
 
     pub fn avatar(
         ctx: &mut Context, theme: &Theme, avatar: impl Into<Watch<AvatarContent>>, label: &str,
-        page: Root, badge: impl Into<Watch<bool>>,
+        page: Page, badge: impl Into<Watch<bool>>,
     ) -> RootInfo {
         RootInfo {
             icon: RootIcon::Avatar(avatar.into()), label: label.into(),
-            page: page.0.build(ctx, theme, true, None, 1), badge: badge.into(),
+            page: page.build(ctx, theme, true, None, 1), badge: badge.into(),
         }
     }
 }
 
-pub struct Root(pub Page);
-impl Root {
-    pub fn new(
-        title: &str, items: Vec<Display>, header: Option<HeaderIcon>,
-        bumper_a: Option<(String, Action)>, bumper_b: Option<(String, Action)>,
-    ) -> Self {
-        Root(Page::root(
-            title, vec![], items, header, bumper_a, bumper_b,
-        ))
-    }
-
-    pub fn custom(page: Page) -> Self { Root(page) }
-
-    pub fn contacts(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Root {
+impl Page {
+    pub fn root_contacts(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Page {
         let invitations = invitations.clone();
-        Root(Page::watching((ListWatch::<Profile>::default(), ListWatch::<profile::PublicProfile>::default()),
+        Page::watching((ListWatch::<Profile>::default(), ListWatch::<profile::PublicProfile>::default()),
             move |ctx: &mut Context, _theme: &Theme, (profiles, _): (Vec<Instance<Profile>>, _)| {
                 let items = Profile::list_items(&invitations, ctx, profiles, features.clone(), "");
                 let search = Action::flow(Flow::from(
@@ -117,11 +108,11 @@ impl Root {
                     None, items, Some("No contacts yet.\nGet started by adding a friend."),
                 )], Some(HeaderIcon {icon: Icons::Search, action: search, badge: false.into()}),
                 Some(("New Contact".into(), new_contact)), None)
-            }))
+            })
     }
 
-    pub fn profile(ctx: &mut Context, invitations: &ContactInvitations, mode: ProfileMode, badge: fn(&Air, &Hardware) -> Watch<bool>) -> Root {
-        let accounts = Accounts::get(ctx);
+    pub fn root_profile(ctx: &mut Context, invitations: &ContactInvitations, mode: ProfileMode, badge: fn(&Air, &Hardware) -> Watch<bool>) -> Page {
+        let accounts = ctx.resource::<Accounts>();
         let public = accounts.as_ref().is_some_and(|a| a.visibility() == ProfileVisibility::Public);
         let accounts = match mode {
             ProfileMode::Single => None,
@@ -141,7 +132,7 @@ impl Root {
             icon: Icons::Accounts, action: accounts.picker_action(badge),
             badge: accounts.badge(ctx, badge),
         });
-        let page = if public {
+        if public {
             Page::watching(ContractWatch::new(profile::PublicProfile::me(&ctx.air)),
                 move |_: &mut Context, _: &Theme, profile| {
                     profile::PublicProfile::editing(
@@ -156,14 +147,13 @@ impl Root {
                         account_icon.clone(),
                     )
                 })
-        };
-        Root(page)
+        }
     }
 
-    pub fn messages(ctx: &mut Context, invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Root {
+    pub fn root_messages(ctx: &mut Context, invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Page {
         ctx.air.instances::<ChatRoom>().notify_new(true);
         let invitations = invitations.clone();
-        Root(Page::watching((crate::Moderation::get(ctx)
+        Page::watching((crate::Moderation::get(ctx)
             .map(|_| ListWatch::<crate::moderation::contracts::BanRegistry>::default()), (
             ListWatch::<ChatRoom>::default(), ListWatch::<Profile>::default(),
             ListWatch::<RoomReadState>::default(),
@@ -195,6 +185,6 @@ impl Root {
                 Page::root("Messages", vec![], display,
                     Some(HeaderIcon {icon: Icons::Search, action: search, badge: false.into()}),
                     Some(("New Message".into(), new_message)), None)
-            }))
+            })
     }
 }

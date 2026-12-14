@@ -17,7 +17,7 @@ impl TermsOfService {
             items.push(Item::Display(Display::text(&text)));
         }
 
-        let accounts = Accounts::get(ctx).filter(|accounts| accounts.can_switch());
+        let accounts = ctx.resource::<Accounts>().filter(|accounts| accounts.can_switch());
         Page::Content {
             header: Header::Home {
                 title: "Terms of Service".into(),
@@ -41,6 +41,6 @@ impl TermsOfService {
 
     pub fn accepted(profile: &Instance<Profile>, owner: Name) -> bool {
         let current = profile.pending();
-        current.name == Some(owner) && current.terms_of_service_accepted
+        current.name == owner && current.terms_of_service_accepted
     }
 }

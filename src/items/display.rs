@@ -144,20 +144,6 @@ impl Display {
         Display::Messages {messages, group, room: false}
     }
 
-    pub fn room_messages(messages: Vec<MessageView>) -> Self {
-        Display::Messages {messages, group: false, room: true}
-    }
-
-    pub fn alert_blocked(ctx: &mut Context, profile: &Instance<Profile>) -> Option<Self> {
-        let name = profile.pending().name.unwrap();
-        match (name == ctx.air.me(), Block::did_i_block(ctx, name), Block::am_i_blocked(ctx, name))
-        {
-            (false, true, _) => Some(Display::alert("You blocked this user.")),
-            (false, _, true) => Some(Display::alert("This user blocked you.")),
-            _ => None,
-        }
-    }
-
     pub fn weight(&self) -> usize {
         match self {
             Display::Deferred {count, ..} => *count,
@@ -240,7 +226,7 @@ impl Display {
                 vec![theme.avatar_display(content.clone(), *flair)]
             }
             Display::Actions { actions, as_icons } if *as_icons => {
-                vec![theme.icon_actions(actions.iter().map(ActionItem::icon_action).collect())]
+                vec![theme.icon_actions(actions.iter().map(|action| (action.3, action.0.get())).collect())]
             }
             Display::Actions { actions, .. } => vec![
                 theme.quick_actions(
@@ -253,7 +239,11 @@ impl Display {
                 ),
             ],
             Display::Messages {messages, group, room} => vec![
-                ReceivedMedia::build(ctx, theme, messages.clone(), *group, *room),
+                {
+                    let messages = messages.iter().cloned()
+                        .map(|view| ReceivedMedia::protect_view(view, ctx)).collect();
+                    theme.message_group(ctx, messages, *group, *room)
+                },
             ],
             Display::Typing {room} => {
                 let air = ctx.air.clone();

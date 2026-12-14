@@ -214,7 +214,7 @@ impl Message {
                     Display::table("Info", info, Some(actions)),
                 ]
             } else {
-                vec![Display::instructions("This message is no longer available.")]
+                vec![]
             }, None, Bumper::None, Offset::Start)
         })
     }

@@ -87,7 +87,13 @@ impl Contract for ChatRoom {
             }
             ChatRoomAction::Send(_, MessageContent::System(_)) => return None,
             ChatRoomAction::Send(id, body) => {
-                return Some(self.append(id, body, metadata));
+                let id = Id::hash(&(metadata.signer, id));
+                self.typing.retain(|name| *name != metadata.signer);
+                self.messages.push(Message {
+                    author: metadata.signer, timestamp: metadata.timestamp, body, id,
+                    hidden_from: Vec::new(),
+                });
+                return Some(id);
             }
             ChatRoomAction::DeleteMessage(id) => {
                 if let Some(i) = self.messages.iter().position(|stored| stored.id == id) {
@@ -241,16 +247,6 @@ impl ChatRoom {
             room.share(recipient);
             for clip in &clips {clip.share(recipient);}
         }
-    }
-
-    pub fn append(&mut self, id: Id, body: MessageContent, metadata: Metadata) -> Id {
-        let id = Id::hash(&(metadata.signer, id));
-        self.typing.retain(|name| *name != metadata.signer);
-        self.messages.push(Message {
-            author: metadata.signer, timestamp: metadata.timestamp, body, id,
-            hidden_from: Vec::new(),
-        });
-        id
     }
 
     pub fn append_system(&mut self, notice: SystemMessage, metadata: Metadata) {
