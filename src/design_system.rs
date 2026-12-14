@@ -2,7 +2,7 @@ pub use prism::Context;
 pub use ptsd::{colors, Color, image};
 pub use ptsd::utils::{Assets, Timestamp, ValidationFn};
 pub use ptsd::icons::Icons;
-pub use ptsd::avatar::{AvatarContent, AvatarIconStyle, AvatarValue};
+pub use ptsd::avatar::{AvatarContent, AvatarIconStyle};
 pub use ptsd::number::{Number, Watch};
 pub use ptsd::media::{
     Photo, Video, VideoClip, Sticker, StickerPack, Gif, MessageContent, SystemMessage,
@@ -10,7 +10,7 @@ pub use ptsd::media::{
     PhotoCaptured,
 };
 pub use ptsd::content::{Content, ContentChildren, FormEvent};
-pub use ptsd::input::{TextInputEvent, MessageBarEvent};
+pub use ptsd::input::{TextInputEvent, MessageBarEvent, SendFn};
 use prism::air::{Id, Name};
 use prism::drawable::Drawable;
 use prism::events::ListenCallback;
@@ -21,7 +21,7 @@ use uuid::Uuid;
 use std::{any::Any, fmt::Debug, ops::Range, rc::Rc};
 
 pub use crate::design::PageView;
-use crate::design::{Control, Controller, PageSurface};
+use crate::design::{Control, PageSurface};
 use crate::moderation::media::MediaState;
 
 pub type PageCallbacks = (
@@ -40,8 +40,7 @@ pub struct ProfileView {
 pub struct MessageView {
     pub id: Id,
     pub body: MessageContent,
-    pub state: MediaState,
-    pub progress: Option<MediaProgress>,
+    pub media: Watch<(MediaState, Option<MediaProgress>)>,
     pub timestamp: Timestamp,
     pub author: ProfileView,
     pub status: Option<String>,
@@ -67,7 +66,6 @@ callback!(DisplayContent, Fn(&mut Context, &Theme, Range<usize>) -> Vec<crate::D
 callback!(PageLifecycle, Fn(&mut Context, &Theme, Option<crate::NavFn>, usize) -> PageCallbacks);
 callback!(PageEvent, FnMut(&mut Context, &mut PageView, &dyn prism::events::DynEvent) -> bool);
 callback!(QrCodeFound, FnMut(&mut Context, String));
-callback!(SendFn, FnMut(&mut Context, &mut String));
 
 pub trait ValidFn: for<'a> Validate<&'a mut String, bool> {}
 impl<V: for<'a> Validate<&'a mut String, bool>> ValidFn for V {}
@@ -76,18 +74,25 @@ impl Debug for dyn ValidFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {f.write_str("ValidFn")}
 }
 
+impl ptsd::Validate<&mut String, bool> for Box<dyn ValidFn> {
+    fn validate(&mut self, ctx: &mut Context, value: &mut String) -> bool {
+        self.as_mut().validate(ctx, value)
+    }
+    fn change(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<()>> + '_>> {
+        self.as_mut().change()
+    }
+}
+
 macro_rules! constructors {
     ($($(#[$attribute:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $result:ty;)+) => {
         pub trait DesignSystem: Debug + Any {
             fn new(config: crate::ChkTheme, assets: Assets) -> Self where Self: Sized;
-            fn controller_ref<'a>(&self, view: &'a dyn Drawable) -> Option<&'a dyn Controller>;
-            fn controller_mut<'a>(&self, view: &'a mut dyn Drawable) -> Option<&'a mut dyn Controller>;
             fn colors(&self) -> &ptsd::ColorResources;
             fn image(&self, name: &str) -> Option<prism::hardware::Image>;
             fn image_names(&self) -> Vec<String>;
             fn with_image(&self, name: &str, image: prism::hardware::Image) -> Box<dyn DesignSystem>;
             fn fonts(&self) -> &ptsd::FontResources;
-            fn page(&self, theme: &Theme, header: Header, content: Content, footer: Option<Bumper>, disabled: bool, edge_to_edge: bool) -> Box<dyn PageSurface>;
+            fn page(&self, theme: &Theme, header: Header, content: Content, footer: Option<Bumper>, disabled: bool, edge_to_edge: bool) -> PageSurface;
             $($(#[$attribute])* fn $name(&self, theme: &Theme, $($arg: $ty),*) -> $result;)+
         }
 
@@ -105,12 +110,6 @@ macro_rules! constructors {
             pub fn image_names(&self) -> Vec<String> {self.0.image_names()}
             pub fn downcast_ref<D: DesignSystem>(&self) -> Option<&D> {
                 (self.0.as_ref() as &dyn Any).downcast_ref()
-            }
-            pub fn controller_ref<'a>(&self, view: &'a dyn Drawable) -> Option<&'a dyn Controller> {
-                self.0.controller_ref(view)
-            }
-            pub fn controller_mut<'a>(&self, view: &'a mut dyn Drawable) -> Option<&'a mut dyn Controller> {
-                self.0.controller_mut(view)
             }
             pub fn colors(&self) -> &ptsd::ColorResources {self.0.colors()}
             pub fn fonts(&self) -> &ptsd::FontResources {self.0.fonts()}
@@ -135,9 +134,6 @@ macro_rules! constructors {
 }
 
 constructors! {
-    fn controller(controller: Box<dyn Controller>) -> Box<dyn Drawable>;
-    fn page_controller(controller: Box<dyn Controller>) -> Box<dyn ptsd::navigation::AppPage>;
-    fn flow_controller(controller: Box<dyn Controller>) -> Box<dyn ptsd::navigation::FlowContainer>;
     fn interface(ctx: &mut Context, roots: Vec<crate::RootInfo>, keyboard: Option<Box<dyn Drawable>>) -> Box<dyn Drawable>;
     fn slider_input(start: f32, label: Option<&str>, description: Option<&str>) -> Control;
     fn text_input(id: Uuid, preset: Option<&str>, label: Option<&str>, placeholder: &str) -> Control;

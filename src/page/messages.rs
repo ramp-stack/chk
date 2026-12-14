@@ -15,9 +15,34 @@ use crate::messages::{ChatRoom, ChatRoomAction, Message, MessageContent,
     RoomReadState, RoomView, SystemMessage};
 use crate::{ContactInvitations, Flow, ListWatch, Page, ProfileFeature};
 
-type SendStates = Rc<RefCell<HashMap<(Name, Id), Weak<RefCell<ApprovedSend>>>>>;
+type ChatComposers = Rc<RefCell<HashMap<(Name, Id), Weak<RefCell<ChatComposer>>>>>;
 
 impl ChatRoom {
+    pub fn send(mut room: Instance<ChatRoom>) -> impl crate::design_system::SendFn {
+        move |ctx: &mut Context, draft: &mut crate::ComposerDraft| {
+            if let Some(reason) = crate::Moderation::restriction(ctx) {return Err(reason);}
+            if !room.pending().can_message(ctx) {
+                return Err("You cannot send messages in this conversation.".into());
+            }
+            for attachment in &draft.attachments {
+                let body = match attachment {
+                    SendEvent::Sticker(sticker) => MessageContent::Sticker(sticker.clone()),
+                    SendEvent::Gif(gif) => MessageContent::Gif(gif.clone()),
+                    SendEvent::Photo(photo) => MessageContent::Photo(photo.clone()),
+                    SendEvent::Video(video) => {
+                        MessageContent::Video(video.share(ctx, &room.pending().members))
+                    }
+                };
+                room.send(ChatRoomAction::Send(Id::random(), body));
+            }
+            if !draft.text.is_empty() {
+                room.send(ChatRoomAction::Send(Id::random(), MessageContent::Text(draft.text.clone())));
+            }
+            Ok(())
+        }
+    }
+
+
     pub fn search(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Page {
         let invitations = invitations.clone();
         Page::search("Messages", (
@@ -190,11 +215,11 @@ impl ChatRoom {
                 )).show(ctx, theme);
             })
         }));
-        let approved = ApprovedSend::get(ctx, room.id());
+        let composer = ChatComposer::get(ctx, room.id());
         let footer = match notice {
             Some(notice) => Bumper::Alert {notice, action: restriction_action},
             None => Bumper::input("Message...",
-                ApprovedSend::send_text(room.clone(), approved.clone()),
+                ChatRoom::send(room.clone()),
                 |_: &mut Context, value: &mut String| value.is_empty()),
         };
         let identity = Some(room.id().to_string());
@@ -214,7 +239,7 @@ impl ChatRoom {
             if !unread.is_empty() {reads.send(unread);}
         });
 
-            let on_event = ApprovedSend::events(ctx, theme, room.clone(), approved.clone());
+            let on_event = ChatComposer::events(ctx, theme, room.clone(), composer.clone());
             (Some(on_event), Some(on_show), None)
         });
         Page::Content {
@@ -244,9 +269,12 @@ impl ChatRoom {
                 if !room.visible(me) {return None;}
                 let status = room.acceptance(me);
                 if status == Some(false) {return None;}
-                let chat = Flow::from(Page::messaging(
-                    ctx, invitations, instance.clone(), None, features.clone(),
-                ));
+                let instance = instance.clone();
+                let invitations = invitations.clone();
+                let features = features.clone();
+                let chat = Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
+                    Flow::from(Page::messaging(ctx, &invitations, instance.clone(), None, features.clone()))
+                });
                 if status.is_none() {
                     let name = room.direct_contact(me)?;
                     let profile = PublicProfile::find(&ctx.air, name);
@@ -258,7 +286,7 @@ impl ChatRoom {
                         ListItem {
                             avatar: profile.map(|profile| profile.pending().avatar.clone()),
                             title: "Message request".into(), subtitle: "Tap to preview".into(),
-                            secondary: None, action: Some(Action::flow(chat)), badge: true, flair: None,
+                            secondary: None, action: Some(chat), badge: true, flair: None,
                         },
                     ));
                 }
@@ -285,7 +313,7 @@ impl ChatRoom {
                 let text = text.to_lowercase();
                 query.split_whitespace().all(|term| text.contains(term)).then(|| (
                     timestamp, id,
-                    ListItem::avatar(avatar, &name, &last, None, Some(Action::flow(chat)), unread, None),
+                    ListItem::avatar(avatar, &name, &last, None, Some(chat), unread, None),
                 ))
         }).collect::<Vec<_>>();
         entries.sort_by_key(|(timestamp, id, _)| (std::cmp::Reverse(*timestamp), *id));
@@ -294,13 +322,11 @@ impl ChatRoom {
 }
 
 #[derive(Debug, Default)]
-pub struct ApprovedSend {
-    text: Option<String>,
-    attachments: Vec<SendEvent>,
+pub struct ChatComposer {
     typing: Option<Instance<ChatRoom>>,
 }
 
-impl ApprovedSend {
+impl ChatComposer {
     pub fn typing(&mut self, ctx: &Context, room: &Instance<ChatRoom>, active: bool) {
         if !active {self.stop_typing(); return;}
         let mut room = room.clone();
@@ -312,82 +338,49 @@ impl ApprovedSend {
         if let Some(mut room) = self.typing.take() {room.send(ChatRoomAction::Typing(false));}
     }
 
-    pub fn get(ctx: &Context, room: Id) -> Rc<RefCell<ApprovedSend>> {
-        let sending = ctx.resource_or_default::<SendStates>();
+    pub fn get(ctx: &Context, room: Id) -> Rc<RefCell<ChatComposer>> {
+        let sending = ctx.resource_or_default::<ChatComposers>();
         let mut sending = sending.borrow_mut();
         sending.retain(|_, state| state.strong_count() > 0);
         let key = (ctx.air.me(), room);
         if let Some(state) = sending.get(&key).and_then(Weak::upgrade) {return state;}
-        let state = Rc::new(RefCell::new(ApprovedSend::default()));
+        let state = Rc::new(RefCell::new(ChatComposer::default()));
         sending.insert(key, Rc::downgrade(&state));
         state
     }
 
-    pub fn send_text(
-        mut room: Instance<ChatRoom>, approved: Rc<RefCell<ApprovedSend>>,
-    ) -> impl crate::design_system::SendFn {
-        move |ctx: &mut Context, value: &mut String| {
-            if !value.is_empty() && crate::Moderation::restriction(ctx).is_none()
-                && room.pending().can_message(ctx)
-                && approved.borrow_mut().text(value) {
-                room.send(ChatRoomAction::SendMessage(Id::random(), value.to_string()));
-            }
-        }
-    }
-
     pub fn events(
-        ctx: &mut Context, theme: &Theme, mut room: Instance<ChatRoom>,
-        approved: Rc<RefCell<ApprovedSend>>,
+        ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>,
+        composer: Rc<RefCell<ChatComposer>>,
     ) -> Box<dyn crate::design_system::PageEvent> {
         let event_theme = theme.clone();
         if crate::Moderation::restriction(ctx).is_some() || !room.pending().can_message(ctx) {
-            approved.borrow_mut().stop_typing();
+            composer.borrow_mut().stop_typing();
         }
         Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
             if event.is::<ptsd::navigation::NavigationEvent>()
                 || matches!(event.downcast_ref::<WindowEvent>(), Some(WindowEvent::Focused(false)))
                 || matches!(event.downcast_ref::<ptsd::events::TextInput>(),
                     Some(ptsd::events::TextInput::Focused(false))) {
-                approved.borrow_mut().stop_typing();
+                composer.borrow_mut().stop_typing();
             }
             let text = event.downcast_ref::<TextInputEvent>();
-            let send = event.downcast_ref::<SendEvent>();
             let capture = event.downcast_ref::<MessageBarEvent>() == Some(&MessageBarEvent::Capture);
-            if text.is_none() && send.is_none() && !capture {return false;}
+            if text.is_none() && !capture {return false;}
             let allowed = crate::Moderation::restriction(ctx).is_none() && room.pending().can_message(ctx);
-            if let Some(TextInputEvent::Submit {id}) = text {
-                let Some((field, _)) = page.composer_state() else {return true;};
-                if *id != field {return false;}
-                approved.borrow_mut().stop_typing();
-                if !allowed {
-                    let reason = crate::Moderation::restriction(ctx)
-                        .unwrap_or_else(|| "You cannot send messages in this conversation.".into());
-                    page.composer_error(ctx, Some(reason));
-                    return true;
-                }
-                let Some(draft) = page.composer_draft() else {return true;};
-                if draft.preparing || (draft.text.is_empty() && draft.attachments.is_empty()) {return true;}
-                page.composer_error(ctx, None);
-                approved.borrow_mut().approve(&draft);
-                if !page.composer_commit(ctx, &draft) {
-                    approved.borrow_mut().clear();
-                    page.composer_error(ctx, Some("Your message changed. Press Send again.".into()));
-                }
-                return true;
-            }
             if let Some(text) = text && let Some((field, focused)) = page.composer_state() {
                 match text {
                     TextInputEvent::Changed {id, value} if *id == field => {
                         if page.focused() && allowed && focused {
-                            approved.borrow_mut().typing(ctx, &room, !value.is_empty());
-                        } else {approved.borrow_mut().stop_typing();}
+                            composer.borrow_mut().typing(ctx, &room, !value.is_empty());
+                        } else {composer.borrow_mut().stop_typing();}
                     }
-                    TextInputEvent::Submit {id} if *id == field => approved.borrow_mut().stop_typing(),
+                    TextInputEvent::Submit {id} if *id == field => composer.borrow_mut().stop_typing(),
                     _ => {}
                 }
             }
             if capture {
-                approved.borrow_mut().stop_typing();
+                composer.borrow_mut().stop_typing();
                 if !allowed {return true;}
                 let camera = Page::camera(|ctx: &mut Context, photo: Photo| {
                     ctx.emit(ptsd::navigation::NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
@@ -399,51 +392,12 @@ impl ApprovedSend {
                 );
                 return true;
             }
-            if let Some(send) = send {
-                approved.borrow_mut().stop_typing();
-                if !allowed {return true;}
-                if !approved.borrow_mut().attachment(send) {return true;}
-                match send {
-                    SendEvent::Sticker(sticker) => {
-                        room.send(ChatRoomAction::SendSticker(Id::random(), sticker.clone()));
-                    }
-                    SendEvent::Gif(gif) => {room.send(ChatRoomAction::SendGif(Id::random(), gif.clone()));}
-                    SendEvent::Photo(photo) => {room.send(ChatRoomAction::SendPhoto(Id::random(), photo.clone()));}
-                    SendEvent::Video(video) => {
-                        let members = room.pending().members.clone();
-                        room.send(ChatRoomAction::SendVideo(Id::random(), video.share(ctx, &members)));
-                    }
-                }
-            }
             false
         })
     }
 
-    pub fn clear(&mut self) {
-        self.text = None;
-        self.attachments.clear();
-    }
-
-    pub fn approve(&mut self, draft: &crate::ComposerDraft) {
-        self.text = (!draft.text.is_empty()).then(|| draft.text.clone());
-        self.attachments = draft.attachments.iter().map(|(_, media)| media.clone()).collect();
-    }
-    pub fn text(&mut self, text: &str) -> bool {
-        if self.text.as_deref() == Some(text) {self.text = None; true} else {false}
-    }
-    pub fn attachment(&mut self, media: &SendEvent) -> bool {
-        let Some(index) = self.attachments.iter().position(|allowed| match (allowed, media) {
-            (SendEvent::Photo(a), SendEvent::Photo(b)) => a == b,
-            (SendEvent::Sticker(a), SendEvent::Sticker(b)) => a == b,
-            (SendEvent::Gif(a), SendEvent::Gif(b)) => a == b,
-            (SendEvent::Video(a), SendEvent::Video(b)) => a.mp4 == b.mp4 && a.poster == b.poster && a.duration == b.duration,
-            _ => false,
-        }) else {return false;};
-        self.attachments.remove(index);
-        true
-    }
 }
 
-impl Drop for ApprovedSend {
+impl Drop for ChatComposer {
     fn drop(&mut self) {self.stop_typing();}
 }

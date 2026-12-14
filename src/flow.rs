@@ -1,17 +1,20 @@
-use prism::drawable::{Drawable, LayoutTree};
-use prism::events::DynEvent;
+use prism::air::{Instance, Name};
+use uuid::Uuid;
 use ptsd::navigation::{
-    Flow as NavigationFlow, FlowContainer, NavigationChanged, NavigationEvent,
+    Flow as NavigationFlow, FlowContainer, NavigationEvent,
 };
 
-use std::{cell::RefCell, fmt::Debug, rc::Rc};
+use std::{cell::RefCell, fmt::Debug, path::Path, rc::Rc};
 
 use crate::design_system::{Callback, Context, Theme};
-use crate::form::{Form, FormValues, SubmitRequest};
+use crate::form::FormValues;
 use crate::page::Page;
+use crate::messages::ChatRoom;
+use crate::profile::Profile;
 use crate::closure::NavFn;
 use crate::{
-    Action, Bumper, Display, Offset, PageChanged,
+    Action, ActionItem, AvatarContent, AvatarEvent, Bumper, ContactInvitations, Display, FormItem,
+    Icons, Input, InputValidation, ListItem, Offset, ProfileFeature,
 };
 
 #[derive(Debug, Clone)]
@@ -42,24 +45,13 @@ impl Flow {
         Flow(pages)
     }
 
-    pub fn from_form(form: Form) -> Self {
-        match form {
-            Form::Flow {inputs, mut on_submit, pages} => {
-                let mut fields = inputs.into_iter().enumerate().rev().map(|(index, input)| {
-                    Page::Form {
-                        items: vec![input], first: index, on_submit: on_submit.take(),
-                    }
-                }).collect::<Vec<_>>();
-                fields.reverse();
-                fields.extend(pages);
-                Flow(fields)
-            },
-            Form::Page {title, inputs, display, on_save} => {
-                Flow(vec![Page::edit(
-                    &title, None, inputs, display, on_save,
-                )])
-            }
-        }
+    pub fn form(inputs: Vec<crate::FormItem>, pages: Vec<Page>, mut on_submit: Option<Box<dyn crate::FormSubmit>>) -> Self {
+        let mut fields = inputs.into_iter().enumerate().rev().map(|(index, input)| {
+            Page::Form {items: vec![input], first: index, on_submit: on_submit.take()}
+        }).collect::<Vec<_>>();
+        fields.reverse();
+        fields.extend(pages);
+        Flow(fields)
     }
 
     pub fn build(&mut self, ctx: &mut Context, theme: &Theme) -> Box<dyn Callback> {
@@ -80,68 +72,112 @@ impl Flow {
         let next = NavFn(Rc::new(RefCell::new(|ctx: &mut Context, _: &Theme| {
             ctx.emit(NavigationEvent::Next);
         })));
-        theme.flow_controller(Box::new(FlowWrapper::new(NavigationFlow::new(self.0.iter().enumerate().map(|(index, page)| {
-            page.build(ctx, theme, (index + 1 < length).then(|| next.clone()), length)
-        }).collect()))))
+        let flow = NavigationFlow::new(self.0.iter().enumerate().map(|(index, page)| {
+            page.build(ctx, theme, false, (index + 1 < length).then(|| next.clone()), length)
+        }).collect(), Some(FormValues::dispatch));
+        Box::new(ptsd::display::Bin::controlled(flow))
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct FlowWrapper(NavigationFlow, bool);
-impl FlowWrapper {
-    pub fn new(flow: NavigationFlow) -> Self {FlowWrapper(flow, true)}
+impl Flow {
+    pub fn new_message(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, features: Vec<ProfileFeature>) -> Flow {
+        let items = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
+                let profile = profile.pending();
+                Some((ListItem::recipient(ctx, theme, &profile)?, profile.name?))
+            }).map(|(item, name)| (item, name.to_string())).collect();
 
-    pub fn refresh(&mut self, ctx: &mut Context) {
-        let values = FormValues::from_flow(ctx, &mut self.0);
-        if let Some(current) = &mut self.0.current {
-            current.event(ctx, &LayoutTree::default(), Box::new(values));
-        }
+        let selector_id = Uuid::new_v4();
+        let input_id = Uuid::new_v4();
+        let contact = FormItem::contact(invitations, input_id, vec![], true);
+        let on_submit = Profile::submit_selection(
+            selector_id, invitations, theme, vec![], input_id,
+        );
+        Flow(vec![Page::Form {
+            items: vec![FormItem::new("New message", Input::selection(
+                selector_id, "contacts", items, vec![], usize::MAX,
+                vec![ActionItem::new(
+                    Action::flow(Flow(vec![Page::Form {
+                        items: vec![contact], first: 0, on_submit: Some(on_submit),
+                    }])), "New contact", Icons::Add,
+                )], false, true), InputValidation::required())],
+            first: 0, on_submit: Some(ChatRoom::submit_message(invitations.clone(), features)),
+        }])
     }
 
-    pub fn activate(&mut self, ctx: &mut Context, _: ()) {
-        self.1 = false;
-        self.refresh(ctx);
+    pub fn select_contact(invitations: &ContactInvitations, theme: &Theme, selector_id: Uuid, excluded: Vec<Name>) -> Flow {
+        let input_id = Uuid::new_v4();
+        let contact = FormItem::contact(invitations, input_id, excluded.clone(), true);
+        let on_submit = Profile::submit_selection(selector_id, invitations, theme, excluded, input_id);
+        Flow(vec![Page::Form {items: vec![contact], first: 0, on_submit: Some(on_submit)}])
     }
 
-    pub fn on_navigation_changed(&mut self, ctx: &mut Context, event: NavigationChanged) -> Vec<Box<dyn DynEvent>> {
-        self.refresh(ctx);
-        prism::events![event]
+    pub fn new_contact(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Flow {
+        let input_id = Uuid::new_v4();
+        let contact = FormItem::contact(invitations, input_id, vec![], false);
+        let on_submit = Profile::submit_contact(invitations.clone(), input_id, features);
+        Flow(vec![Page::Form {items: vec![contact], first: 0, on_submit: Some(on_submit)}])
     }
 
-    pub fn on_page_changed(&mut self, ctx: &mut Context, event: PageChanged) -> Vec<Box<dyn DynEvent>> {
-        self.refresh(ctx);
-        prism::events![event]
+    pub fn add_members(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>) -> Flow {
+        let members = room.pending().members.clone();
+        let mut items: Vec<_> = ctx.air.instances::<Profile>().list().into_values()
+            .filter_map(|profile| {
+                let profile = profile.pending();
+                let name = profile.name?;
+                if members.contains(&name) {return None;}
+                ListItem::recipient(ctx, theme, &profile).map(|row| (row, name))
+            }).collect();
+        items.sort_by_key(|(_, name)| *name);
+        items.dedup_by_key(|(_, name)| *name);
+        let selector_id = Uuid::new_v4();
+        let input_id = Uuid::new_v4();
+        let contact = FormItem::contact(invitations, input_id, members.clone(), true);
+        let on_submit = Profile::submit_selection(
+            selector_id, invitations, theme, members, input_id,
+        );
+        Flow(vec![Page::Form {
+            items: vec![FormItem::new("Add members", Input::selection(
+                selector_id, "contacts",
+                items.into_iter().map(|(item, name)| (item, name.to_string())).collect(),
+                vec![], usize::MAX, vec![ActionItem::new(
+                    Action::flow(Flow(vec![Page::Form {
+                        items: vec![contact], first: 0, on_submit: Some(on_submit),
+                    }])), "New contact", Icons::Add,
+                )], false, true), InputValidation::required())],
+            first: 0, on_submit: Some(ChatRoom::submit_members(room)),
+        }])
     }
 }
 
-impl crate::Controller for FlowWrapper {
-    fn view(&self) -> &dyn prism::drawable::Drawable {&self.0}
-    fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {&mut self.0}
-    fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
-        if let Some(SubmitRequest(id, _)) = event.downcast_ref::<SubmitRequest>() {
-            return prism::events![SubmitRequest(*id, FormValues::from_flow(ctx, &mut self.0))];
-        }
-        if let Some(value) = event.downcast_ref::<NavigationChanged>() {return self.on_navigation_changed(ctx, *value);}
-        if let Some(value) = event.downcast_ref::<PageChanged>() {return self.on_page_changed(ctx, *value);}
-        vec![event]
-    }
-    fn navigation(&mut self) -> Option<&mut NavigationFlow> {Some(&mut self.0)}
-    fn changed(&mut self) -> prism::events::ListenFuture<'_, dyn crate::Controller> {
-        let mut waits: Vec<prism::events::ListenFuture<'_, dyn crate::Controller>> = vec![];
-        let source = &mut self.1;
-        waits.push(Box::pin(async move {
-            let update = (async {if !*source {std::future::pending::<()>().await;}}).await;
-            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
-                target.downcast_mut::<FlowWrapper>().unwrap().activate(ctx, update);
-            }) as prism::events::ListenCallback<dyn crate::Controller>
-        }));
-        let view = &mut self.0;
-        waits.push(Box::pin(async move {
-            let callback = prism::drawable::Drawable::changed(view).await;
-            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
-                callback(target.view_mut().as_any_mut(), ctx);
-            }) as prism::events::ListenCallback<dyn crate::Controller>
-        }));
-        Box::pin(prism::events::ChangeHandler::select(waits))
+impl Flow {
+    pub fn avatar_picker(theme: &Theme, id: Uuid) -> Flow {
+        let mut images: Vec<_> = theme.image_names().into_iter()
+            .filter(|name| name.starts_with("avatars/")).collect();
+        images.sort_unstable();
+        let items = images.iter().map(|asset| {
+            let content = AvatarContent::image(theme.image(asset).unwrap());
+            let label = Path::new(asset).file_name().unwrap().to_str().unwrap()
+                .split(|c: char| matches!(c, '-' | '_' | '.') || c.is_whitespace())
+                .filter(|word| !word.is_empty()).map(|word| {
+                    let mut characters = word.chars();
+                    characters.next().unwrap().to_uppercase().chain(characters).collect::<String>()
+                }).collect::<Vec<_>>().join(" ");
+            let selected = content.clone();
+            let action = Action::custom(move |ctx: &mut Context, _: &Theme| {
+                let selected = selected.clone();
+                ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                    ctx.emit(AvatarEvent::Set(id, selected.clone()));
+                }));
+            });
+            ListItem::avatar(content, &label, "", None, Some(action), false, None)
+        }).collect();
+        Flow(vec![Page::display(
+            "Profile photo", vec![Display::list(None, items, None)], None,
+            Bumper::custom("Upload photo", Action::custom(move |ctx: &mut Context, _: &Theme| {
+                ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                    ctx.emit(AvatarEvent::Upload(id));
+                }));
+            })), Offset::Start,
+        )])
     }
 }

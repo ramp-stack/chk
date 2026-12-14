@@ -3,18 +3,18 @@ use ptsd::Validate;
 
 use std::{rc::Rc, cell::RefCell, future::Future, pin::Pin};
 
-use crate::design_system::{Icons, Theme};
-use crate::Display;
+use crate::design_system::Theme;
+use crate::{Display, State};
 use crate::form::{FormValues, FormValidState, FormComplete};
 
 pub type NavFnInner = Rc<RefCell<dyn FnMut(&mut Context, &Theme)>>;
 
-pub trait ValidityFn: Validate<String, FormValidState> {}
-impl<V: Validate<String, FormValidState>> ValidityFn for V {}
+pub trait ValidityFn: Validate<State, FormValidState> {}
+impl<V: Validate<State, FormValidState>> ValidityFn for V {}
 dyn_clone::clone_trait_object!(ValidityFn);
 
-impl Validate<String, FormValidState> for Box<dyn ValidityFn> {
-    fn validate(&mut self, ctx: &mut Context, value: String) -> FormValidState {
+impl Validate<State, FormValidState> for Box<dyn ValidityFn> {
+    fn validate(&mut self, ctx: &mut Context, value: State) -> FormValidState {
         self.as_mut().validate(ctx, value)
     }
     fn change(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
@@ -34,14 +34,6 @@ impl std::fmt::Debug for dyn ReviewItemGetter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ReviewItemGetter")
     }
-}
-
-pub trait SuccessGetter: FnMut(FormValues) -> (Icons, String) + dyn_clone::DynClone + 'static {}
-impl<F: FnMut(FormValues) -> (Icons, String) + Clone + 'static> SuccessGetter for F {}
-dyn_clone::clone_trait_object!(SuccessGetter);
-
-impl std::fmt::Debug for dyn SuccessGetter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {write!(f, "SuccessGetter")}
 }
 
 pub trait FormSubmit:

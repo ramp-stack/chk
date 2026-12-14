@@ -39,7 +39,7 @@ impl ChatRoom {
         let mut items = Vec::new();
         if let Some(profile) = PublicProfile::find(&ctx.air, contact) {
             let profile = profile.pending();
-            items.push(Item::Display(Display::avatar(profile.avatar.clone(), crate::AvatarPurpose::None)));
+            items.push(Item::Display(Display::avatar(profile.avatar.clone(), None)));
             items.push(Item::Display(Display::label(&profile.username)));
         }
         items.push(Item::Display(Display::caption(&format!("AirName: {contact}"))));

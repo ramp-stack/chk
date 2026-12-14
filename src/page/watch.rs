@@ -157,7 +157,7 @@ impl<C: Contract> Clone for ListWatch<C> {
 pub struct Watching<W: Watcher, F> {
     watcher: W,
     builder: F,
-    pending: Option<Pin<Box<dyn Future<Output = Option<()>>>>>,
+    pending: Option<WatchUpdate<W>>,
 }
 impl<W: Watcher, F> Watching<W, F> {
     pub fn new(watcher: W, builder: F) -> Self {Self {watcher, builder, pending: None}}
@@ -166,7 +166,7 @@ impl<W: Watcher, F: Clone> Clone for Watching<W, F> {
     fn clone(&self) -> Self {
         Self {
             watcher: self.watcher.clone(), builder: self.builder.clone(),
-            pending: Some(Box::pin(ready(Some(())))),
+            pending: Some(Box::pin(ready((Some(()), self.watcher.clone())))),
         }
     }
 }
@@ -179,7 +179,8 @@ impl<W: Watcher, F: FnMut(&mut Context, &Theme, W::Output) -> Page + Clone + 'st
     PageBuilder for Watching<W, F> {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
         Box::pin(async {
-            let update = self.pending.as_mut()?.await;
+            let (update, watcher) = self.pending.as_mut()?.await;
+            self.watcher = watcher;
             self.pending = None;
             update
         })
@@ -187,7 +188,7 @@ impl<W: Watcher, F: FnMut(&mut Context, &Theme, W::Output) -> Page + Clone + 'st
     fn build(&mut self, ctx: &mut Context, theme: &Theme) -> Page {
         self.pending = None;
         let (value, pending) = self.watcher.observe(ctx);
-        self.pending = Some(Box::pin(async move {pending.await.0}));
+        self.pending = Some(pending);
         (self.builder)(ctx, theme, value)
     }
 }

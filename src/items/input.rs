@@ -1,6 +1,6 @@
 use prism::drawable::Drawable;
+use prism::air::Name;
 use ptsd::layout::Offset;
-use ptsd::utils::ValidationFn;
 use ptsd::Validate;
 use ptsd::selection::SelectorItem;
 use uuid::Uuid;
@@ -13,7 +13,7 @@ use crate::design_system::{
 };
 use crate::items::{Action, ActionItem};
 use crate::closure::ValidityFn;
-use crate::Control;
+use crate::{ContactInvitations, Control};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
@@ -24,6 +24,18 @@ pub enum State {
     Avatar(AvatarContent),
     Selection(Vec<String>),
     ScanCode(Option<String>),
+}
+
+impl State {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            State::Selection(keys) => keys.is_empty(),
+            State::ScanCode(value) => value.as_ref().is_none_or(|value| value.trim().is_empty()),
+            State::Text(value) | State::Number(value) => value.trim().is_empty(),
+            State::Avatar(value) => !matches!(value, AvatarContent::Image(_)),
+            State::Enumerator(_) | State::Slider(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,7 +186,9 @@ impl Input {
     }
 
     pub fn build(&self, theme: &Theme, is_mobile: bool, focused: bool, field: Option<usize>) -> Vec<Box<dyn Drawable>> {
-        let control = |control| theme.controller(Box::new(Control::field(control, field)));
+        let control = |control| -> Box<dyn Drawable> {
+            Box::new(ptsd::display::Bin::controlled(Control::field(control, field)))
+        };
         let mut children: Vec<Box<dyn Drawable>> = match self {
             Input::Slider { start, label, description } => {
                 vec![control(theme.slider_input(*start, label.as_deref(), description.as_deref()))]
@@ -244,10 +258,6 @@ impl Input {
             Input::QRCodeScanner { .. } | Input::Camera { .. } => Offset::Center,
         }
     }
-
-    pub fn state(ctx: &Context, child: &dyn Drawable) -> Option<State> {
-        ctx.resource::<Theme>()?.controller_ref(child)?.downcast_ref::<Control>().map(Control::state)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -282,11 +292,34 @@ impl FormValidState {
 pub struct FormItem {
     pub title: String,
     pub input: Input,
-    pub validation: Box<dyn ValidationFn>,
+    pub validation: Box<dyn ValidityFn>,
 }
 
 impl FormItem {
-    pub fn new(title: &str, input: Input, validation: Box<dyn ValidationFn>) -> Self {
+    pub fn contact(invitations: &ContactInvitations, input_id: Uuid, excluded: Vec<Name>, allow_self: bool) -> FormItem {
+        let invitations = invitations.clone();
+        crate::FormItem {
+            title: "New contact".into(),
+            input: crate::Input::text(input_id, "AirName", None, false, None, Some(vec![
+                crate::ActionItem::new_with_active(
+                    crate::Action::Paste {id: input_id}, "Paste clipboard", "Pasted", crate::Icons::Paste,
+                ),
+                crate::ActionItem::new(
+                    crate::Action::scan_qr("Scan an AirName QR code", input_id), "Scan QR code", crate::Icons::QrCode,
+                ),
+            ])),
+            validation: Box::new(crate::InputValidation::new(move |ctx: &mut Context, state: State| {
+                let State::Text(value) = state else {return FormValidState::Invalid;};
+                if value.trim().is_empty() {return crate::FormValidState::Invalid;}
+                match invitations.validate_contact(ctx, &value, &excluded, allow_self) {
+                    Ok(_) => crate::FormValidState::Valid,
+                    Err(error) => crate::FormValidState::InvalidWithData(error.into()),
+                }
+            })),
+        }
+    }
+
+    pub fn new(title: &str, input: Input, validation: Box<dyn ValidityFn>) -> Self {
         FormItem {title: title.into(), input, validation}
     }
 }
@@ -296,41 +329,17 @@ pub struct InputValidation(Box<dyn ValidityFn>);
 impl InputValidation {
     pub fn new(valid: impl ValidityFn + 'static) -> Self {InputValidation(Box::new(valid))}
 
-    pub fn required() -> Box<dyn ValidationFn> {
-        Box::new(|ctx: &mut Context, children: Vec<&mut Box<dyn Drawable>>| {
-            match children.first().and_then(|child| Input::state(ctx, child.as_ref())) {
-                Some(State::Selection(keys)) => !keys.is_empty(),
-                Some(State::ScanCode(value)) => value.is_some_and(|value| !value.is_empty()),
-                Some(State::Text(value) | State::Number(value)) => !value.trim().is_empty(),
-                Some(State::Avatar(value)) => value.get_image().is_some(),
-                Some(State::Enumerator(_) | State::Slider(_)) => true,
-                None => false,
-            }
+    pub fn required() -> Box<dyn ValidityFn> {
+        Box::new(|_: &mut Context, state: State| {
+            if state.is_empty() {FormValidState::Invalid} else {FormValidState::Valid}
         })
     }
 
-    pub fn optional() -> Box<dyn ValidationFn> {
-        Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true)
+    pub fn optional() -> Box<dyn ValidityFn> {
+        Box::new(|_: &mut Context, _: State| FormValidState::Valid)
     }
 }
-impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for InputValidation {
-    fn validate(&mut self, ctx: &mut Context, mut children: Vec<&mut Box<dyn Drawable>>) -> bool {
-        let Some(child) = children.first_mut() else {return false;};
-        let theme = ctx.resource::<Theme>().unwrap();
-        let Some(control) = theme.controller_mut(child.as_mut())
-            .and_then(|controller| controller.downcast_mut::<Control>()) else {return true;};
-        let value = match control.state() {
-            State::Text(value) | State::Number(value) => value,
-            State::Avatar(value) => value.get_image().unwrap_or_default().to_string(),
-            _ => return false,
-        };
-        let empty = value.trim().is_empty();
-        let result = self.0.validate(ctx, value);
-        if empty && matches!(result, FormValidState::Invalid | FormValidState::InvalidWithData(_)) {
-            control.feedback(&FormValidState::Valid);
-        } else {control.feedback(&result);}
-
-        matches!(result, FormValidState::Valid | FormValidState::ValidWithData(_))
-    }
+impl Validate<State, FormValidState> for InputValidation {
+    fn validate(&mut self, ctx: &mut Context, state: State) -> FormValidState {self.0.validate(ctx, state)}
     fn change(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {self.0.change()}
 }

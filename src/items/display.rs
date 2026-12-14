@@ -10,7 +10,7 @@ use crate::design_system::{
     AvatarContent, Context, DisplayContent, Icons, MessageView, Number, Photo,
     Theme, Video,
 };
-use crate::items::{Action, ActionItem, AvatarPurpose, ListItem};
+use crate::items::{Action, ActionItem, ListItem};
 use crate::messages::ChatRoom;
 use crate::profile::{Profile, PublicProfile};
 use crate::moderation::media::ReceivedMedia;
@@ -42,7 +42,7 @@ pub enum Display {
     Number {number: Number, instructions: String},
     List {label: Option<String>, items: Vec<ListItem>, instructions: Option<String>},
     QRCode {data: String, instructions: String},
-    Avatar {content: AvatarContent, purpose: AvatarPurpose},
+    Avatar {content: AvatarContent, flair: Option<(Icons, crate::AvatarIconStyle)>},
     Actions {actions: Vec<ActionItem>, as_icons: bool},
     Messages {messages: Vec<MessageView>, group: bool, room: bool},
     Typing {room: Instance<ChatRoom>},
@@ -132,8 +132,8 @@ impl Display {
         Display::Number { number: number.into(), instructions: instructions.to_string() }
     }
 
-    pub fn avatar(content: AvatarContent, purpose: AvatarPurpose) -> Self {
-        Display::Avatar { content, purpose }
+    pub fn avatar(content: AvatarContent, flair: Option<(Icons, crate::AvatarIconStyle)>) -> Self {
+        Display::Avatar { content, flair }
     }
 
     pub fn actions(actions: Vec<ActionItem>, as_icons: bool) -> Self {
@@ -236,11 +236,8 @@ impl Display {
                 theme.qr_code(data),
                 theme.instructions_view(instructions),
             ],
-            Display::Avatar { content, purpose } => {
-                vec![theme.avatar_display(content.clone(), match purpose {
-                    AvatarPurpose::None => None,
-                    AvatarPurpose::Custom { icon, style } => Some((*icon, *style)),
-                })]
+            Display::Avatar { content, flair } => {
+                vec![theme.avatar_display(content.clone(), *flair)]
             }
             Display::Actions { actions, as_icons } if *as_icons => {
                 vec![theme.icon_actions(actions.iter().map(ActionItem::icon_action).collect())]

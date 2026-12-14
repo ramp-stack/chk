@@ -1,18 +1,11 @@
 use prism::Context;
-use prism::air::{Instance, Name};
-use prism::events::{ChildEvent, Event};
+use prism::events::{ChildEvent, DynEvent, Event};
 use ptsd::navigation::NavigationEvent;
-use uuid::Uuid;
 
-use std::collections::HashSet;
-
-use crate::closure::FormSubmit;
-use crate::design_system::{Content, Icons, Theme};
-use crate::items::{Action, ActionItem, Display, Input, InputValidation, ListItem};
+use crate::design_system::{Content, Theme};
+use crate::items::{Action, Display};
 pub use crate::items::{FormItem, FormValidState, NumberVariant, State};
-use crate::messages::ChatRoom;
-use crate::profile::Profile;
-use crate::{ContactInvitations, Flow, Page, ProfileFeature};
+use crate::{Flow, Page};
 
 mod runtime;
 pub use runtime::{FormQuery, SubmitRequest};
@@ -27,16 +20,14 @@ impl Event for FormValues {
 }
 
 impl FormValues {
-    pub fn recipients(&self, index: usize) -> Vec<Name> {
-        let Some(State::Selection(keys)) = self.get(index) else {return vec![];};
-        let mut recipients = Vec::new();
-        let mut seen = HashSet::new();
-        for key in keys {
-            let name = key.parse::<Name>().unwrap();
-            if seen.insert(name) {recipients.push(name);}
+    pub fn dispatch(flow: &mut ptsd::navigation::Flow, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
+        if let Some(SubmitRequest(id, _)) = event.downcast_ref::<SubmitRequest>() {
+            return prism::events![SubmitRequest(*id, FormValues::from_flow(ctx, flow))];
         }
-        recipients
+        if event.is::<FormQuery>() {return prism::events![FormValues::from_flow(ctx, flow)];}
+        vec![event]
     }
+
 
     pub fn new(values: impl IntoIterator<Item = (usize, State)>) -> Self {
         let mut items = Vec::new();
@@ -67,100 +58,6 @@ impl FormValues {
         if self.0.len() < values.0.len() {self.0.resize(values.0.len(), None);}
         for (index, value) in values.0.into_iter().enumerate() {
             if value.is_some() {self.0[index] = value;}
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum Form {
-    Flow {
-        inputs: Vec<FormItem>,
-        pages: Vec<Page>,
-        on_submit: Option<Box<dyn FormSubmit>>,
-    },
-    Page {
-        title: String,
-        inputs: Vec<FormItem>,
-        display: Vec<Display>,
-        on_save: Box<dyn FormSubmit>,
-    },
-}
-
-impl Form {
-    pub fn flow(inputs: Vec<FormItem>, pages: Vec<Page>, on_submit: Option<Box<dyn FormSubmit>>) -> Self {
-        Form::Flow {inputs, pages, on_submit}
-    }
-
-    pub fn page(title: &str, inputs: Vec<FormItem>, display: Vec<Display>, on_save: Box<dyn FormSubmit>) -> Self {
-        Form::Page { title: title.to_string(), inputs, display, on_save }
-    }
-
-    pub fn new_message(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, features: Vec<ProfileFeature>) -> Form {
-        let items = ctx.air.instances::<Profile>().list().into_values().filter_map(|profile| {
-                let profile = profile.pending();
-                Some((ListItem::recipient(ctx, theme, &profile)?, profile.name?))
-            }).map(|(item, name)| (item, name.to_string())).collect();
-
-        let selector_id = Uuid::new_v4();
-        let input_id = Uuid::new_v4();
-        let contact = ContactInvitations::field(invitations, input_id, vec![], true);
-        let on_submit = Profile::submit_selection(
-            selector_id, invitations, theme, vec![], input_id,
-        );
-        Form::Flow {
-            inputs: vec![FormItem::new("New message", Input::selection(
-                selector_id, "contacts", items, vec![], usize::MAX,
-                vec![ActionItem::new(
-                    Action::flow(Flow::from_form(Form::Flow {
-                        inputs: vec![contact], pages: vec![], on_submit: Some(on_submit),
-                    })), "New contact", Icons::Add,
-                )], false, true), InputValidation::required())],
-            pages: vec![],
-            on_submit: Some(ChatRoom::submit_message(invitations.clone(), features)),
-        }
-    }
-
-    pub fn select_contact(invitations: &ContactInvitations, theme: &Theme, selector_id: Uuid, excluded: Vec<Name>) -> Form {
-        let input_id = Uuid::new_v4();
-        let contact = ContactInvitations::field(invitations, input_id, excluded.clone(), true);
-        let on_submit = Profile::submit_selection(selector_id, invitations, theme, excluded, input_id);
-        Form::Flow {inputs: vec![contact], pages: vec![], on_submit: Some(on_submit)}
-    }
-
-    pub fn new_contact(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Form {
-        let input_id = Uuid::new_v4();
-        let contact = ContactInvitations::field(invitations, input_id, vec![], false);
-        let on_submit = Profile::submit_contact(invitations.clone(), input_id, features);
-        Form::Flow {inputs: vec![contact], pages: vec![], on_submit: Some(on_submit)}
-    }
-
-    pub fn add_members(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>) -> Form {
-        let members = room.pending().members.clone();
-        let mut items: Vec<_> = ctx.air.instances::<Profile>().list().into_values()
-            .filter_map(|profile| {
-                let profile = profile.pending();
-                let name = profile.name?;
-                if members.contains(&name) {return None;}
-                ListItem::recipient(ctx, theme, &profile).map(|row| (row, name))
-            }).collect();
-        items.sort_by_key(|(_, name)| *name);
-        items.dedup_by_key(|(_, name)| *name);
-        let selector_id = Uuid::new_v4();
-        let input_id = Uuid::new_v4();
-        let contact = ContactInvitations::field(invitations, input_id, members.clone(), true);
-        let on_submit = Profile::submit_selection(
-            selector_id, invitations, theme, members, input_id,
-        );
-        Form::Flow {
-            inputs: vec![FormItem::new("Add members", Input::selection(
-                selector_id, "contacts",
-                items.into_iter().map(|(item, name)| (item, name.to_string())).collect(),
-                vec![], usize::MAX, vec![ActionItem::new(
-                    Action::flow(Flow::from_form(Form::Flow {
-                        inputs: vec![contact], pages: vec![], on_submit: Some(on_submit),
-                    })), "New contact", Icons::Add,
-                )], false, true), InputValidation::required())],
-            pages: vec![], on_submit: Some(ChatRoom::submit_members(room)),
         }
     }
 }

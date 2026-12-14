@@ -42,7 +42,7 @@ pub use terms_of_service::TermsOfService;
 
 pub mod design;
 pub use design::{
-    Controller, InputControl, Control, PageSurface, PageView, ComposerDraft,
+    Controller, Control, PageSurface, PageView, ComposerDraft,
 };
 
 pub trait App: Sized + 'static {
@@ -105,7 +105,7 @@ impl<A: App> Application<A> {
                 let page = TermsOfService::page(ctx, profile, terms,
                     Box::new(move |_: &mut Context| resume.set(true)));
                 let root = RootInfo::icon(ctx, &theme, Icons::Info, "Terms", Root(page), false);
-                return theme.controller(Box::new(Application {
+                return Box::new(ptsd::display::Bin::controlled(Application {
                     inner: theme.interface(ctx, vec![root], None),
                     app: Some(app), invitations, ready,
                 }));
@@ -117,7 +117,7 @@ impl<A: App> Application<A> {
         let roots = app.roots(ctx, &theme, invitations.as_ref());
         let interface = theme.interface(ctx, roots, keyboard);
         match invitations {
-            Some(invitations) => theme.controller(Box::new(InvitationLinks::new(interface, theme.clone(), invitations))),
+            Some(invitations) => Box::new(ptsd::display::Bin::controlled(InvitationLinks::new(interface, theme.clone(), invitations))),
             None => interface,
         }
     }

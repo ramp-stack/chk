@@ -6,7 +6,7 @@ use uuid::Uuid;
 use std::{cell::{Cell, OnceCell}, rc::Rc};
 
 use crate::{
-    Action, ActionItem, App, Bumper, Context, ContractWatch, Display, Flow, Form, FormComplete,
+    Action, ActionItem, App, Bumper, Context, ContractWatch, Display, Flow, FormComplete,
     FormItem, FormValidState, FormValues, Icons, Input, InputValidation, ListItem, Offset, Page,
     State, Theme,
 };
@@ -55,13 +55,15 @@ impl Moderation {
                 FormItem::new("Reason", Input::text(
                     Uuid::new_v4(), "Briefly describe your appeal (up to 160 characters).",
                     None, false, None, None,
-                ), Box::new(InputValidation::new(|_: &mut Context, value: String| {
+                ), Box::new(InputValidation::new(|_: &mut Context, state: State| {
+                let State::Text(value) = state else {return FormValidState::Invalid;};
                     Moderation::validate_text(&value, 160)
                 }))),
                 FormItem::new("Details", Input::text(
                     Uuid::new_v4(), "Explain your appeal (up to 8,000 characters).",
                     None, false, None, None,
-                ), Box::new(InputValidation::new(|_: &mut Context, value: String| {
+                ), Box::new(InputValidation::new(|_: &mut Context, state: State| {
+                let State::Text(value) = state else {return FormValidState::Invalid;};
                     Moderation::validate_text(&value, 8000)
                 }))),
             ]
@@ -73,7 +75,8 @@ impl Moderation {
                     }).collect(), vec![], 1, vec![], false, false), InputValidation::required()),
                 FormItem::new("Details (optional)", Input::text(
                     Uuid::new_v4(), "Add anything else you’d like us to know.", None, false, None, None,
-                ), Box::new(InputValidation::new(|_: &mut Context, value: String| {
+                ), Box::new(InputValidation::new(|_: &mut Context, state: State| {
+                let State::Text(value) = state else {return FormValidState::Invalid;};
                         if value.trim().is_empty() {FormValidState::Valid}
                         else {Moderation::validate_text(&value, 8000)}
                     }))),
@@ -105,8 +108,7 @@ impl Moderation {
                 FormComplete::Replace(Box::new(moderation.status(report)))
             }
         });
-        Flow::from_form(Form::Flow {
-            inputs, pages: vec![Page::review(
+        Flow::form(inputs, vec![Page::review(
                 if kind == ReportKind::Appeal {"Submit appeal"} else {"Submit report"}, None,
                 Box::new(move |values: &FormValues| {
                     let mut display = vec![
@@ -120,8 +122,7 @@ impl Moderation {
                     }
                     display
                 }), submit,
-            )], on_submit: None,
-        })
+            )], None)
     }
 
     pub fn reason(values: &FormValues, kind: ReportKind) -> Option<&str> {

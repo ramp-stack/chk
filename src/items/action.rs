@@ -9,7 +9,6 @@ use crate::design_system::{
     AvatarIconStyle, Callback, Context, Icons, TextInputEvent, Theme,
 };
 use crate::flow::Flow;
-use crate::items::AvatarPurpose;
 use crate::messages::{
     ChatRoom, ChatRoomAction, ArchivedChat, MessageContent,
 };
@@ -90,7 +89,7 @@ impl Action {
                 Flow::action_target(
                     ("Block user", &format!("Are you sure you want to block {}?", profile.username)),
                     Display::avatar(profile.avatar.clone(),
-                        AvatarPurpose::new(Icons::Block, AvatarIconStyle::Danger)),
+                        Some((Icons::Block, AvatarIconStyle::Danger))),
                     ("Block", Action::Custom {
                         action: Box::new(move |ctx: &mut Context, _: &Theme| {
                             Block::create(ctx, name).send(BlockAction::Block);
@@ -111,7 +110,7 @@ impl Action {
                 Flow::action_target(
                     ("Unblock user", &format!("Are you sure you want to unblock {}?", profile.username)),
                     Display::avatar(profile.avatar.clone(),
-                        AvatarPurpose::new(Icons::Unblock, AvatarIconStyle::Success)),
+                        Some((Icons::Unblock, AvatarIconStyle::Success))),
                     ("Unblock", Action::Custom {
                         action: Box::new(move |ctx: &mut Context, _: &Theme| {
                             Block::create(ctx, name).send(BlockAction::Unblock);
@@ -249,9 +248,7 @@ impl ActionItem {
             let details = room.pending().group.clone().unwrap();
             Flow::action_target(
                 ("Leave group", &format!("Are you sure you want to leave {}?", details.name)),
-                Display::avatar(details.photo, AvatarPurpose::Custom {
-                    icon: Icons::Leave, style: AvatarIconStyle::Danger,
-                }),
+                Display::avatar(details.photo, Some((Icons::Leave, AvatarIconStyle::Danger))),
                 ("Leave group", Action::leave_group(room.clone())),
                 ("Cancel", Action::None),
                 None,
@@ -281,7 +278,7 @@ impl ActionItem {
         ActionItem(Action::Flow {flow: Flow::action_target(
             (&format!("{label} {kind}"),
                 &format!("Are you sure you want to {} {target}?", label.to_lowercase())),
-            Display::avatar(avatar, AvatarPurpose::Custom {icon, style}),
+            Display::avatar(avatar, Some((icon, style))),
             (label, Action::mute(room, mute)),
             ("Cancel", Action::None),
             Some((if mute {"Notifications muted"} else {"Notifications unmuted"},

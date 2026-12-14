@@ -19,7 +19,6 @@ base64 = "0.22"
 moderation = {path = "../moderation", features = ["media-models"]}
 serde = {version = "1.0.219", features = ["derive"]}
 serde_json = "1"
-tokio = {version = "1", features = ["macros", "sync"]}
 prism = {package = "prism2", version = "3.1.0"}
 ptsd = {package = "ptsd2", version = "0.2.0", git = "https://github.com/ramp-stack/ptsd", rev = "965e94c3094e0e871381b34d9b0ba9976232b10e"}
 dyn-clone = "1.0.20"

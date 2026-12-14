@@ -100,18 +100,22 @@ impl<T: Clone + std::fmt::Debug + 'static> crate::Controller for InvitationLinks
                 inbox.pending.remove(&url);
                 (url, payload)
             };
-            tokio::select! {
-                biased;
-                (_, payload) = received => Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
-                    let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
-                    ((target.on_open)(ctx, payload).get())(ctx, &target.theme);
-                }) as ListenCallback<dyn crate::Controller>,
-                callback = self.inner.as_mut().changed() => {
+            let mut waits: Vec<ListenFuture<'_, dyn crate::Controller>> = vec![
+                Box::pin(async move {
+                    let (_, payload) = received.await;
+                    Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
+                        let target = target.downcast_mut::<InvitationLinks<T>>().unwrap();
+                        ((target.on_open)(ctx, payload).get())(ctx, &target.theme);
+                    }) as ListenCallback<dyn crate::Controller>
+                }),
+                Box::pin(async move {
+                    let callback = self.inner.as_mut().changed().await;
                     Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
                         callback(target.downcast_mut::<InvitationLinks<T>>().unwrap().inner.as_mut().as_any_mut(), ctx);
                     }) as ListenCallback<dyn crate::Controller>
-                }
-            }
+                }),
+            ];
+            prism::events::ChangeHandler::wait(&mut waits).await.unwrap()
         })
     }
 }
@@ -122,28 +126,6 @@ pub struct ContactInvitations {
 }
 
 impl ContactInvitations {
-    pub fn field(invitations: &ContactInvitations, input_id: uuid::Uuid, excluded: Vec<Name>, allow_self: bool) -> crate::FormItem {
-        let invitations = invitations.clone();
-        crate::FormItem {
-            title: "New contact".into(),
-            input: crate::Input::text(input_id, "AirName", None, false, None, Some(vec![
-                crate::ActionItem::new_with_active(
-                    crate::Action::Paste {id: input_id}, "Paste clipboard", "Pasted", crate::Icons::Paste,
-                ),
-                crate::ActionItem::new(
-                    crate::Action::scan_qr("Scan an AirName QR code", input_id), "Scan QR code", crate::Icons::QrCode,
-                ),
-            ])),
-            validation: Box::new(crate::InputValidation::new(move |ctx: &mut Context, value: String| {
-                if value.trim().is_empty() {return crate::FormValidState::Invalid;}
-                match invitations.validate_contact(ctx, &value, &excluded, allow_self) {
-                    Ok(_) => crate::FormValidState::Valid,
-                    Err(error) => crate::FormValidState::InvalidWithData(error.into()),
-                }
-            })),
-        }
-    }
-
     pub fn new(invitations: Invitations<Name>) -> Self {
         ContactInvitations {invitations: Some(invitations)}
     }

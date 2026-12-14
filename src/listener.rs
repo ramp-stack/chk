@@ -1,12 +1,14 @@
 use prism::Context;
 use prism::events::{Event, ChildEvent};
 use ptsd::navigation::AppPage;
+use ptsd::display::Bin;
+use ptsd::layout::Stack;
 use uuid::Uuid;
 
 use std::mem::{Discriminant, discriminant};
 
 use crate::design_system::Theme;
-use crate::{Page, PageBuilder, NavFn, PageView};
+use crate::{Controller, Page, PageBuilder, NavFn, PageView};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PageChanged(pub Uuid);
@@ -33,11 +35,7 @@ impl Listener {
     pub fn new(ctx: &mut Context, theme: &Theme, mut builder: Box<dyn PageBuilder>, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Self {
         let page_type = builder.build(ctx, theme);
         Listener {
-            page: if is_root {
-                page_type.build_root(ctx, theme)
-            } else {
-                page_type.build(ctx, theme, next.clone(), flow_len)
-            }, builder,
+            page: page_type.build(ctx, theme, is_root, next.clone(), flow_len), builder,
             theme: theme.clone(),
             is_root, next, flow_len,
             id: Uuid::new_v4(), kind: discriminant(&page_type),
@@ -50,17 +48,14 @@ impl Listener {
         let kind = discriminant(&page_type);
         let edge_to_edge = matches!(&page_type, Page::Content {edge_to_edge: true, ..});
         if edge_to_edge == self.edge_to_edge
-            && let Some(page) = self.theme.controller_mut(self.page.as_mut()).and_then(|controller| controller.downcast_mut::<PageView>())
+            && let Some(page) = self.page.as_mut().downcast_mut::<Bin<Stack, Box<dyn Controller>>>()
+                .and_then(|view| view.1.downcast_mut::<PageView>())
             && page_type.refresh_content(ctx, &self.theme, page,
                 self.is_root, self.next.clone(), self.flow_len) {
             ctx.emit(PageChanged(self.id));
             return;
         }
-        let mut page = if self.is_root {
-            page_type.build_root(ctx, &self.theme)
-        } else {
-            page_type.build(ctx, &self.theme, self.next.clone(), self.flow_len)
-        };
+        let mut page = page_type.build(ctx, &self.theme, self.is_root, self.next.clone(), self.flow_len);
         // The boxed AppPage wrapper does not forward retention to its page.
         if kind == self.kind {page.as_mut().retain(ctx, self.page.as_ref());}
         self.kind = kind;

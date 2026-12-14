@@ -3,16 +3,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::blocking::Block;
 use crate::design_system::{
-    AvatarContent, AvatarIconStyle, Gif, Icons,
-    MessageContent, Photo, Sticker, SystemMessage, Video, VideoClip,
+    AvatarContent, AvatarIconStyle, Icons,
+    MessageContent, SystemMessage, VideoClip,
 };
 use crate::profile::{Profile, PublicProfile};
 use super::messages::Message;
 
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub enum ChatRoomAction {
-    SendMessage(Id, String), SendSticker(Id, Sticker), SendGif(Id, Gif), SendPhoto(Id, Photo),
-    SendVideo(Id, Video), DeleteMessage(Message),
+    Send(Id, MessageContent), DeleteMessage(Id),
     CreateGroup, RenameGroup(String), SetGroupPhoto(AvatarContent),
     AddMember(Name), LeaveGroup,
     Announce {id: Id, text: String},
@@ -86,21 +85,12 @@ impl Contract for ChatRoom {
                 });
                 return Some(id);
             }
-            ChatRoomAction::SendMessage(id, message) => {
-                return Some(self.append(id, MessageContent::Text(message), metadata));
+            ChatRoomAction::Send(_, MessageContent::System(_)) => return None,
+            ChatRoomAction::Send(id, body) => {
+                return Some(self.append(id, body, metadata));
             }
-            ChatRoomAction::SendSticker(id, sticker) => {
-                return Some(self.append(id, MessageContent::Sticker(sticker), metadata));
-            }
-            ChatRoomAction::SendGif(id, gif) => {return Some(self.append(id, MessageContent::Gif(gif), metadata));}
-            ChatRoomAction::SendPhoto(id, photo) => {
-                return Some(self.append(id, MessageContent::Photo(photo), metadata));
-            }
-            ChatRoomAction::SendVideo(id, video) => {
-                return Some(self.append(id, MessageContent::Video(video), metadata));
-            }
-            ChatRoomAction::DeleteMessage(message) => {
-                if let Some(i) = self.messages.iter().position(|stored| stored.id == message.id) {
+            ChatRoomAction::DeleteMessage(id) => {
+                if let Some(i) = self.messages.iter().position(|stored| stored.id == id) {
                     let message = &mut self.messages[i];
                     if matches!(message.body, MessageContent::System(_)) {
                         return None;

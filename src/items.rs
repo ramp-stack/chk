@@ -4,6 +4,7 @@ use prism::drawable::Drawable;
 use ptsd::content::{ContentBuilder, ContentChildren, ContentEntry};
 use ptsd::layout::{Column, Offset, Padding, Size};
 use ptsd::selection::SelectorItem;
+pub use ptsd::avatar::AvatarEvent;
 
 use std::ops::Range;
 
@@ -14,8 +15,6 @@ pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number, Watch};
 
 mod action;
 pub use action::*;
-mod avatar;
-pub use avatar::*;
 mod display;
 pub use display::*;
 mod input;

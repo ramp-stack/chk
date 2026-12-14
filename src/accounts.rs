@@ -11,7 +11,7 @@ use std::{cell::RefCell, fmt, marker::PhantomData, rc::Rc};
 use crate::air::link::DeviceLink;
 use crate::profile::{Profile, PublicProfile};
 use crate::{
-    Action, App, AvatarPurpose, Bumper, Context, Display, Flow, FormComplete, FormItem, FormValues,
+    Action, App, Bumper, Context, Display, Flow, FormComplete, FormItem, FormValues,
     ListItem, ListWatch, Watch, Offset, Page, Theme,
 };
 
@@ -157,10 +157,6 @@ impl Accounts {
         Ok(())
     }
 
-    pub fn loading_page() -> Page {
-        Page::display("Profile", vec![Display::instructions("Loading profile...")],
-            None, Bumper::None, Offset::Center)
-    }
 }
 
 impl fmt::Debug for Accounts {
@@ -186,7 +182,7 @@ impl<A: App> AccountHost<A> {
         let loading = accounts.loading().then(|| ctx.air.clone());
         let (inner, theme) = if loading.is_some() {
             let theme = A::new(ctx).theme();
-            (Accounts::loading_page().build(ctx, &theme, None, 1) as Box<dyn Drawable>, theme)
+            (Page::loading("Profile", "Loading profile...").build(ctx, &theme, true, None, 1) as Box<dyn Drawable>, theme)
         } else {(A::new(ctx).build(ctx), ctx.resource::<Theme>().unwrap())};
         AccountHost {inner, accounts, theme, loading, prepared: None, app: PhantomData}
     }
@@ -199,7 +195,7 @@ impl<A: App> AccountHost<A> {
         self.loading = self.accounts.loading().then(|| ctx.air.clone());
         self.prepared = None;
         self.inner = if self.loading.is_some() {
-            Accounts::loading_page().build(ctx, &self.theme, None, 1)
+            Page::loading("Profile", "Loading profile...").build(ctx, &self.theme, true, None, 1)
         } else {A::new(ctx).build(ctx)};
         if self.loading.is_none() {self.theme = ctx.resource::<Theme>().unwrap();}
     }
@@ -298,7 +294,7 @@ impl Account {
         let action = (!current).then(|| {
             Action::flow(Flow::action_target(
                 ("Switch profile", &format!("Switch to {label}?")),
-                Display::avatar(avatar.clone(), AvatarPurpose::None),
+                Display::avatar(avatar.clone(), None),
                 ("Switch", Action::custom(move |ctx: &mut Context, _: &Theme| {
                     ctx.emit(AccountEvent::Switch(index));
                 })), ("Cancel", Action::None), None,

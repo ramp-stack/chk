@@ -2,7 +2,8 @@ use prism::Context;
 use prism::drawable::Drawable;
 use prism::events::{ChangeHandler, ChildEvent, DynEvent, Event};
 use ptsd::content::{ContentChildren, ContentEntry};
-use ptsd::layout::{Column, Offset, Padding, Size};
+use ptsd::layout::{Column, Offset, Padding, Size, Stack};
+use ptsd::display::Bin;
 use ptsd::utils::ValidationFn;
 use ptsd::Validate;
 use uuid::Uuid;
@@ -11,13 +12,13 @@ use std::{
     cell::RefCell, future::Future, ops::Range, pin::Pin, rc::Rc,
 };
 
-use crate::closure::{FormSubmit, NavFn};
+use crate::closure::{FormSubmit, NavFn, ValidityFn};
 use crate::design_system::{
     Callback, Content, Bumper, FormEvent, Header, HeaderIcon, PageView, Theme,
 };
-use crate::form::{Form, FormComplete, FormValues};
+use crate::form::{FormComplete, FormValues};
 use crate::items::{FormItem, Input};
-use crate::Display;
+use crate::{Control, Controller, Display, FormValidState};
 
 #[derive(Debug, Clone)]
 pub struct SubmitRequest(pub Uuid, pub FormValues);
@@ -40,19 +41,19 @@ impl Event for FormQuery {
     }
 }
 
-impl Form {
+impl PageView {
     pub fn build_form(
         ctx: &mut Context, theme: &Theme, is_root: bool, items: Vec<FormItem>, first: usize,
         next: Option<NavFn>, mut on_submit: Option<Box<dyn FormSubmit>>,
     ) -> PageView {
         let title = items.first().unwrap().title.clone();
         let content = if let [field] = items.as_slice() {
-            Content::new(Offset::Start,
-                field.input.build(theme, ctx.window.is_mobile, true, Some(first)),
-                field.validation.clone())
+            let children = field.input.build(theme, ctx.window.is_mobile, true, Some(first));
+            let validation = FormValidation(vec![(0, field.validation.clone())]);
+            Content::new(Offset::Start, children, Box::new(validation))
         } else {
             let (children, validation) =
-                Form::children(ctx, theme, items.clone(), vec![], first);
+                PageView::form_children(ctx, theme, items.clone(), vec![], first);
             Content::with_children(Offset::Start, children, validation,
                 items.iter().position(|item| matches!(&item.input, Input::Number {..})))
         };
@@ -82,7 +83,7 @@ impl Form {
         )
     }
 
-    pub fn children(
+    pub fn form_children(
         ctx: &mut Context, theme: &Theme, items: Vec<FormItem>, display: Vec<crate::Display>,
         first: usize,
     ) -> (ContentChildren, Box<dyn ValidationFn>) {
@@ -101,7 +102,7 @@ impl Form {
             children.extend(item.input.build(
                 theme, ctx.window.is_mobile, focused == Some(index), Some(first + index),
             ));
-            validators.push((start..children.len(), item.validation));
+            validators.push((start, item.validation));
             page_ranges.push(page_start..children.len());
         }
         let mut children = children.into_iter();
@@ -127,7 +128,7 @@ impl Form {
     ) -> PageView {
         let focused = items.iter().position(|item| matches!(&item.input, Input::Number {..}));
         let (children, validation) =
-            Form::children(ctx, theme, items, display, 0);
+            PageView::form_children(ctx, theme, items, display, 0);
         let content = Content::with_children(Offset::Start, children, validation, focused);
         let id = content.id();
         let on_primary: Box<dyn Callback> =
@@ -165,12 +166,18 @@ impl Form {
 }
 
 #[derive(Clone)]
-struct FormValidation(Vec<(Range<usize>, Box<dyn ValidationFn>)>);
+struct FormValidation(Vec<(usize, Box<dyn ValidityFn>)>);
 impl Validate<Vec<&mut Box<dyn Drawable>>, bool> for FormValidation {
     fn validate(&mut self, ctx: &mut Context, mut children: Vec<&mut Box<dyn Drawable>>) -> bool {
         let mut valid = true;
-        for (range, validation) in &mut self.0 {
-            valid &= validation.validate(ctx, children[range.clone()].iter_mut().map(|child| &mut **child).collect());
+        for (index, validation) in &mut self.0 {
+            let control = children[*index].downcast_mut::<Bin<Stack, Box<dyn Controller>>>()
+                .unwrap().1.downcast_mut::<Control>().unwrap();
+            let state = control.state();
+            let empty = state.is_empty();
+            let result = validation.validate(ctx, state);
+            control.feedback(if empty {&FormValidState::Valid} else {&result});
+            valid &= matches!(result, FormValidState::Valid | FormValidState::ValidWithData(_));
         }
         valid
     }

@@ -9,13 +9,13 @@ use ptsd::navigation::AppPage;
 use std::{cell::Cell, fmt::Debug, future::Future, pin::Pin, rc::Rc};
 
 use crate::blocking::Block;
-use crate::closure::{FormSubmit, NavFn, ReviewItemGetter, SuccessGetter};
+use crate::closure::{FormSubmit, NavFn, ReviewItemGetter};
 use crate::design_system::{
     Bumper, Content, Header, HeaderIcon, Icons, PageCallbacks, PageLifecycle, PageView,
     PhotoCaptured, QrCodeFound, TextInputEvent, Theme,
 };
 use crate::messages::{ChatRoom, Photo, Video};
-use crate::form::{Form, FormItem, FormValues, SubmitRequest};
+use crate::form::{FormItem, FormValues, SubmitRequest};
 use crate::items::{Action, ActionItem, Display, Input, Item};
 pub use crate::Root;
 use crate::profile::{Profile, PublicProfile};
@@ -25,8 +25,9 @@ mod message_requests;
 mod link;
 mod profile;
 pub use profile::ProfileFeature;
+mod message;
 mod messages;
-pub use messages::ApprovedSend;
+pub use messages::ChatComposer;
 mod watch;
 pub use watch::*;
 
@@ -90,7 +91,9 @@ impl Page {
                 }
                 false
             });
-            (Some(on_event), None, None)
+            (Some(on_event), Some(Box::new(|ctx: &mut Context| {
+                ctx.emit(crate::FormQuery::default());
+            })), None)
         });
         Page::Content {
             header: Header::stack(title, None), items: vec![], bumper: Bumper::stack(
@@ -100,33 +103,6 @@ impl Page {
                 None,
             ),
             offset: Offset::Start, lifecycle: Some(lifecycle),
-            identity: None, reveal_child: None, edge_to_edge: false,
-        }
-    }
-
-    pub fn success(title: &str, getter: Box<dyn SuccessGetter>) -> Page {
-        let lifecycle = Box::new(move |
-            _: &mut Context, theme: &Theme, _: Option<NavFn>, _: usize,
-        | -> PageCallbacks {
-            let event_theme = theme.clone();
-            let mut getter = getter.clone();
-            let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
-                let Some(new) = event.downcast_ref::<FormValues>() else {
-                    return false;
-                };
-                let (icon, description) = getter(new.clone());
-                let children = Item::collection(ctx, &event_theme, vec![
-                    Item::Display(Display::icon(icon)),
-                    Item::Display(Display::confirmation_message(&description)),
-                ], Offset::Center);
-                page.content_mut().replace(ctx, children, false);
-                true
-            });
-            (Some(on_event), None, None)
-        });
-        Page::Content {
-            header: Header::stack(title, None), items: vec![], bumper: Bumper::Done,
-            offset: Offset::Center, lifecycle: Some(lifecycle),
             identity: None, reveal_child: None, edge_to_edge: false,
         }
     }
@@ -298,70 +274,34 @@ impl Page {
         }
     }
 
-    pub fn build(&self, ctx: &mut Context, theme: &Theme, next: Option<NavFn>, flow_len: usize) -> Box<dyn AppPage> {
+    pub fn build(&self, ctx: &mut Context, theme: &Theme, is_root: bool, next: Option<NavFn>, flow_len: usize) -> Box<dyn AppPage> {
         match self {
-            Page::Refreshing(builder) => theme.page_controller(Box::new(Listener::new(
-                ctx, theme, builder.clone(), false, next, flow_len,
+            Page::Refreshing(builder) => Box::new(ptsd::display::Bin::controlled(Listener::new(
+                ctx, theme, builder.clone(), is_root, next, flow_len,
             ))),
             Page::Content {header, items, offset, bumper, lifecycle, identity, reveal_child, edge_to_edge} => {
-                theme.page_controller(Box::new(Page::build_content(
-                    ctx, theme, false, next, flow_len, header.clone(), items.clone(), *offset,
-                    bumper.clone(), lifecycle.clone(), identity.clone(), *reveal_child, *edge_to_edge,
+                let header = header.clone().for_page(is_root, matches!(bumper, Bumper::Done)
+                    || matches!(bumper, Bumper::Default) && next.is_none(), flow_len);
+                let (on_event, on_show, on_create) = lifecycle.as_ref()
+                    .map(|build| build(ctx, theme, next.clone(), flow_len)).unwrap_or((None, None, None));
+                let footer = bumper.resolve(is_root, next, flow_len);
+                let reveal_child = reveal_child.or_else(|| items.iter()
+                    .position(|item| matches!(item, Item::Input(Input::Number {..}))));
+                let content = Content::with_children(*offset, Item::collection(ctx, theme, items.clone(), *offset),
+                    Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), reveal_child);
+                Box::new(ptsd::display::Bin::controlled(theme.page(
+                    ctx, header, content, footer, false, identity.clone(),
+                    on_event, on_show, on_create, *edge_to_edge,
                 )))
             }
             Page::Form {items, first, on_submit} => {
-                theme.page_controller(Box::new(Form::build_form(
-                    ctx, theme, false, items.clone(), *first, next, on_submit.clone(),
+                Box::new(ptsd::display::Bin::controlled(PageView::build_form(
+                    ctx, theme, is_root, items.clone(), *first, next, on_submit.clone(),
                 )))
             }
             Page::Edit {title, header, items, display, on_save} => {
-                theme.page_controller(Box::new(Form::build_edit(
-                    ctx, theme, false, title.clone(), header.clone(), items.clone(), display.clone(), on_save.clone(),
-                )))
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments, reason = "Page setup is supplied directly at construction.")]
-    pub fn build_content(
-        ctx: &mut Context, theme: &Theme, is_root: bool, next: Option<NavFn>, flow_len: usize,
-        header: Header, items: Vec<Item>, offset: Offset, bumper: Bumper,
-        lifecycle: Option<Box<dyn PageLifecycle>>, identity: Option<String>,
-        reveal_child: Option<usize>, edge_to_edge: bool,
-    ) -> PageView {
-        let header = header.for_page(is_root, matches!(bumper, Bumper::Done)
-            || matches!(bumper, Bumper::Default) && next.is_none(), flow_len);
-        let callbacks = lifecycle.map(|build| build(ctx, theme, next.clone(), flow_len));
-        let footer = bumper.resolve(is_root, next, flow_len);
-        let (on_event, on_show, on_create) = callbacks.unwrap_or((None, None, None));
-        let reveal_child = reveal_child.or_else(|| items.iter()
-            .position(|item| matches!(item, Item::Input(Input::Number {..}))));
-        let content = Content::with_children(offset, Item::collection(ctx, theme, items, offset),
-            Box::new(|_: &mut Context, _: Vec<&mut Box<dyn Drawable>>| true), reveal_child);
-        theme.page(
-            ctx, header, content, footer, false, identity, on_event, on_show, on_create, edge_to_edge,
-        )
-    }
-
-    pub fn build_root(&self, ctx: &mut Context, theme: &Theme) -> Box<dyn AppPage> {
-        match self {
-            Page::Refreshing(builder) => theme.page_controller(Box::new(Listener::new(
-                ctx, theme, builder.clone(), true, None, 1,
-            ))),
-            Page::Content {header, items, offset, bumper, lifecycle, identity, reveal_child, edge_to_edge} => {
-                theme.page_controller(Box::new(Page::build_content(
-                    ctx, theme, true, None, 1, header.clone(), items.clone(), *offset,
-                    bumper.clone(), lifecycle.clone(), identity.clone(), *reveal_child, *edge_to_edge,
-                )))
-            }
-            Page::Edit {title, header, items, display, on_save} => {
-                theme.page_controller(Box::new(Form::build_edit(
-                    ctx, theme, true, title.clone(), header.clone(), items.clone(), display.clone(), on_save.clone(),
-                )))
-            }
-            Page::Form {items, first, on_submit} => {
-                theme.page_controller(Box::new(Form::build_form(
-                    ctx, theme, true, items.clone(), *first, None, on_submit.clone(),
+                Box::new(ptsd::display::Bin::controlled(PageView::build_edit(
+                    ctx, theme, is_root, title.clone(), header.clone(), items.clone(), display.clone(), on_save.clone(),
                 )))
             }
         }
