@@ -14,7 +14,7 @@ pub use invitations::{Invitations, InvitationLinks, ContactInvitations, Contract
 
 pub mod moderation;
 pub use moderation::{Moderation, ModerationConfig};
-pub use moderation::media::ReceivedMedia;
+pub use moderation::ReceivedMedia;
 
 pub mod listener;
 pub use listener::*;
@@ -58,7 +58,7 @@ pub trait App: Sized + 'static {
     fn keyboard(&self, _ctx: &Context, _theme: &Theme) -> Option<Box<dyn Drawable>> {None}
     fn terms(&self) -> Option<Vec<(String, String)>> {None}
     fn moderation() -> Option<ModerationConfig> {None}
-    fn media_filter(_ctx: &Context) -> Option<moderation::media::LocalFilter> {None}
+    fn media_filter(_ctx: &Context) -> Option<moderation::LocalFilter> {None}
 
     fn invitations(&self, _ctx: &mut Context) -> Option<Invitations<Self::Invitation>> {None}
 

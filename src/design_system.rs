@@ -22,7 +22,7 @@ use std::{any::Any, fmt::Debug, ops::Range, rc::Rc};
 
 pub use crate::design::PageView;
 use crate::design::{Control, PageSurface};
-use crate::moderation::media::MediaState;
+use crate::moderation::MediaState;
 
 pub type PageCallbacks = (
     Option<Box<dyn PageEvent>>, Option<Box<dyn ptsd::utils::Callback>>,

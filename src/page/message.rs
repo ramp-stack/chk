@@ -8,7 +8,7 @@ use ptsd::utils::Timestamp;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use crate::design_system::{HeaderIcon, Icons, MessageView, Theme};
-use crate::moderation::media::{MediaState, ReceivedMedia};
+use crate::moderation::{MediaState, ReceivedMedia};
 use crate::profile::Profile;
 use crate::messages::{Message, MessageContent, ChatRoom, ChatRoomAction, RoomView, VideoClip};
 use crate::{Action, ActionItem, Bumper, ContactInvitations, ContractWatch, Display, Flow,

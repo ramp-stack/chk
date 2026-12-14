@@ -13,7 +13,7 @@ use crate::design_system::{
 use crate::items::{Action, ActionItem, ListItem};
 use crate::messages::ChatRoom;
 use crate::profile::{Profile, PublicProfile};
-use crate::moderation::media::ReceivedMedia;
+use crate::moderation::ReceivedMedia;
 use crate::{ContractWatch, Flow, ListWatch, Page, Watch, Watcher};
 
 #[derive(Debug, Clone)]
