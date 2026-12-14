@@ -1,18 +1,11 @@
-use prism::{Context, air::{Air, Contract, Id, Instance, Metadata, Name}};
-use prism::hardware::Hardware;
+use crate::{Attachment, RgbaImage};
+use serde_with::serde_as;
+use air::{Contract, Id, Metadata, Name};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use crate::profile::Profile;
-use crate::{ListWatch, Watch, Watcher};
-pub use crate::design_system::{MessageContent, SystemMessage, Sticker, StickerPack, Gif};
-pub use crate::design_system::{Photo, Video, VideoClip};
-pub use super::chat_room::{
-    ChatRoom, ChatRoomAction, GroupDetails,
-};
-
-pub use super::archived_chat::{ArchivedChat, RoomView};
+use air::live::{Air, Instance};
+use crate::media::{MessageContent, SystemMessage};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Eq, Hash)]
 pub struct Message {
@@ -23,31 +16,240 @@ pub struct Message {
     pub id: Id,
 }
 
-impl Message {
-    pub fn current(&self, ctx: &Context, room: &Instance<ChatRoom>) -> Option<Self> {
-        let data = RoomView::new(ctx, room);
-        let me = ctx.air.me();
-        if !data.visible(me) {return None;}
-        data.messages(me).find(|message| message.id == self.id).cloned()
+
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
+pub struct RoomReadState {
+    pub room: Id,
+    pub owner: Name,
+    pub read: BTreeSet<Id>,
+}
+
+impl Contract for RoomReadState {
+    type Message = Vec<Id>;
+    type Init = Id;
+    type Result = ();
+
+    fn id() -> Id {Id::hash("Orange.RoomReadState.v1")}
+    fn init(room: Id, metadata: Metadata) -> Self {
+        RoomReadState {room, owner: metadata.signer, read: BTreeSet::new()}
+    }
+    fn apply(&mut self, messages: Vec<Id>, metadata: Metadata) {
+        if metadata.signer == self.owner {
+            self.read.extend(messages);
+        }
+    }
+}
+
+
+#[serde_as]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
+pub enum ChatRoomAction {
+    Send(Id, MessageContent), DeleteMessage(Id),
+    CreateGroup, RenameGroup(String), SetGroupPhoto(#[serde_as(as = "Option<Attachment>")] Option<RgbaImage>),
+    AddMember(Name), LeaveGroup,
+    Announce {id: Id, text: String},
+    Respond(bool),
+    Typing(bool),
+}
+
+#[serde_as]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GroupDetails {
+    pub name: String,
+    #[serde_as(as = "Option<Attachment>")]
+    pub photo: Option<RgbaImage>,
+}
+impl Default for GroupDetails {
+    fn default() -> Self {
+        GroupDetails {
+            name: "Group message".into(),
+            photo: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChatRoom {
+    pub members: Vec<Name>,
+    pub typing: Vec<Name>,
+    pub messages: Vec<Message>,
+    pub id: Id,
+    pub group: Option<GroupDetails>,
+    accepted: Option<bool>,
+}
+
+impl Contract for ChatRoom {
+    type Message = ChatRoomAction;
+    type Init = Id;
+    type Result = Option<Id>;
+
+    fn id() -> Id {Id::hash("ChatRoom")}
+
+    fn init(init: Id, metadata: Metadata) -> Self {
+        ChatRoom {
+            members: vec![metadata.signer], typing: vec![], messages: vec![],
+            id: init, group: None, accepted: None,
+        }
     }
 
-    pub fn preview(&self, ctx: &mut Context, group: bool) -> String {
-        self.preview_with(ctx.air.me(), group, |name| {
-            Profile::from_name(ctx, name).pending().visible(ctx).username
-        })
-    }
-
-    pub fn preview_with(&self, me: Name, group: bool, mut username: impl FnMut(Name) -> String) -> String {
-        let text = match &self.body {
-            MessageContent::System(notice) => {
-                return notice.text_for(me, &username(notice.member()));
+    fn apply(&mut self, message: ChatRoomAction, metadata: Metadata) -> Option<Id> {
+        if !self.members.contains(&metadata.signer) {return None;}
+        match message {
+            ChatRoomAction::Typing(active) => {
+                self.typing.retain(|name| *name != metadata.signer);
+                if active && self.acceptance(metadata.signer) == Some(true) {
+                    self.typing.push(metadata.signer);
+                    self.typing.sort_unstable();
+                }
             }
-            MessageContent::Text(text) => text.as_str(),
-            MessageContent::Sticker(_) => "Sticker",
-            MessageContent::Gif(_) => "GIF",
-            MessageContent::Photo(_) => "Photo",
-            MessageContent::Video(_) => "Video",
-        };
+            ChatRoomAction::Respond(accepted) => {
+                if self.group.is_none() && self.members.len() == 2
+                    && self.members[1] == metadata.signer {
+                    self.accepted = Some(accepted);
+                    if !accepted {self.typing.clear();}
+                }
+            }
+            ChatRoomAction::Announce {id, text} => {
+                if self.group.is_none() || text.trim().is_empty()
+                    || self.messages.iter().any(|message| message.id == id) {return None;}
+                self.messages.push(Message {
+                    author: metadata.signer, timestamp: metadata.timestamp,
+                    body: MessageContent::System(SystemMessage::Announcement {
+                        author: metadata.signer, text,
+                    }), id, hidden_from: Vec::new(),
+                });
+                return Some(id);
+            }
+            ChatRoomAction::Send(_, ref body) if body.notice().is_some() => return None,
+            ChatRoomAction::Send(id, body) => {
+                let id = Id::hash(&(metadata.signer, id));
+                self.typing.retain(|name| *name != metadata.signer);
+                self.messages.push(Message {
+                    author: metadata.signer, timestamp: metadata.timestamp, body, id,
+                    hidden_from: Vec::new(),
+                });
+                return Some(id);
+            }
+            ChatRoomAction::DeleteMessage(id) => {
+                if let Some(i) = self.messages.iter().position(|stored| stored.id == id) {
+                    let message = &mut self.messages[i];
+                    if message.body.notice().is_some() {
+                        return None;
+                    }
+                    if message.author == metadata.signer {
+                        self.messages.remove(i);
+                    } else if !message.hidden_from.contains(&metadata.signer) {
+                        message.hidden_from.push(metadata.signer);
+                    }
+                }
+            }
+            ChatRoomAction::CreateGroup => {
+                if self.members.len() == 1 && self.messages.is_empty() {
+                    self.group.get_or_insert_with(GroupDetails::default);
+                }
+            }
+            ChatRoomAction::RenameGroup(name) => {
+                let name = name.trim();
+                if let Some(group) = &mut self.group && !name.is_empty() && name.chars().count() <= 80 {
+                    group.name = name.into();
+                }
+            }
+            ChatRoomAction::SetGroupPhoto(photo) => {
+                if let Some(group) = &mut self.group {group.photo = photo;}
+            }
+            ChatRoomAction::AddMember(recipient) => {
+                let group = self.group.is_some();
+                if (group || self.members.len() == 1) && !self.members.contains(&recipient) {
+                    self.members.push(recipient);
+                    if group {self.append_system(SystemMessage::MemberAdded(recipient), metadata);}
+                }
+            }
+            ChatRoomAction::LeaveGroup => {
+                if self.group.is_some() {
+                    self.members.retain(|name| *name != metadata.signer);
+                    self.typing.retain(|name| *name != metadata.signer);
+                    self.append_system(SystemMessage::MemberLeft(metadata.signer), metadata);
+                }
+            }
+        }
+
+        None
+    }
+}
+
+
+impl ChatRoom {
+    pub fn acceptance(&self, owner: Name) -> Option<bool> {
+        if self.group.is_some() || self.members.first() == Some(&owner) {return Some(true);}
+        self.accepted
+    }
+
+    pub fn direct_contact(&self, me: Name) -> Option<Name> {
+        if self.group.is_some() || !self.members.contains(&me) {return None;}
+        let contact = self.members.iter().copied().find(|name| *name != me).unwrap_or(me);
+        self.members.iter().all(|name| *name == me || *name == contact).then_some(contact)
+    }
+
+    pub fn messages(&self, me: Name) -> impl DoubleEndedIterator<Item = &Message> {
+        self.messages.iter().filter(move |m| !m.hidden_from.contains(&me))
+    }
+
+    pub fn append_system(&mut self, notice: SystemMessage, metadata: Metadata) {
+        let id = Id::hash(&(
+            "GroupNotice.v1", self.id, metadata.signer, metadata.timestamp,
+            &notice, self.messages.len(),
+        ));
+        self.messages.push(Message {
+            author: metadata.signer, timestamp: metadata.timestamp,
+            body: MessageContent::System(notice), id, hidden_from: Vec::new(),
+        });
+    }
+}
+
+impl ChatRoom {
+    pub fn find_direct(
+        air: &Air, recipient: Name,
+    ) -> Option<Instance<ChatRoom>> {
+        let me = air.me();
+        air.instances::<ChatRoom>().list().into_values().filter(|instance| {
+            let room = instance.pending();
+            room.group.is_none() && room.members.contains(&me) && room.members.contains(&recipient)
+                && room.members.iter().all(|name| *name == me || *name == recipient)
+        }).min_by_key(|instance| (instance.pending().messages.is_empty(), instance.id()))
+    }
+
+    pub fn create(
+        air: &Air, mut recipients: Vec<Name>,
+    ) -> Instance<ChatRoom> {
+        let me = air.me();
+        recipients.retain(|name| *name != me);
+        recipients.sort_unstable();
+        recipients.dedup();
+        let id = if recipients.len() <= 1 {
+            let recipient = recipients.first().copied().unwrap_or(me);
+            if let Some(room) = ChatRoom::find_direct(air, recipient) {return room;}
+            Id::hash(&recipient)
+        } else {Id::random()};
+        let room = air.instances::<ChatRoom>().create(id);
+        room.notify(true);
+        if recipients.len() > 1 {room.clone().send(ChatRoomAction::CreateGroup);}
+        let public = air.instances::<crate::profile::PublicProfile>().list().into_values().find(|profile| {
+            let profile = profile.pending();
+            profile.name == me && profile.initialized
+        });
+        for recipient in recipients {
+            if let Some(profile) = &public {profile.share(recipient);}
+            room.share(recipient);
+            room.clone().send(ChatRoomAction::AddMember(recipient));
+        }
+        room
+    }
+}
+
+impl Message {
+    pub fn preview_with(&self, me: Name, group: bool, mut username: impl FnMut(Name) -> String) -> String {
+        if let Some(notice) = self.body.notice() {return notice.text_for(me, &username(notice.member()));}
+        let text = self.body.summary();
         if self.author == me {format!("You: {text}")}
         else if group {format!("{}: {text}", username(self.author))}
         else {text.to_string()}
@@ -75,75 +277,51 @@ impl Message {
             characters[start..end].iter().collect::<String>(),
             if end < characters.len() {"…"} else {""}))
     }
-
+    pub fn can_report(&self, viewer: Name) -> bool {self.author != viewer && self.body.notice().is_none()}
 }
 
-#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
-pub struct RoomReadState {
-    pub room: Id,
-    pub owner: Name,
-    pub read: BTreeSet<Id>,
-}
-
-impl Contract for RoomReadState {
-    type Message = Vec<Id>;
-    type Init = Id;
-    type Result = ();
-
-    fn id() -> Id {Id::hash("Orange.RoomReadState.v1")}
-    fn init(room: Id, metadata: Metadata) -> Self {
-        RoomReadState {room, owner: metadata.signer, read: BTreeSet::new()}
+impl RoomReadState {
+    pub fn for_room(air: &Air, room: Id) -> Instance<RoomReadState> {
+        air.instances::<RoomReadState>().list().into_values().find(|instance| {
+            let state = instance.pending();
+            state.room == room && state.owner == air.me()
+        }).unwrap_or_else(|| air.instances::<RoomReadState>().create(room))
     }
-    fn apply(&mut self, messages: Vec<Id>, metadata: Metadata) {
-        if metadata.signer == self.owner {
-            self.read.extend(messages);
+    pub fn unread<'a>(
+        room: &'a ChatRoom, owner: Name, read: Option<&'a RoomReadState>,
+    ) -> impl Iterator<Item = Id> + 'a {
+        room.messages(owner).filter(move |message| {
+            (message.author != owner || matches!(message.body.notice(), Some(SystemMessage::Announcement {..})))
+                && read.is_none_or(|read| !read.read.contains(&message.id))
+        }).map(|message| message.id)
+    }
+    pub fn has_unread(room: &ChatRoom, owner: Name, read: Option<&RoomReadState>) -> bool {
+        room.members.contains(&owner) && match room.acceptance(owner) {
+            Some(false) => false, None => true,
+            Some(true) => RoomReadState::unread(room, owner, read).next().is_some(),
         }
     }
 }
 
-impl RoomReadState {
-    pub fn badge(air: &Air, _: &Hardware) -> Watch<bool> {
+impl ChatRoom {
+    pub fn can_send(&self, air: &Air) -> bool {
         let me = air.me();
-        let air = air.clone();
-        Watch::new(
-            (ListWatch::new(air.instances::<ChatRoom>()),
-             ListWatch::new(air.instances::<RoomReadState>())),
-            async |watchers| {watchers.next().await;},
-            move |(rooms, reads)| {
-                let reads = reads.snapshot().into_iter().filter_map(|instance| {
-                    let read = instance.pending();
-                    (read.owner == me).then(|| (read.room, read.clone()))
-                }).collect::<BTreeMap<_, _>>();
-                rooms.snapshot().iter().any(|instance| {
-                    let room = instance.pending();
-                    if !room.members.contains(&me) {return false;}
-                    match room.acceptance(me) {
-                        Some(false) => false,
-                        None => true,
-                        Some(true) => {
-                            RoomReadState::unread(&room, me, reads.get(&instance.id())).next().is_some()
-                        }
-                    }
-                })
-            },
-        )
+        self.members.contains(&me) && self.acceptance(me) == Some(true)
+            && self.direct_contact(me).filter(|name| *name != me).is_none_or(|name| {
+                !crate::profile::Block::blocked(air, me, name)
+                    && !crate::profile::Block::blocked(air, name, me)
+            })
     }
-
-    pub fn open(ctx: &Context, room: Id) -> Instance<Self> {
-        // AIR includes the creator in the location. Never share this instance
-        // or enable notifications: reading must not notify the other members.
-        let owner = ctx.air.me();
-        ctx.air.instances::<RoomReadState>().list().into_values().find(|instance| {
-            let state = instance.pending();
-            state.room == room && state.owner == owner
-        }).unwrap_or_else(|| ctx.air.instances::<RoomReadState>().create(room))
+    pub fn title(&self, owner: Name, mut username: impl FnMut(Name) -> String) -> String {
+        if let Some(group) = &self.group {return group.name.clone();}
+        let member = if self.members.len() == 1 {self.members[0]} else {
+            *self.members.iter().find(|name| **name != owner).unwrap()
+        };
+        if member == owner {format!("{} (You)", username(member))} else {username(member)}
     }
-
-    pub fn unread<'a>(room: &'a ChatRoom, owner: Name, read: Option<&'a RoomReadState>) -> impl Iterator<Item = Id> + 'a {
-        room.messages(owner).filter(move |message| {
-            (message.author != owner
-                || matches!(message.body, MessageContent::System(SystemMessage::Announcement {..})))
-                && read.is_none_or(|read| !read.read.contains(&message.id))
-        }).map(|message| message.id)
+    pub fn received(&self, owner: Name) -> impl Iterator<Item = Id> + '_ {
+        self.messages(owner).filter(move |message| message.author != owner
+            || matches!(message.body.notice(), Some(SystemMessage::Announcement {..})))
+            .map(|message| message.id)
     }
 }

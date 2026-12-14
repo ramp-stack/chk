@@ -1,146 +1,13 @@
-use air::{Contract, DefaultResolver, Location, Response, Secret};
+use air::{Contract, Id, Location, Metadata, Name, Secret};
 use air::names::secp256k1::{PublicKey, SecretKey};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use prism::air::{Air, Id, Instance, Metadata, Name};
 use serde::{Deserialize, Serialize};
-
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::{cell::RefCell, fmt, rc::Rc};
+use air::live::{Air, Instance};
+use air_server::ContractDelivery;
 
-use crate::accounts::ProfileVisibility;
-use crate::{Context, Watcher};
-
-#[derive(Clone)]
-pub struct DeviceLink(Rc<RefCell<LinkState>>);
-
-impl DeviceLink {
-    pub fn offer(air: Air, visibility: ProfileVisibility, app: String) -> DeviceLink {
-        let secret = air.root_secret().unwrap();
-        let offer = (app.clone(), Id::random());
-        let location = air::Instance::<ProfileLink>::generate_location(&secret, &offer).unwrap();
-        let contract = Some(air.instances::<ProfileLink>().create(offer));
-        DeviceLink(Rc::new(RefCell::new(LinkState {
-            air, location, app, role: LinkRole::Source {secret, visibility},
-            contract, credentials: None, closed: false,
-        })))
-    }
-
-    pub fn receive(air: Air, value: &str, app: String) -> DeviceLink {
-        let bytes: [u8; 64] = URL_SAFE_NO_PAD.decode(
-            value.trim().strip_prefix("chk-link-v3:").unwrap(),
-        ).unwrap().try_into().unwrap();
-        DeviceLink(Rc::new(RefCell::new(LinkState {
-            air, app, role: LinkRole::Receiver(SecretKey::new()),
-            location: Location {
-                server: Name::orange_me(), contract: ProfileLink::id(),
-                key: SecretKey::from_array(bytes[..32].try_into().unwrap()).unwrap(),
-                instance: Id::from(<[u8; 32]>::try_from(&bytes[32..]).unwrap()),
-            },
-            contract: None, credentials: None, closed: false,
-        })))
-    }
-
-    pub fn active(&self, account: Name) -> bool {
-        let state = self.0.borrow();
-        !state.closed && state.air.me() == account
-    }
-
-    pub fn cancel(&self) {self.0.borrow_mut().cancel();}
-
-    pub fn credentials(&self) -> Option<(Secret, ProfileVisibility)> {
-        self.0.borrow().credentials.clone()
-    }
-
-    pub fn complete(&self) {
-        let mut state = self.0.borrow_mut();
-        state.closed = true;
-        state.contract.as_mut().unwrap().send(ProfileLinkAction::Complete);
-    }
-
-    pub fn code(&self) -> Option<String> {
-        let state = self.0.borrow();
-        if matches!(state.role, LinkRole::Receiver(_)) {return None;}
-        let mut bytes = [0; 64];
-        bytes[..32].copy_from_slice(&state.location.key.to_array());
-        bytes[32..].copy_from_slice(state.location.instance.as_ref());
-        Some(format!("chk-link-v3:{}", URL_SAFE_NO_PAD.encode(bytes)))
-    }
-
-    pub fn completed(&self) -> bool {
-        self.0.borrow().contract.as_ref().is_some_and(|session| {
-            session.confirmed().is_some_and(|session| session.completed)
-        })
-    }
-}
-impl PartialEq for DeviceLink {
-    fn eq(&self, other: &DeviceLink) -> bool {Rc::ptr_eq(&self.0, &other.0)}
-}
-impl Eq for DeviceLink {}
-impl fmt::Debug for DeviceLink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {f.write_str("DeviceLink")}
-}
-impl Watcher for DeviceLink {
-    type Output = DeviceLink;
-    async fn next(&mut self) -> Option<()> {
-        let (air, location, app, role, contract) = {
-            let state = self.0.borrow();
-            if state.closed || state.credentials.is_some() || self.completed() {return None;}
-            (state.air.clone(), state.location, state.app.clone(), state.role.clone(), state.contract.clone())
-        };
-        let mut session = match contract {
-            Some(session) => session,
-            None => {
-                let LinkRole::Receiver(key) = &role else {return None;};
-                let client = crate::ContractDelivery::connect().await;
-                let sender = Secret::new();
-                let mut verification = air::Instance::<ProfileLink>::receive(sender.clone(), location).unwrap();
-                let responses = client.send(verification.start()).await;
-                let mut response = responses.recv().await.unwrap();
-                while matches!(response, Response::Read(_, None)) {response = responses.recv().await.unwrap();}
-                verification.response(&mut DefaultResolver::default(), response).await;
-                if !verification.confirmed().unwrap().matches(&location, &app) {return None;}
-                drop(responses);
-                if self.0.borrow().closed {return None;}
-                let mut session = crate::ContractDelivery::receive_location::<ProfileLink>(
-                    air.clone(), client, sender, location,
-                ).await;
-                while session.confirmed().is_none() {session.next().await;}
-                if self.0.borrow().closed {return None;}
-                self.0.borrow_mut().contract = Some(session.clone());
-                session.send(ProfileLinkAction::Join(key.public_key())).confirmed().await.unwrap();
-                session
-            }
-        };
-        if self.0.borrow().closed {return None;}
-        let Some(confirmed) = session.confirmed() else {
-            session.next().await;
-            return Some(());
-        };
-        if confirmed.completed && matches!(role, LinkRole::Source {..}) {return Some(());}
-        if !confirmed.matches(&location, &app) {return None;}
-        match role {
-            LinkRole::Receiver(key) => {
-                if let Some(credentials) = confirmed.credentials(Id::hash(&location), air.me(), &key).unwrap() {
-                    self.0.borrow_mut().credentials = Some(credentials);
-                    return Some(());
-                }
-                drop(confirmed);
-            }
-            LinkRole::Source {secret, visibility} => {
-                let recipient = confirmed.recipient;
-                drop(confirmed);
-                if let Some((_, key)) = recipient && session.pending().credentials.is_none() {
-                    session.send(ProfileLinkAction::Deliver(key.encrypt(
-                        serde_json::to_vec(&(Id::hash(&location), secret, visibility)).unwrap(),
-                    ))).confirmed().await.unwrap();
-                    return Some(());
-                }
-            }
-        }
-        session.next().await;
-        Some(())
-    }
-    fn get(&mut self, _: &mut Context) -> DeviceLink {self.clone()}
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProfileVisibility {Private, Public}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProfileLinkAction {Join(PublicKey), Deliver(Vec<u8>), Cancel, Complete}
@@ -209,6 +76,138 @@ impl ProfileLink {
             return Err("Invalid device link credentials.".into());
         }
         Ok(Some((secret, visibility)))
+    }
+}
+
+#[derive(Clone)]
+pub struct DeviceLink(Rc<RefCell<LinkState>>);
+
+impl DeviceLink {
+    pub fn offer(air: Air, visibility: ProfileVisibility, app: String) -> DeviceLink {
+        let secret = air.root_secret().unwrap();
+        let offer = (app.clone(), Id::random());
+        let location = air::Instance::<ProfileLink>::generate_location(&secret, &offer).unwrap();
+        let contract = Some(air.instances::<ProfileLink>().create(offer));
+        DeviceLink(Rc::new(RefCell::new(LinkState {
+            air, location, app, role: LinkRole::Source {secret, visibility},
+            contract, credentials: None, closed: false,
+        })))
+    }
+
+    pub fn receive(air: Air, value: &str, app: String) -> DeviceLink {
+        let bytes: [u8; 64] = URL_SAFE_NO_PAD.decode(
+            value.trim().strip_prefix("chk-link-v3:").unwrap(),
+        ).unwrap().try_into().unwrap();
+        DeviceLink(Rc::new(RefCell::new(LinkState {
+            air, app, role: LinkRole::Receiver(SecretKey::new()),
+            location: Location {
+                server: Name::orange_me(), contract: ProfileLink::id(),
+                key: SecretKey::from_array(bytes[..32].try_into().unwrap()).unwrap(),
+                instance: Id::from(<[u8; 32]>::try_from(&bytes[32..]).unwrap()),
+            },
+            contract: None, credentials: None, closed: false,
+        })))
+    }
+
+    pub fn active(&self, account: Name) -> bool {
+        let state = self.0.borrow();
+        !state.closed && state.air.me() == account
+    }
+
+    pub fn cancel(&self) {self.0.borrow_mut().cancel();}
+
+    pub fn credentials(&self) -> Option<(Secret, ProfileVisibility)> {
+        self.0.borrow().credentials.clone()
+    }
+
+    pub fn complete(&self) {
+        let mut state = self.0.borrow_mut();
+        state.closed = true;
+        state.contract.as_ref().unwrap().clone().send(ProfileLinkAction::Complete);
+    }
+
+    pub fn code(&self) -> Option<String> {
+        let state = self.0.borrow();
+        if matches!(state.role, LinkRole::Receiver(_)) {return None;}
+        let mut bytes = [0; 64];
+        bytes[..32].copy_from_slice(&state.location.key.to_array());
+        bytes[32..].copy_from_slice(state.location.instance.as_ref());
+        Some(format!("chk-link-v3:{}", URL_SAFE_NO_PAD.encode(bytes)))
+    }
+
+    pub fn completed(&self) -> bool {
+        let state = self.0.borrow();
+        state.contract.as_ref().is_some_and(|session| {
+            session.confirmed().is_some_and(|session| session.completed)
+        })
+    }
+}
+impl PartialEq for DeviceLink {
+    fn eq(&self, other: &DeviceLink) -> bool {Rc::ptr_eq(&self.0, &other.0)}
+}
+impl Eq for DeviceLink {}
+impl fmt::Debug for DeviceLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {f.write_str("DeviceLink")}
+}
+impl DeviceLink {
+    pub async fn next(&mut self) -> Option<()> {
+        let (air, location, app, role, contract) = {
+            let state = self.0.borrow();
+            if state.closed || state.credentials.is_some() || self.completed() {return None;}
+            (state.air.clone(), state.location, state.app.clone(), state.role.clone(), state.contract.clone())
+        };
+        let mut session = match contract {
+            Some(session) => session,
+            None => {
+                let LinkRole::Receiver(key) = &role else {return None;};
+                let client = ContractDelivery::connect().await;
+                let sender = Secret::new();
+                let mut verification = air::Instance::<ProfileLink>::receive(sender.clone(), location).unwrap();
+                let responses = client.send(verification.start()).await;
+                let mut response = responses.recv().await.unwrap();
+                while matches!(response, air::Response::Read(_, None)) {response = responses.recv().await.unwrap();}
+                verification.response(&mut air::DefaultResolver::default(), response).await;
+                if !verification.confirmed().unwrap().matches(&location, &app) {return None;}
+                drop(responses);
+                let mut session = ContractDelivery::receive_location::<ProfileLink>(
+                    air.clone(), client, sender, location,
+                ).await;
+                if self.0.borrow().closed {return None;}
+                while session.confirmed().is_none() {session.next().await;}
+                if self.0.borrow().closed {return None;}
+                self.0.borrow_mut().contract = Some(session.clone());
+                session.send(ProfileLinkAction::Join(key.public_key())).confirmed().await.unwrap();
+                session
+            }
+        };
+        if self.0.borrow().closed {return None;}
+        let Some(confirmed) = session.confirmed() else {
+            session.next().await;
+            return Some(());
+        };
+        if confirmed.completed && matches!(role, LinkRole::Source {..}) {return Some(());}
+        if !confirmed.matches(&location, &app) {return None;}
+        match role {
+            LinkRole::Receiver(key) => {
+                if let Some(credentials) = confirmed.credentials(Id::hash(&location), air.me(), &key).unwrap() {
+                    self.0.borrow_mut().credentials = Some(credentials);
+                    return Some(());
+                }
+                drop(confirmed);
+            }
+            LinkRole::Source {secret, visibility} => {
+                let recipient = confirmed.recipient;
+                drop(confirmed);
+                if let Some((_, key)) = recipient && session.pending().credentials.is_none() {
+                    session.send(ProfileLinkAction::Deliver(key.encrypt(
+                        serde_json::to_vec(&(Id::hash(&location), secret, visibility)).unwrap(),
+                    ))).confirmed().await.unwrap();
+                    return Some(());
+                }
+            }
+        }
+        session.next().await;
+        Some(())
     }
 }
 

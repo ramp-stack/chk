@@ -1,24 +1,29 @@
-use prism::{Context, air::{Air, Metadata, Contract, Id, Name, Instance}};
-use ptsd::Invitations;
-use rand::{seq::SliceRandom, Rng};
+use air::{Contract, Id, Metadata, Name};
 use serde::{Deserialize, Serialize};
+use rand::{seq::SliceRandom, Rng};
 
-use crate::blocking::Block;
-use crate::design_system::AvatarContent;
+use std::{fmt::Debug, rc::Rc};
 
+use crate::{Attachment, RgbaImage};
+use serde_with::serde_as;
+use air::live::{Air, Instance};
+
+#[serde_as]
 #[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 pub enum ProfileAction {
-    ChangeUsername(String), ChangeAbout(String), ChangeAvatar(AvatarContent),
+    ChangeUsername(String), ChangeAbout(String), ChangeAvatar(#[serde_as(as = "Option<Attachment>")] Option<RgbaImage>),
     Initialize(String),
     AcceptTermsOfService,
 }
 
+#[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Profile {
     pub name: Name,
     pub username: String,
     pub about: String,
-    pub avatar: AvatarContent,
+    #[serde_as(as = "Option<Attachment>")]
+    pub avatar: Option<RgbaImage>,
     init: bool,
     pub terms_of_service_accepted: bool,
 }
@@ -33,7 +38,7 @@ impl Contract for Profile {
     fn init(init: Name, _metadata: Metadata) -> Self {
         Profile {
             name: init, username: "Orange Profile".to_string(), about: String::new(),
-            avatar: AvatarContent::default(), init: false, terms_of_service_accepted: false,
+            avatar: None, init: false, terms_of_service_accepted: false,
         }
     }
 
@@ -55,77 +60,60 @@ impl Contract for Profile {
     }
 }
 
-impl Profile {
-    pub fn create(ctx: &mut Context, name: Name) -> Instance<Profile> {
-        let mut profile = ctx.air.instances::<Profile>().create(name);
-        profile.send(ProfileAction::Initialize(Username::generate()));
-        profile
-    }
 
-    pub fn me(ctx: &mut Context) -> Instance<Profile> {
-        let my_name = ctx.air.me();
-        Profile::from_name(ctx, my_name)
-    }
-
-    pub fn from_name(ctx: &mut Context, name: Name) -> Instance<Profile> {
-        Profile::for_air(&ctx.air, name)
-    }
-
-    pub fn for_air(air: &Air, name: Name) -> Instance<Profile> {
-        air.instances::<Profile>().list().into_values()
-            .find(|profile| profile.pending().name == name).unwrap_or_else(|| {
-                let mut profile = air.instances::<Profile>().create(name);
-                profile.send(ProfileAction::Initialize(Username::generate()));
-                profile
-            })
-    }
-
-    pub fn visible(&self, ctx: &mut Context) -> Profile {
-        let mut profile = self.clone();
-        if let Some(public) = PublicProfile::find(&ctx.air, self.name) {
-            let public = public.pending();
-            profile.username = public.username.clone();
-            profile.avatar = public.avatar.clone();
-            profile.about = public.about.clone();
-        }
-        profile
-    }
-
+#[serde_as]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PublicProfile {
+    pub name: Name,
+    pub username: String,
+    pub about: String,
+    #[serde_as(as = "Option<Attachment>")]
+    pub avatar: Option<RgbaImage>,
+    pub initialized: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ContactInvitations {
-    invitations: Option<Invitations<Name>>,
-}
+impl Contract for PublicProfile {
+    type Message = ProfileAction;
+    type Init = ();
+    type Result = Result<(), String>;
 
-impl ContactInvitations {
-    pub fn new(invitations: Invitations<Name>) -> Self {
-        ContactInvitations {invitations: Some(invitations)}
-    }
+    fn id() -> Id {Id::hash("PublicProfile.Shared.v1")}
 
-    pub fn contact_url(&self, name: Name) -> String {
-        self.invitations.as_ref()
-            .map_or_else(|| name.to_string(), |invitations| invitations.url(name))
-    }
-
-    pub fn parse_contact(&self, value: &str) -> Option<Name> {
-        match &self.invitations {
-            Some(invitations) => invitations.parse_invite(value)
-                .or_else(|| value.trim().parse().ok()),
-            None => value.trim().parse().ok(),
+    fn init(_: (), metadata: Metadata) -> Self {
+        PublicProfile {
+            name: metadata.signer, username: String::new(), about: String::new(),
+            avatar: None, initialized: false,
         }
     }
 
-    pub fn validate_contact(&self, ctx: &mut Context, value: &str, excluded: &[Name], allow_self: bool) -> Result<Name, &'static str> {
-        let name = self.parse_contact(value).ok_or("Enter a valid AirName or contact link.")?;
-        if !allow_self && name == ctx.air.me() {return Err("You cannot add yourself as a contact.");}
-        if excluded.contains(&name) {return Err("Already in this group.");}
-        if Block::am_i_blocked(ctx, name) {
-            return Err("This user blocked you. You cannot add them as a contact.");
+    fn apply(&mut self, message: ProfileAction, metadata: Metadata) -> Result<(), String> {
+        if metadata.signer != self.name {
+            return Err("Only the profile owner can edit this profile.".into());
         }
-        Ok(name)
+        match message {
+            ProfileAction::ChangeUsername(username) => {
+                let username = username.trim();
+                if username.is_empty() {return Err("Username cannot be empty".into());}
+                self.username = username.into();
+                self.initialized = true;
+            }
+            ProfileAction::ChangeAbout(about) => self.about = about,
+            ProfileAction::ChangeAvatar(avatar) => self.avatar = avatar,
+            ProfileAction::AcceptTermsOfService => {
+                return Err("Terms acceptance belongs to the local profile.".into());
+            }
+            ProfileAction::Initialize(username) => {
+                if self.initialized {return Ok(());}
+                let username = username.trim();
+                if username.is_empty() {return Err("Username cannot be empty".into());}
+                self.username = username.into();
+                self.initialized = true;
+            }
+        }
+        Ok(())
     }
 }
+
 
 pub struct Username;
 impl Username {
@@ -167,75 +155,135 @@ impl Username {
     }
 }
 
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
+pub enum BlockAction {Block, Unblock}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PublicProfile {
-    pub name: Name,
-    pub username: String,
-    pub about: String,
-    pub avatar: AvatarContent,
-    initialized: bool,
+pub struct Block {
+    pub blocker: Name, // if this is me, then i blocked someone else
+    pub blocked: Name, // if this is me, then i have been blocked
+    pub is_blocked: bool, // so the user can be unblocked
 }
+impl Contract for Block {
+    type Message = BlockAction;
+    type Init = Name;
+    type Result = ();
 
-impl Contract for PublicProfile {
-    type Message = ProfileAction;
-    type Init = ();
-    type Result = Result<(), String>;
+    fn id() -> Id {Id::hash("Block")}
 
-    fn id() -> Id {Id::hash("PublicProfile.Shared.v1")}
-
-    fn init(_: (), metadata: Metadata) -> Self {
-        PublicProfile {
-            name: metadata.signer, username: String::new(), about: String::new(),
-            avatar: AvatarContent::default(), initialized: false,
+    fn init(init: Name, metadata: Metadata) -> Self {
+        Block {
+            blocker: metadata.signer,
+            blocked: init,
+            is_blocked: true,
         }
     }
 
-    fn apply(&mut self, message: ProfileAction, metadata: Metadata) -> Result<(), String> {
-        if metadata.signer != self.name {
-            return Err("Only the profile owner can edit this profile.".into());
-        }
+    fn apply(&mut self, message: BlockAction, metadata: Metadata) {
+        if metadata.signer != self.blocker {return;}
         match message {
-            ProfileAction::ChangeUsername(username) => {
-                let username = username.trim();
-                if username.is_empty() {return Err("Username cannot be empty".into());}
-                self.username = username.into();
-                self.initialized = true;
-            }
-            ProfileAction::ChangeAbout(about) => self.about = about,
-            ProfileAction::ChangeAvatar(avatar) => self.avatar = avatar,
-            ProfileAction::AcceptTermsOfService => {
-                return Err("Terms acceptance belongs to the local profile.".into());
-            }
-            ProfileAction::Initialize(username) => {
-                if self.initialized {return Ok(());}
-                let username = username.trim();
-                if username.is_empty() {return Err("Username cannot be empty".into());}
-                self.username = username.into();
-                self.initialized = true;
-            }
+            BlockAction::Block => self.is_blocked = true,
+            BlockAction::Unblock => self.is_blocked = false,
         }
-        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileFeature {Message, Mute, Block, Report}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileMode {Single, Multiple}
+
+impl Profile {
+    pub fn open(air: &Air, name: Name) -> Instance<Profile> {
+        air.instances::<Profile>().list().into_values().find(|profile| profile.pending().name == name)
+            .unwrap_or_else(|| {
+                let profile = air.instances::<Profile>().create(name);
+                profile.clone().send(ProfileAction::Initialize(Username::generate()));
+                profile
+            })
+    }
+    pub fn resolved(&self, air: &Air) -> Profile {
+        let mut profile = self.clone();
+        if let Some(public) = PublicProfile::lookup(air, self.name) {
+            let public = public.pending();
+            profile.username = public.username.clone();
+            profile.avatar = public.avatar.clone();
+            profile.about = public.about.clone();
+        }
+        profile
     }
 }
 
 impl PublicProfile {
-    pub fn find(air: &Air, name: Name) -> Option<Instance<PublicProfile>> {
+    pub fn lookup(air: &Air, name: Name) -> Option<Instance<PublicProfile>> {
         air.instances::<PublicProfile>().list().into_values().find(|profile| {
             let profile = profile.pending();
             profile.name == name && profile.initialized
         })
     }
-
-    pub fn me(air: &Air) -> Instance<PublicProfile> {
-        let mut profile = PublicProfile::find(air, air.me())
+    pub fn own(air: &Air) -> Instance<PublicProfile> {
+        let profile = PublicProfile::lookup(air, air.me())
             .unwrap_or_else(|| air.instances::<PublicProfile>().create(()));
         if !profile.pending().initialized {
-            profile.send(ProfileAction::Initialize(Username::generate()));
+            profile.clone().send(ProfileAction::Initialize(Username::generate()));
         }
         profile
     }
+    pub fn share_with(air: &Air, recipient: Name) {
+        if let Some(profile) = PublicProfile::lookup(air, air.me()) {
+            profile.share(recipient);
+        }
+    }
+}
 
-    pub fn share(air: &Air, recipient: Name) {
-        if let Some(profile) = PublicProfile::find(air, air.me()) {profile.share(recipient);}
+impl Block {
+    pub fn open(air: &Air, name: Name) -> Instance<Block> {
+        air.instances::<Block>().list().into_values().find(|block| {
+            let block = block.pending();
+            block.blocker == air.me() && block.blocked == name
+        }).unwrap_or_else(|| {
+            let block = air.instances::<Block>().create(name);
+            if name != air.me() {block.share(name);}
+            block
+        })
+    }
+    pub fn blocked(air: &Air, blocker: Name, blocked: Name) -> bool {
+        air.instances::<Block>().list().into_values().any(|instance| {
+            let block = instance.pending();
+            block.blocker == blocker && block.blocked == blocked && block.is_blocked
+        })
+    }
+}
+
+pub trait ContactLinks: Debug {
+    fn url(&self, name: Name) -> String;
+    fn parse(&self, value: &str) -> Option<Name>;
+}
+#[derive(Clone, Debug)]
+pub struct ContactInvitations {
+    pub links: Option<Rc<dyn ContactLinks>>,
+}
+impl Default for ContactInvitations {
+    fn default() -> Self {ContactInvitations {links: None}}
+}
+impl ContactInvitations {
+    pub fn new(links: impl ContactLinks + 'static) -> Self {ContactInvitations {links: Some(Rc::new(links))}}
+    pub fn contact_url(&self, name: Name) -> String {
+        self.links.as_ref().map_or_else(|| name.to_string(), |links| links.url(name))
+    }
+    pub fn parse_contact(&self, value: &str) -> Option<Name> {
+        self.links.as_ref().and_then(|links| links.parse(value)).or_else(|| value.trim().parse().ok())
+    }
+    pub fn validate_contact(
+        &self, air: &Air, value: &str, excluded: &[Name], allow_self: bool,
+    ) -> Result<Name, &'static str> {
+        let name = self.parse_contact(value).ok_or("Enter a valid AirName or contact link.")?;
+        if !allow_self && name == air.me() {return Err("You cannot add yourself as a contact.");}
+        if excluded.contains(&name) {return Err("Already in this group.");}
+        if Block::blocked(air, name, air.me()) {
+            return Err("This user blocked you. You cannot add them as a contact.");
+        }
+        Ok(name)
     }
 }

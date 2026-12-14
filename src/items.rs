@@ -1,134 +1,77 @@
-use prism::Context;
-use prism::drawable::Drawable;
-use ptsd::content::{ContentBuilder, ContentChildren, ContentEntry};
-use ptsd::layout::{Column, Offset, Padding, Size};
-use ptsd::selection::SelectorItem;
-pub use ptsd::avatar::AvatarEvent;
+use crate::{Action, Attachment};
 
-use std::ops::Range;
-
-use crate::blocking::Block;
-use crate::design_system::{Color, Icons, Theme};
-use crate::profile::Profile;
-pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number, Watch};
-
-mod action;
-pub use action::*;
-mod display;
-pub use display::*;
-mod input;
-pub use input::*;
-
-#[derive(Debug, Clone)]
-pub enum Item {
-    Input(Input),
-    Display(Display),
+#[derive(Clone, Debug, PartialEq)]
+pub enum State {
+    Text(String), Number(f64), Choice(usize), Selection(Vec<usize>),
+    Toggle(bool), Attachment(Option<Attachment>),
 }
-
-impl Item {
-    pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<Item>, offset: Offset) -> ContentChildren {
-        let focused = items.iter().position(|item| matches!(item, Item::Input(Input::Number {..})));
-        let items = items.into_iter().enumerate().map(|(index, item)| -> ContentEntry {
-            match item {
-                Item::Input(input) => (
-                    1, input.build(theme, ctx.window.is_mobile, focused == Some(index), None), None,
-                ),
-                Item::Display(display) => {
-                    let theme = theme.clone();
-                    (display.weight(), vec![], Some(Box::new(
-                        move |ctx: &mut Context, range: Range<usize>| {
-                            display.build_range(ctx, &theme, range)
-                        },
-                    )))
-                }
-            }
-        }).collect();
-        ContentChildren::deferred(ctx, offset, items,
-            Column::new(24.0, Offset::Center, Size::Fit, Padding::default(), None))
-    }
-
-    pub fn build(&self, ctx: &mut Context, theme: &Theme) -> Vec<Box<dyn Drawable>> {
+impl State {
+    pub fn is_empty(&self) -> bool {
         match self {
-            Item::Input(input) => input.build(theme, ctx.window.is_mobile, true, None),
-            Item::Display(display) => display.build(ctx, theme),
+            State::Text(value) => value.trim().is_empty(),
+            State::Selection(values) => values.is_empty(),
+            State::Attachment(value) => value.is_none(),
+            State::Number(_) | State::Choice(_) | State::Toggle(_) => false,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Text {preset: String},
+    Number {preset: Option<f64>},
+    Choice {options: Vec<String>, selected: Option<usize>},
+    Selection {options: Vec<String>, selected: Vec<usize>},
+    Toggle {preset: bool},
+    Image {preset: Option<Attachment>},
+}
+impl Input {
+    pub fn text(preset: impl Into<String>) -> Self {Input::Text {preset: preset.into()}}
+    pub fn number(preset: Option<f64>) -> Self {Input::Number {preset}}
+    pub fn choice(options: Vec<String>, selected: Option<usize>) -> Self {
+        Input::Choice {options, selected}
+    }
+    pub fn selection(options: Vec<String>, selected: Vec<usize>) -> Self {
+        Input::Selection {options, selected}
+    }
+    pub fn parse(&self, value: State) -> Result<State, String> {
+        match (self, value) {
+            (Input::Text {..}, value @ State::Text(_)) => Ok(value),
+            (Input::Number {..}, State::Text(value)) => value.trim().parse::<f64>()
+                .ok().filter(|value| value.is_finite()).map(State::Number)
+                .ok_or_else(|| "Enter a valid number.".into()),
+            (Input::Number {..}, State::Number(value)) if value.is_finite() => Ok(State::Number(value)),
+            (Input::Choice {options, ..}, State::Choice(index)) if index < options.len() => Ok(State::Choice(index)),
+            (Input::Selection {options, ..}, State::Selection(indices))
+                if indices.iter().all(|index| *index < options.len()) => Ok(State::Selection(indices)),
+            (Input::Toggle {..}, value @ State::Toggle(_)) => Ok(value),
+            (Input::Image {..}, value @ State::Attachment(_)) => Ok(value),
+            _ => Err("Enter a value matching this question.".into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ListItem {
-    pub content: SelectorItem,
+    pub title: String,
+    pub description: String,
     pub action: Option<Action>,
 }
 
-impl PartialEq for ListItem {
-    fn eq(&self, other: &Self) -> bool {self.content == other.content}
+#[derive(Clone, Debug)]
+pub enum Display {
+    Text(String), Instructions(String), Label(String), Confirmation(String),
+    Value {label: String, value: String},
+    List {label: String, items: Vec<ListItem>},
+    Table {label: String, rows: Vec<(String, String)>},
+    Image(Attachment),
 }
-
-impl ListItem {
-    pub fn plain(title: &str, subtitle: &str, secondary: Option<&str>, action: Option<Action>, badge: bool, flair: Option<(Icons, Color)>) -> Self {
-        ListItem {
-            content: SelectorItem {
-                avatar: None,
-                title: title.to_string(),
-                subtitle: subtitle.to_string(),
-                secondary: secondary.map(|s| s.to_string()),
-                badge,
-                flair,
-            },
-            action,
-        }
+impl Display {
+    pub fn text(text: impl Into<String>) -> Self {Display::Text(text.into())}
+    pub fn instructions(text: impl Into<String>) -> Self {Display::Instructions(text.into())}
+    pub fn label(text: impl Into<String>) -> Self {Display::Label(text.into())}
+    pub fn confirmation(text: impl Into<String>) -> Self {Display::Confirmation(text.into())}
+    pub fn value(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Display::Value {label: label.into(), value: value.into()}
     }
-
-    pub fn avatar(
-        avatar: AvatarContent, title: &str, subtitle: &str, secondary: Option<&str>,
-        action: Option<Action>, badge: bool, flair: Option<(Icons, Color)>,
-    ) -> Self {
-        ListItem {
-            content: SelectorItem {
-                avatar: Some(avatar),
-                title: title.to_string(),
-                subtitle: subtitle.to_string(),
-                secondary: secondary.map(|s| s.to_string()),
-                badge,
-                flair,
-            },
-            action,
-        }
-    }
-
-    pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<ListItem>) -> ContentChildren {
-        ContentChildren::deferred(ctx, Offset::Start, items.into_iter().map(|item| {
-            let theme = theme.clone();
-            let build: Box<dyn ContentBuilder> = Box::new(move |_: &mut Context, _: Range<usize>| {
-                vec![theme.list_item(&item)]
-            });
-            (1, vec![], Some(build))
-        }).collect(), Column::start(0.0))
-    }
-
-    pub fn recipient(ctx: &mut Context, theme: &Theme, profile: &Profile) -> Option<Self> {
-        let profile = profile.visible(ctx);
-        let name = profile.name;
-        if Block::am_i_blocked(ctx, name) {return None;}
-        let blocked = Block::did_i_block(ctx, name);
-        Some(ListItem {
-            content: SelectorItem {
-                avatar: Some(profile.avatar.clone()),
-                title: if name == ctx.air.me() {
-                    format!("{} (You)", profile.username)
-                } else {profile.username.clone()},
-                subtitle: if blocked {"You blocked this user".into()} else {profile.name()},
-                secondary: None,
-                badge: false,
-                flair: blocked.then(|| (Icons::Block, theme.colors().get(ptsd::Status::Danger))),
-            },
-            action: None,
-        })
-    }
-
-}
-
-impl From<ListItem> for SelectorItem {
-    fn from(item: ListItem) -> SelectorItem {item.content}
 }
