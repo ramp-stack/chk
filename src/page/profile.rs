@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::blocking::Block;
 use crate::closure::{FormSubmit, ValidityFn};
-use crate::design_system::{AvatarIconStyle, Header, HeaderIcon, Icons, ProfileView, TextPurpose, Theme};
+use crate::design_system::{AvatarIconStyle, Header, HeaderIcon, Icons, ProfileView, Theme};
 use crate::form::{FormItem, FormValues, State};
 use crate::items::{Action, ActionItem, AvatarPurpose, Display, Input, InputValidation, Item, ListItem};
 use crate::messages::{ChatRoom, ChatRoomAction, RoomView};
@@ -400,9 +400,7 @@ impl ChatRoom {
                     ]),
                 });
             } else {
-                display.push(Display::Text {
-                    text: "You are no longer a member of this group.".into(), purpose: TextPurpose::Instructions,
-                });
+                display.push(Display::instructions("You are no longer a member of this group."));
                 display.push(Display::DataList {
                     label: "Members".into(), instructions: None, items, actions: None,
                 });

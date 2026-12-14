@@ -41,7 +41,9 @@ impl Action {
 
     pub fn pick_photo(id: Uuid) -> Self {
         Action::Custom {
-            action: Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(crate::AvatarEvent::Pick(id))),
+            action: Box::new(move |ctx: &mut Context, theme: &Theme| {
+                Flow::avatar_picker(theme, id).build(ctx, theme)(ctx, theme);
+            }),
         }
     }
 

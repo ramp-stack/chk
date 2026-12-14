@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use std::{cell::RefCell, fmt, marker::PhantomData, rc::Rc};
 
-use crate::air::link::{DeviceLink, LinkOpened};
+use crate::air::link::DeviceLink;
 use crate::profile::{Profile, PublicProfile};
 use crate::{
     Action, App, AvatarPurpose, Bumper, Context, Display, Flow, FormComplete, FormItem, FormValues,
@@ -140,12 +140,26 @@ impl Accounts {
         state.profiles[state.selected].air.clone()
     }
 
-    pub fn linking(&self, ctx: &Context) -> bool {
+    pub fn loading(&self) -> bool {
         let state = self.0.borrow();
-        match ctx.hardware.get_cache(&format!("{}.linking", state.key)) {
-            Some(name) => String::try_from(name).unwrap() == state.profiles[state.selected].air.me().to_string(),
-            None => false,
+        let account = &state.profiles[state.selected];
+        account.secret.is_some() && match account.visibility {
+            ProfileVisibility::Private => !account.air.instances::<Profile>().list().values()
+                .any(|profile| profile.pending().name == Some(account.air.me())),
+            ProfileVisibility::Public => PublicProfile::find(&account.air, account.air.me()).is_none(),
         }
+    }
+
+    pub fn import(&self, ctx: &Context, link: &DeviceLink) -> Result<(), String> {
+        let (secret, visibility) = link.credentials()?;
+        self.0.borrow_mut().insert(ctx, secret, visibility)?;
+        link.imported();
+        Ok(())
+    }
+
+    pub fn loading_page() -> Page {
+        Page::display("Profile", vec![Display::instructions("Loading profile...")],
+            None, Bumper::None, Offset::Center)
     }
 }
 
@@ -159,7 +173,6 @@ pub struct AccountHost<A: App> {
     inner: Box<dyn Drawable>,
     accounts: Accounts,
     theme: Theme,
-    link: Option<DeviceLink>,
     loading: Option<Air>,
     prepared: Option<Box<dyn Drawable>>,
     app: PhantomData<A>,
@@ -170,14 +183,12 @@ impl<A: App> AccountHost<A> {
         let accounts = Accounts::load(ctx, A::name());
         ctx.air = accounts.active();
         ctx.set_resource(accounts.clone());
-        let loading = accounts.linking(ctx).then(|| ctx.air.clone());
-        let (inner, theme): (Box<dyn Drawable>, Theme) = if loading.is_some() {
+        let loading = accounts.loading().then(|| ctx.air.clone());
+        let (inner, theme) = if loading.is_some() {
             let theme = A::new(ctx).theme();
-            (DeviceLink::loading_page(&theme).build(ctx, &theme, None, 1), theme)
-        } else {
-            (A::new(ctx).build(ctx), ctx.resource::<Theme>().unwrap())
-        };
-        AccountHost {inner, accounts, theme, link: None, loading, prepared: None, app: PhantomData}
+            (Accounts::loading_page().build(ctx, &theme, None, 1) as Box<dyn Drawable>, theme)
+        } else {(A::new(ctx).build(ctx), ctx.resource::<Theme>().unwrap())};
+        AccountHost {inner, accounts, theme, loading, prepared: None, app: PhantomData}
     }
 
     pub fn reload(&mut self, ctx: &mut Context) {
@@ -185,10 +196,10 @@ impl<A: App> AccountHost<A> {
         // Events queued by the previous page must not act on the new account.
         drop(ctx.events());
         ctx.air = self.accounts.active();
-        self.loading = self.accounts.linking(ctx).then(|| ctx.air.clone());
+        self.loading = self.accounts.loading().then(|| ctx.air.clone());
         self.prepared = None;
         self.inner = if self.loading.is_some() {
-            DeviceLink::loading_page(&self.theme).build(ctx, &self.theme, None, 1)
+            Accounts::loading_page().build(ctx, &self.theme, None, 1)
         } else {A::new(ctx).build(ctx)};
         if self.loading.is_none() {self.theme = ctx.resource::<Theme>().unwrap();}
     }
@@ -198,7 +209,7 @@ impl<A: App> Clone for AccountHost<A> {
     fn clone(&self) -> Self {
         AccountHost {
             inner: self.inner.clone(), accounts: self.accounts.clone(), theme: self.theme.clone(),
-            link: self.link.clone(), loading: self.loading.clone(),
+            loading: self.loading.clone(),
             prepared: self.prepared.clone(), app: PhantomData,
         }
     }
@@ -210,52 +221,22 @@ impl<A: App> crate::Controller for AccountHost<A> {
     fn view(&self) -> &dyn Drawable {self.inner.as_ref()}
     fn view_mut(&mut self) -> &mut dyn Drawable {self.inner.as_mut()}
     fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
-        if self.loading.is_some() && (event.downcast_ref::<NavigationEvent>().is_some()
-            || event.downcast_ref::<AccountEvent>().is_some()
-            || event.downcast_ref::<LinkOpened>().is_some()) {return vec![];}
-        if let Some(LinkOpened(link)) = event.downcast_ref::<LinkOpened>() {
-            if !link.active() || link.owner() != ctx.air.me() {
-                link.cancel();
-                return vec![];
-            }
-            if let Some(previous) = self.link.take() && !previous.same(link) {previous.cancel();}
-            self.link = Some(link.clone());
-            if link.receiving() {
-                ctx.hardware.keyboard().hide();
-                drop(ctx.events());
-                self.inner = link.page().build(ctx, &self.theme, None, 1);
-                return vec![];
-            }
-            return vec![event];
-        }
-        if event.downcast_ref::<NavigationEvent>().is_some() && let Some(link) = self.link.take() {
-            link.cancel();
-            if link.receiving() {
-                self.reload(ctx);
-                return vec![];
-            }
+        if self.loading.is_some() && (event.is::<NavigationEvent>() || event.is::<AccountEvent>()) {
+            return vec![];
         }
         if let Some(change) = event.downcast_ref::<AccountEvent>() {
             let result = match change {
                 AccountEvent::Import(link) => {
-                    if !self.link.as_ref().is_some_and(|active| active.same(link)) {return vec![];}
-                    link.credentials(ctx).and_then(|(secret, visibility)| {
-                        self.accounts.0.borrow_mut().import(ctx, secret, visibility)
-                    }).map(|()| link.imported())
+                    if !link.active(ctx) {return vec![];}
+                    self.accounts.import(ctx, link)
                 }
                 AccountEvent::Switch(index) => self.accounts.0.borrow_mut().save(ctx, *index, None),
-                AccountEvent::Create(visibility) => {
-                    self.accounts.0.borrow_mut().insert(ctx, Secret::new(), *visibility)
-                }
+                AccountEvent::Create(visibility) => self.accounts.0.borrow_mut().create(ctx, *visibility),
             };
             if let Err(error) = result {
-                if let Some(link) = &self.link && link.receiving() {
-                    link.cancel();
-                    self.inner = DeviceLink::error(&error).build(ctx, &self.theme, None, 1);
-                } else {ctx.emit(NavigationEvent::Error(error));}
+                ctx.emit(NavigationEvent::Error(error));
                 return vec![];
             }
-            if let Some(link) = self.link.take() {link.cancel();}
             self.reload(ctx);
         } else {return vec![event];}
         vec![]
@@ -278,9 +259,6 @@ impl<A: App> crate::Controller for AccountHost<A> {
                         return;
                     };
                     target.inner = interface;
-                    ctx.hardware.set_cache(
-                        &format!("{}.linking", target.accounts.0.borrow().key), &Data::Text(String::new()),
-                    ).expect("Could not save completed profile link");
                     target.loading = None;
                 }) as ListenCallback<dyn crate::Controller>;
             }
@@ -359,20 +337,19 @@ impl AccountState {
         Ok(())
     }
 
+    pub fn create(&mut self, ctx: &Context, visibility: ProfileVisibility) -> Result<(), String> {
+        let secret = Secret::new();
+        let air = ctx.air.with_identity(secret.clone());
+        match visibility {
+            ProfileVisibility::Private => {Profile::for_air(&air, air.me());}
+            ProfileVisibility::Public => {PublicProfile::me(&air);}
+        }
+        self.insert(ctx, secret, visibility)
+    }
+
     pub fn insert(&mut self, ctx: &Context, secret: Secret, visibility: ProfileVisibility) -> Result<(), String> {
         let index = self.profiles.iter().position(|profile| profile.air.me() == secret.name())
             .unwrap_or(self.profiles.len());
         self.save(ctx, index, (index == self.profiles.len()).then_some((secret, visibility)))
-    }
-
-    pub fn import(&mut self, ctx: &Context, secret: Secret, visibility: ProfileVisibility) -> Result<(), String> {
-        let key = format!("{}.linking", self.key);
-        let previous = ctx.hardware.get_cache(&key).unwrap_or(Data::Text(String::new()));
-        ctx.hardware.set_cache(&key, &Data::Text(secret.name().to_string()))?;
-        if let Err(error) = self.insert(ctx, secret, visibility) {
-            ctx.hardware.set_cache(&key, &previous).expect("Could not restore profile linking state");
-            return Err(error);
-        }
-        Ok(())
     }
 }

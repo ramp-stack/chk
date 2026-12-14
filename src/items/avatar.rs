@@ -1,62 +1,26 @@
-use prism::events::{ChildEvent, DynEvent, Event};
-use prism::hardware::{Image, Picked};
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
-use std::{fmt, path::Path};
+use std::path::Path;
 
-use crate::design_system::{
-    AvatarContent, AvatarIconStyle, AvatarView, Context, FormEvent, Icons, Theme,
-};
-use crate::items::Action;
-use crate::{Bumper, Display, Flow, ListItem, Offset, Page, State};
-
-#[derive(Debug, Clone)]
-pub enum AvatarEvent {Pick(Uuid), Upload(Uuid), Set(Uuid, AvatarContent)}
-impl Event for AvatarEvent {
-    fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
-        for child in children {*child.event = Some(self.clone());}
-    }
-}
+pub use ptsd::avatar::AvatarEvent;
+use crate::{Action, AvatarContent, AvatarIconStyle, Bumper, Context, Display, Flow, Icons, ListItem, Offset, Page, Theme};
 
 #[derive(Debug, Clone)]
 pub enum AvatarPurpose {
     None,
-    Custom { icon: Icons, style: AvatarIconStyle },
+    Custom {icon: Icons, style: AvatarIconStyle},
 }
-
 impl AvatarPurpose {
-    pub fn new(icon: Icons, style: AvatarIconStyle) -> Self {AvatarPurpose::Custom { icon, style }}
+    pub fn new(icon: Icons, style: AvatarIconStyle) -> Self {AvatarPurpose::Custom {icon, style}}
 }
 
-#[derive(Clone)]
-pub struct AvatarInput {
-    avatar: AvatarView,
-    id: Uuid,
-    picked: Option<Picked<Image>>,
-    form: Option<Uuid>,
-    theme: Theme,
-
-}
-
-impl AvatarInput {
-    pub fn options(theme: &Theme) -> Vec<String> {
+impl Flow {
+    pub fn avatar_picker(theme: &Theme, id: Uuid) -> Flow {
         let mut images: Vec<_> = theme.image_names().into_iter()
             .filter(|name| name.starts_with("avatars/")).collect();
         images.sort_unstable();
-        images
-    }
-
-    pub fn new(theme: &Theme, id: Uuid, content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Action>) -> AvatarInput {
-        AvatarInput {
-            avatar: theme.avatar_input(content, flair, action.map(|action| action.get())), id,
-            picked: None, form: None, theme: theme.clone(),
-        }
-    }
-    pub fn content(&self) -> &AvatarContent {self.avatar.content()}
-
-    pub fn picker(theme: &Theme, id: Uuid) -> Flow {
-        let items = AvatarInput::options(theme).iter().map(|asset| {
+        let items = images.iter().map(|asset| {
             let content = AvatarContent::image(theme.image(asset).unwrap());
             let label = Path::new(asset).file_name().unwrap().to_str().unwrap()
                 .split(|c: char| matches!(c, '-' | '_' | '.') || c.is_whitespace())
@@ -73,7 +37,7 @@ impl AvatarInput {
             });
             ListItem::avatar(content, &label, "", None, Some(action), false, None)
         }).collect();
-        Flow::new(vec![Page::display(
+        Flow(vec![Page::display(
             "Profile photo", vec![Display::list(None, items, None)], None,
             Bumper::custom("Upload photo", Action::custom(move |ctx: &mut Context, _: &Theme| {
                 ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
@@ -81,77 +45,5 @@ impl AvatarInput {
                 }));
             })), Offset::Start,
         )])
-    }
-}
-
-impl fmt::Debug for AvatarInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AvatarInput").field("avatar", &self.avatar).finish()
-    }
-
-}
-
-impl AvatarInput {
-    pub fn on_avatar_event(&mut self, ctx: &mut Context, event: AvatarEvent) -> Vec<Box<dyn DynEvent>> {
-        match event {
-            AvatarEvent::Pick(id) if id == self.id => {
-                AvatarInput::picker(&self.theme, id).build(ctx, &self.theme)(ctx, &self.theme);
-            }
-            AvatarEvent::Upload(id) if id == self.id => self.picked = Some(ctx.hardware.pick::<Image>()),
-            AvatarEvent::Set(id, content) if id == self.id => {
-                self.picked = None;
-                self.avatar.set_content(content);
-                if let Some(form) = self.form {ctx.emit(FormEvent::Refresh(form));}
-            }
-            _ => return prism::events![event],
-        }
-        vec![]
-    }
-
-    pub fn on_picked_changed(&mut self, ctx: &mut Context, result: prism::hardware::PickResult<Image>) {
-        self.picked = None;
-        if let Ok(image) = result {
-            self.avatar.set_content(AvatarContent::image(image));
-            if let Some(form) = self.form {ctx.emit(FormEvent::Refresh(form));}
-        }
-    }
-
-    pub fn on_form_event(&mut self, _ctx: &mut Context, event: FormEvent) -> Vec<Box<dyn DynEvent>> {
-        if let FormEvent::Bind(id) = event {self.form = Some(id);}
-        prism::events![event]
-    }
-}
-
-impl crate::Controller for AvatarInput {
-    fn view(&self) -> &dyn prism::drawable::Drawable {self.avatar.view()}
-    fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {self.avatar.view_mut()}
-    fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
-        if let Some(value) = event.downcast_ref::<AvatarEvent>() {return self.on_avatar_event(ctx, value.clone());}
-        if let Some(value) = event.downcast_ref::<FormEvent>() {return self.on_form_event(ctx, *value);}
-        vec![event]
-    }
-    fn input_state(&self) -> Option<State> {Some(State::Avatar(self.content().clone()))}
-    fn changed(&mut self) -> prism::events::ListenFuture<'_, dyn crate::Controller> {
-        let mut waits: Vec<prism::events::ListenFuture<'_, dyn crate::Controller>> = vec![];
-        let source = &mut self.picked;
-        waits.push(Box::pin(async move {
-            let update = (async {
-                match source {
-                    Some(picked) => picked.next().await,
-                    None => std::future::pending().await,
-                }
-            }).await;
-            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
-                target.downcast_mut::<AvatarInput>().unwrap().on_picked_changed(ctx, update);
-            }) as prism::events::ListenCallback<dyn crate::Controller>
-        }));
-        let view = self.avatar.view_mut();
-        waits.push(Box::pin(async move {
-            let callback = prism::drawable::Drawable::changed(view).await;
-            Box::new(move |target: &mut dyn crate::Controller, ctx: &mut Context| {
-                callback(target.view_mut().as_any_mut(), ctx);
-            }) as prism::events::ListenCallback<dyn crate::Controller>
-        }));
-        Box::pin(prism::events::ChangeHandler::select(waits))
     }
 }

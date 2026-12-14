@@ -4,7 +4,7 @@ use ptsd::layout::Offset;
 use std::{cell::Cell, rc::Rc};
 
 use crate::air::profile::{Profile, PublicProfile};
-use crate::design_system::{Callback, Bumper, Header, TextPurpose, Theme};
+use crate::design_system::{Callback, Bumper, Header, Theme};
 use crate::messages::{ChatRoom, ChatRoomAction};
 use crate::{Display, Item, Page};
 
@@ -40,13 +40,9 @@ impl ChatRoom {
         if let Some(profile) = PublicProfile::find(&ctx.air, contact) {
             let profile = profile.pending();
             items.push(Item::Display(Display::avatar(profile.avatar.clone(), crate::AvatarPurpose::None)));
-            items.push(Item::Display(Display::Text {
-                text: profile.username.clone(), purpose: TextPurpose::Label,
-            }));
+            items.push(Item::Display(Display::label(&profile.username)));
         }
-        items.push(Item::Display(Display::Text {
-            text: format!("AirName: {contact}"), purpose: TextPurpose::Caption,
-        }));
+        items.push(Item::Display(Display::caption(&format!("AirName: {contact}"))));
         Some(Page::Content {
             header: Header::stack("Message request", None),
             items,

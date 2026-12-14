@@ -142,6 +142,29 @@ impl Message {
         else {text.to_string()}
     }
 
+    pub fn excerpt(
+        &self, me: Name, group: bool, username: impl FnMut(Name) -> String, terms: &[&str],
+    ) -> Option<String> {
+        let preview = self.preview_with(me, group, username);
+        let lowercase = preview.to_lowercase();
+        if !terms.iter().all(|term| lowercase.contains(term)) {return None;}
+        let text = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lowercase = text.to_lowercase();
+        let matched = terms.iter().filter_map(|term| lowercase.find(term)).min().unwrap_or(0);
+        // Lowercasing can expand a Unicode character, so translate the match
+        // back to a character offset before cutting the original text.
+        let mut bytes = 0;
+        let characters = text.chars().collect::<Vec<_>>();
+        let start = text.chars().take_while(|character| {
+            bytes += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+            bytes <= matched
+        }).count().saturating_sub(16);
+        let end = (start + 100).min(characters.len());
+        Some(format!("{}{}{}", if start > 0 {"…"} else {""},
+            characters[start..end].iter().collect::<String>(),
+            if end < characters.len() {"…"} else {""}))
+    }
+
     pub fn page(
         &self, invitations: &ContactInvitations, ctx: &mut Context,
         room: Instance<ChatRoom>, pops: usize, features: Vec<ProfileFeature>,

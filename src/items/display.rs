@@ -8,7 +8,7 @@ use std::ops::Range;
 use crate::blocking::Block;
 use crate::design_system::{
     AvatarContent, Context, DisplayContent, Icons, MessageView, Number, Photo,
-    TextPurpose, Theme, Video,
+    Theme, Video,
 };
 use crate::items::{Action, ActionItem, AvatarPurpose, ListItem};
 use crate::messages::ChatRoom;
@@ -19,7 +19,11 @@ use crate::{ContractWatch, Flow, ListWatch, Page, Watch, Watcher};
 #[derive(Debug, Clone)]
 pub enum Display {
     Deferred {count: usize, content: Box<dyn DisplayContent>},
-    Text {text: String, purpose: TextPurpose},
+    Text {text: String},
+    Instructions {text: String},
+    Label {text: String},
+    Confirmation {text: String},
+    Caption {text: String},
     Alert {text: String, action: Option<(String, Action)>},
     Icon {icon: Icons},
     Image {image: String, width: f32},
@@ -52,19 +56,21 @@ impl Display {
     }
 
     pub fn text(text: &str) -> Self {
-        Display::Text {text: text.into(), purpose: TextPurpose::Body}
+        Display::Text {text: text.into()}
     }
 
     pub fn instructions(text: &str) -> Self {
-        Display::Text {text: text.into(), purpose: TextPurpose::Instructions}
+        Display::Instructions {text: text.into()}
     }
 
     pub fn label(text: &str) -> Self {
-        Display::Text {text: text.into(), purpose: TextPurpose::Label}
+        Display::Label {text: text.into()}
     }
 
+    pub fn caption(text: &str) -> Self {Display::Caption {text: text.into()}}
+
     pub fn confirmation_message(text: &str) -> Self {
-        Display::Text {text: text.into(), purpose: TextPurpose::Confirmation}
+        Display::Confirmation {text: text.into()}
     }
 
     pub fn icon(icon: Icons) -> Self {Display::Icon { icon }}
@@ -192,13 +198,13 @@ impl Display {
             Display::Icon { icon } => vec![theme.icon_view(*icon, 128.0)],
             Display::Image { image, width } => vec![theme.image_view(image, *width)],
             Display::Photo(photo) => vec![theme.photo_view(photo)],
-            Display::Video(video) => vec![theme.controller(Box::new(crate::VideoPlayback::new(ctx, theme, video.clone())))],
-            Display::Playback {player, size} => vec![theme.controller(Box::new(
-                crate::VideoPlayback::from_player(theme, player.clone(), *size),
-            ))],
-            Display::Text {text, purpose} if !text.is_empty() => {
-                vec![theme.text_view(text, *purpose)]
-            }
+            Display::Video(video) => vec![theme.video_view(ctx, video.clone())],
+            Display::Playback {player, size} => vec![theme.video_player(player.clone(), *size)],
+            Display::Text {text} if !text.is_empty() => vec![theme.text_view(text)],
+            Display::Instructions {text} if !text.is_empty() => vec![theme.instructions_view(text)],
+            Display::Label {text} if !text.is_empty() => vec![theme.label_view(text)],
+            Display::Confirmation {text} if !text.is_empty() => vec![theme.confirmation_view(text)],
+            Display::Caption {text} if !text.is_empty() => vec![theme.caption_view(text)],
             Display::Cta { label, data, instructions, actions } => vec![theme.data_text(
                 label, data.as_deref(), instructions,
                 Some(actions.clone()),
@@ -228,7 +234,7 @@ impl Display {
             }
             Display::QRCode { data, instructions } => vec![
                 theme.qr_code(data),
-                theme.text_view(instructions, TextPurpose::Instructions),
+                theme.instructions_view(instructions),
             ],
             Display::Avatar { content, purpose } => {
                 vec![theme.avatar_display(content.clone(), match purpose {
@@ -277,7 +283,8 @@ impl Display {
                     },
                 ))]
             }
-            Display::Text { .. } => vec![],
+            Display::Text {..} | Display::Instructions {..} | Display::Label {..}
+                | Display::Confirmation {..} | Display::Caption {..} => vec![],
         }
     }
 }

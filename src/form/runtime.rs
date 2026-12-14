@@ -13,7 +13,7 @@ use std::{
 
 use crate::closure::{FormSubmit, NavFn};
 use crate::design_system::{
-    Callback, Content, Bumper, FormEvent, Header, HeaderIcon, PageView, TextPurpose, Theme,
+    Callback, Content, Bumper, FormEvent, Header, HeaderIcon, PageView, Theme,
 };
 use crate::form::{Form, FormComplete, FormValues};
 use crate::items::{FormItem, Input};
@@ -95,7 +95,7 @@ impl Form {
             if !item.title.trim().is_empty() && matches!(&item.input,
                 Input::Enumerator {..} | Input::Number {..} | Input::Text {show_label: false, ..}
                     | Input::QRCodeScanner {..} | Input::Slider {label: None, ..}) {
-                children.push(theme.text_view(&item.title, TextPurpose::FieldLabel));
+                children.push(theme.field_label_view(&item.title));
             }
             let start = children.len();
             children.extend(item.input.build(

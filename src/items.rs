@@ -8,7 +8,7 @@ use ptsd::selection::SelectorItem;
 use std::ops::Range;
 
 use crate::blocking::Block;
-use crate::design_system::{Color, Icons, ListItemView, Theme};
+use crate::design_system::{Color, Icons, Theme};
 use crate::profile::Profile;
 pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number, Watch};
 
@@ -97,7 +97,7 @@ impl ListItem {
         }
     }
 
-    pub fn build(&self, theme: &Theme) -> ListItemView {theme.list_item(self)}
+    pub fn build(&self, theme: &Theme) -> Box<dyn Drawable> {theme.list_item(self)}
 
     pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<ListItem>) -> ContentChildren {
         ContentChildren::deferred(ctx, Offset::Start, items.into_iter().map(|item| {

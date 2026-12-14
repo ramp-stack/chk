@@ -7,7 +7,7 @@ pub use ptsd::{Validate, Validator, Watched, layout::Offset, utils::{Timestamp, 
 use std::{fmt, rc::Rc};
 
 pub mod design_system;
-pub use design_system::{DesignSystem, Theme, Color, HeaderIcon, Icons, Bumper, image};
+pub use design_system::{DesignSystem, Theme, Color, HeaderIcon, Icons, Bumper, PhotoCaptured, image};
 
 pub mod invitations;
 pub use invitations::{Invitations, InvitationLinks, ContactInvitations, ContractDelivery};
@@ -42,8 +42,7 @@ pub use terms_of_service::TermsOfService;
 
 pub mod design;
 pub use design::{
-    Controller, InputControl, Control, PageSurface, PageView, AvatarSurface, AvatarView, CameraSurface,
-    CameraView, PlaybackSurface, VideoView, ComposerDraft,
+    Controller, InputControl, Control, PageSurface, PageView, ComposerDraft,
 };
 
 pub trait App: Sized + 'static {

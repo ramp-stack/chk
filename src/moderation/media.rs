@@ -11,8 +11,6 @@ use crate::design_system::{Context, MediaProgress, MessageView, Theme};
 use crate::messages::{MessageContent, VideoClip};
 use crate::{Action, App, Display, Flow, Icons, ListWatch, Watcher};
 
-type ReceivedMediaFactory = Rc<dyn Fn(&Context) -> MediaChecks>;
-
 impl Watcher for MediaChecks {
     type Output = ();
     async fn next(&mut self) -> Option<()> {MediaChecks::next(self).await; Some(())}
@@ -33,7 +31,7 @@ pub struct ReceivedMedia {
 impl ReceivedMedia {
     pub fn configure<A: App>(ctx: &mut Context) {
         let media = OnceCell::new();
-        ctx.set_resource::<ReceivedMediaFactory>(Rc::new(move |ctx| {
+        ctx.set_resource::<Rc<dyn Fn(&Context) -> MediaChecks>>(Rc::new(move |ctx| {
             media.get_or_init(|| MediaChecks::new(A::media_filter(ctx))).subscribe()
         }));
     }
@@ -85,7 +83,7 @@ impl ReceivedMedia {
     }
 
     pub fn get(ctx: &Context) -> MediaChecks {
-        match ctx.resource::<ReceivedMediaFactory>() {
+        match ctx.resource::<Rc<dyn Fn(&Context) -> MediaChecks>>() {
             Some(initialize) => initialize(ctx),
             None => ctx.resource_or_default::<MediaChecks>().subscribe(),
         }

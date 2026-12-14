@@ -599,7 +599,7 @@ ignored. Selected chips show titles by default; opt into subtitles when they hel
 distinguish records. Applications must still validate returned keys against their
 current data and permissions before performing an action.
 
-Pass `FormAction`s in the selector constructor. When a nested flow creates a
+Pass `ActionItem`s in the selector constructor. When a nested flow creates a
 record, return `FormComplete::Reset(Action::select(selector_id, item, key))` to add
 and select its row in the original selector. Repeating this action updates the row and
 keeps it selected. Create a fresh selection input for each independent input.

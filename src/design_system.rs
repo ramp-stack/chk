@@ -7,7 +7,7 @@ pub use ptsd::number::{Number, Watch};
 pub use ptsd::media::{
     Photo, Video, VideoClip, Sticker, StickerPack, Gif, MessageContent, SystemMessage,
     SendEvent, AttachmentEvent, MediaProgress, MediaProgressWeak,
-    ScrubPhase, PlaybackAction, PlaybackBadge,
+    PhotoCaptured,
 };
 pub use ptsd::content::{Content, ContentChildren, FormEvent};
 pub use ptsd::input::{TextInputEvent, MessageBarEvent};
@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use std::{any::Any, fmt::Debug, ops::Range, rc::Rc};
 
-pub use crate::design::{PageView, AvatarView, CameraView, VideoView};
+pub use crate::design::PageView;
 use crate::design::{Control, Controller, PageSurface};
 use crate::moderation::media::MediaState;
 
@@ -28,12 +28,6 @@ pub type PageCallbacks = (
     Option<Box<dyn PageEvent>>, Option<Box<dyn ptsd::utils::Callback>>,
     Option<ListenCallback<PageView>>,
 );
-
-pub type ListItemView = Box<dyn Drawable>;
-pub type MessageGroups = Box<dyn Drawable>;
-
-#[derive(Clone, Copy, Debug)]
-pub enum TextPurpose {Body, Instructions, Label, FieldLabel, Confirmation, Caption, Error}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileView {
@@ -73,7 +67,6 @@ callback!(DisplayContent, Fn(&mut Context, &Theme, Range<usize>) -> Vec<crate::D
 callback!(PageLifecycle, Fn(&mut Context, &Theme, Option<crate::NavFn>, usize) -> PageCallbacks);
 callback!(PageEvent, FnMut(&mut Context, &mut PageView, &dyn prism::events::DynEvent) -> bool);
 callback!(QrCodeFound, FnMut(&mut Context, String));
-callback!(PlaybackCallback, FnMut(&mut Context, PlaybackAction));
 callback!(SendFn, FnMut(&mut Context, &mut String));
 
 pub trait ValidFn: for<'a> Validate<&'a mut String, bool> {}
@@ -145,7 +138,6 @@ constructors! {
     fn controller(controller: Box<dyn Controller>) -> Box<dyn Drawable>;
     fn page_controller(controller: Box<dyn Controller>) -> Box<dyn ptsd::navigation::AppPage>;
     fn flow_controller(controller: Box<dyn Controller>) -> Box<dyn ptsd::navigation::FlowContainer>;
-    fn input_controller(controller: Box<dyn Controller>) -> Control;
     fn interface(ctx: &mut Context, roots: Vec<crate::RootInfo>, keyboard: Option<Box<dyn Drawable>>) -> Box<dyn Drawable>;
     fn slider_input(start: f32, label: Option<&str>, description: Option<&str>) -> Control;
     fn text_input(id: Uuid, preset: Option<&str>, label: Option<&str>, placeholder: &str) -> Control;
@@ -159,7 +151,12 @@ constructors! {
         chip_subtitles: bool, sort_by_title: bool,
     ) -> Control;
     fn scanner_input(preset: Option<String>, on_find: Box<dyn QrCodeFound>) -> Control;
-    fn text_view(text: &str, purpose: TextPurpose) -> Box<dyn Drawable>;
+    fn text_view(text: &str) -> Box<dyn Drawable>;
+    fn instructions_view(text: &str) -> Box<dyn Drawable>;
+    fn label_view(text: &str) -> Box<dyn Drawable>;
+    fn field_label_view(text: &str) -> Box<dyn Drawable>;
+    fn confirmation_view(text: &str) -> Box<dyn Drawable>;
+    fn caption_view(text: &str) -> Box<dyn Drawable>;
     fn alert_view(text: &str, action: Option<(String, Box<dyn Callback>)>) -> Box<dyn Drawable>;
     fn icon_view(icon: Icons, size: f32) -> Box<dyn Drawable>;
     fn image_view(name: &str, width: f32) -> Box<dyn Drawable>;
@@ -176,22 +173,13 @@ constructors! {
     fn avatar_display(content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>) -> Box<dyn Drawable>;
     fn quick_actions(offset: Offset, actions: Vec<crate::ActionItem>) -> Box<dyn Drawable>;
     fn icon_actions(actions: Vec<(Icons, Box<dyn Callback>)>) -> Box<dyn Drawable>;
-    fn list_item(item: &crate::ListItem) -> ListItemView;
-    fn avatar_input(content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Box<dyn Callback>>) -> AvatarView;
+    fn list_item(item: &crate::ListItem) -> Box<dyn Drawable>;
+    fn avatar_input(id: Uuid, content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Box<dyn Callback>>) -> Control;
     fn photo_view(photo: &Photo) -> Box<dyn Drawable>;
-    #[allow(clippy::too_many_arguments, reason = "Initial playback configuration uses direct arguments.")]
-    fn video_poster(
-        photo: &Photo, badge: PlaybackBadge, playing: bool, position: u64,
-        duration: u64, progress: f32, action: Box<dyn PlaybackCallback>,
-    ) -> VideoView;
-    #[allow(clippy::too_many_arguments, reason = "Initial playback configuration uses direct arguments.")]
-    fn video_player(
-        player: prism::hardware::Player, size: (u32, u32), badge: PlaybackBadge,
-        playing: bool, position: u64, duration: u64, progress: f32,
-        action: Box<dyn PlaybackCallback>,
-    ) -> VideoView;
-    fn camera_view(disabled: bool, capture: Box<dyn Callback>) -> CameraView;
-    fn message_group(ctx: &mut Context, messages: Vec<MessageView>, group: bool, room: bool) -> MessageGroups;
+    fn video_view(ctx: &mut Context, video: Video) -> Box<dyn Drawable>;
+    fn video_player(player: prism::hardware::Player, size: (u32, u32)) -> Box<dyn Drawable>;
+    fn camera_view(on_capture: Box<dyn PhotoCaptured>) -> Box<dyn Drawable>;
+    fn message_group(ctx: &mut Context, messages: Vec<MessageView>, group: bool, room: bool) -> Box<dyn Drawable>;
     fn typing_panel(names: Watch<Vec<Option<String>>>) -> Box<dyn Drawable>;
 }
 

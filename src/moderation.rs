@@ -13,8 +13,6 @@ use crate::{
 
 pub mod media;
 
-type ModerationFactory = Rc<dyn Fn(&Context) -> Option<Moderation>>;
-
 #[derive(Clone, Debug)]
 pub struct Moderation {
     air: Air,
@@ -24,7 +22,7 @@ pub struct Moderation {
 impl Moderation {
     pub fn configure<A: App>(ctx: &mut Context) {
         let moderation = OnceCell::new();
-        ctx.set_resource::<ModerationFactory>(Rc::new(move |ctx| {
+        ctx.set_resource::<Rc<dyn Fn(&Context) -> Option<Moderation>>>(Rc::new(move |ctx| {
             moderation.get_or_init(|| A::moderation()
                 .filter(|config| config.authority.is_some())
                 .map(|config| Moderation::new(ctx, config))).clone()
@@ -32,7 +30,7 @@ impl Moderation {
     }
 
     pub fn get(ctx: &Context) -> Option<Moderation> {
-        ctx.resource::<ModerationFactory>().and_then(|initialize| initialize(ctx))
+        ctx.resource::<Rc<dyn Fn(&Context) -> Option<Moderation>>>().and_then(|initialize| initialize(ctx))
     }
 
     pub fn new(ctx: &Context, config: ModerationConfig) -> Self {

@@ -8,10 +8,10 @@ use uuid::Uuid;
 use std::{future::Future, pin::Pin};
 
 use crate::design_system::{
-    AvatarContent, AvatarIconStyle, Callback, Context, Icons, QrCodeFound, TextPurpose,
+    AvatarContent, AvatarIconStyle, Callback, Context, Icons, QrCodeFound,
     Theme,
 };
-use crate::items::{Action, ActionItem, AvatarInput};
+use crate::items::{Action, ActionItem};
 use crate::closure::ValidityFn;
 use crate::Control;
 
@@ -59,7 +59,7 @@ pub enum Input {
         items: Vec<(SelectorItem, String)>,
         selected: Vec<String>,
         limit: usize,
-        actions: Vec<FormAction>,
+        actions: Vec<ActionItem>,
         chip_subtitles: bool,
         sort_by_title: bool,
     },
@@ -157,7 +157,7 @@ impl Input {
     #[allow(clippy::too_many_arguments, reason = "Initial control configuration uses direct arguments.")]
     pub fn selection<I: Into<SelectorItem>>(
         id: Uuid, label: &str, items: Vec<(I, String)>, selected: Vec<String>, limit: usize,
-        actions: Vec<FormAction>, chip_subtitles: bool, sort_by_title: bool,
+        actions: Vec<ActionItem>, chip_subtitles: bool, sort_by_title: bool,
     ) -> Self {
         Input::Selection {
             id, label: label.into(), items: items.into_iter().map(|(item, key)| (item.into(), key)).collect(),
@@ -204,29 +204,23 @@ impl Input {
             Input::Number {kind, instructions, preset} => vec![control(
                 theme.number_input(*kind, instructions, preset.as_deref(), focused),
             )],
-            Input::Avatar {id, content, flair, action} => vec![control(theme.input_controller(Box::new(
-                AvatarInput::new(theme, *id, content.clone(), *flair, action.clone()),
-            )))],
+            Input::Avatar {id, content, flair, action} => vec![control(theme.avatar_input(
+                *id, content.clone(), *flair, action.clone().map(|action| action.get()),
+            ))],
             Input::Selection {id, label, items, selected, limit, actions, chip_subtitles, sort_by_title} => {
                 vec![control(theme.selection_input(
                     *id, label, items.clone(), selected.clone(), *limit,
-                    actions.iter().map(|action| action.get(*id)).collect(), *chip_subtitles, *sort_by_title,
+                    actions.clone(), *chip_subtitles, *sort_by_title,
                 ))]
             }
-            Input::Camera {on_capture} => vec![theme.controller(Box::new(
-                crate::CameraCapture::new(theme, on_capture.clone()),
-            ))],
+            Input::Camera {on_capture} => vec![theme.camera_view(on_capture.clone())],
             Input::QRCodeScanner { preset, instructions, alt, on_find } => {
                 let mut children: Vec<Box<dyn Drawable>> = vec![
                     control(theme.scanner_input(preset.clone(), on_find.clone())),
-                    theme.text_view(
-                        instructions, TextPurpose::Instructions,
-                    ),
+                    theme.instructions_view(instructions),
                 ];
                 if let Some((label, icon, action)) = alt {
-                    children.push(theme.text_view(
-                        "or", TextPurpose::Instructions,
-                    ));
+                    children.push(theme.instructions_view("or"));
                     children.push(theme.quick_actions(
                         Offset::Center,
                         vec![ActionItem::new(action.clone(), label, *icon)],
@@ -284,30 +278,6 @@ impl FormValidState {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum FormAction {
-    Paste,
-    ScanQRCode(String),
-    Custom(ActionItem),
-}
-
-impl FormAction {
-    pub fn scan_qr_code(instructions: &str) -> Self {
-        FormAction::ScanQRCode(instructions.to_string())
-    }
-
-    pub fn get(&self, id: Uuid) -> ActionItem {
-        match self {
-            FormAction::Paste => ActionItem::new_with_active(
-                Action::Paste { id }, "Paste clipboard", "Pasted", Icons::Paste,
-            ),
-            FormAction::ScanQRCode(instructions) => {
-                ActionItem::new(Action::scan_qr(instructions, id), "Scan QR code", Icons::QrCode)
-            }
-            FormAction::Custom(action) => action.clone(),
-        }
-    }
-}
 #[derive(Debug, Clone)]
 pub struct FormItem {
     pub title: String,

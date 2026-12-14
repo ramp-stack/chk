@@ -1,6 +1,5 @@
 use prism::{Context, drawable::{Drawable, LayoutTree}};
 use prism::events::{DynEvent, ListenFuture, ListenCallback, WindowEvent};
-use prism::hardware::{Image, Player};
 use ptsd::content::Content;
 pub use ptsd::input::ComposerDraft;
 use uuid::Uuid;
@@ -10,7 +9,7 @@ use std::ops::{Deref, DerefMut};
 use crate::{State, FormValidState, FormValues};
 use crate::form::FormQuery;
 use crate::design_system::{
-    Theme, PlaybackBadge, AvatarContent, Bumper, Header, PageEvent,
+    Theme, Bumper, Header, PageEvent,
 };
 
 pub trait InputControl: Drawable {
@@ -33,31 +32,6 @@ pub trait PageSurface: Drawable + dyn_clone::DynClone {
 }
 dyn_clone::clone_trait_object!(PageSurface);
 
-pub trait AvatarSurface: Drawable + dyn_clone::DynClone {
-    fn content(&self) -> &AvatarContent;
-    fn set_content(&mut self, content: AvatarContent);
-}
-dyn_clone::clone_trait_object!(AvatarSurface);
-
-pub trait CameraSurface: Drawable + dyn_clone::DynClone {
-    fn reset(&mut self, theme: &Theme);
-    fn error(&mut self, theme: &Theme, message: &str, disabled: bool);
-    fn disable(&mut self, disabled: bool);
-    fn preview(&mut self, image: Image);
-    fn zoom(&self) -> f32;
-}
-dyn_clone::clone_trait_object!(CameraSurface);
-
-pub trait PlaybackSurface: Drawable + dyn_clone::DynClone {
-    fn set_player(&mut self, player: Player, size: (u32, u32));
-    fn progress(&mut self, value: f32);
-    fn badge(&mut self, theme: &Theme, badge: PlaybackBadge);
-    fn playing(&mut self, theme: &Theme, playing: bool);
-    fn position(&mut self, theme: &Theme, seconds: u64);
-    fn duration(&mut self, theme: &Theme, seconds: u64);
-}
-dyn_clone::clone_trait_object!(PlaybackSurface);
-
 pub trait Controller: std::any::Any + std::fmt::Debug + dyn_clone::DynClone {
     fn view(&self) -> &dyn Drawable;
     fn view_mut(&mut self) -> &mut dyn Drawable;
@@ -79,7 +53,6 @@ pub trait Controller: std::any::Any + std::fmt::Debug + dyn_clone::DynClone {
     fn expands(&self) -> bool {false}
     fn before_navigation(&mut self, _ctx: &mut Context, _event: &ptsd::navigation::NavigationEvent) -> bool {true}
     fn navigation(&mut self) -> Option<&mut ptsd::navigation::Flow> {None}
-    fn input_state(&self) -> Option<State> {None}
 }
 dyn_clone::clone_trait_object!(Controller);
 
@@ -235,47 +208,4 @@ impl Controller for PageView {
     fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
         !self.handle_event(ctx, event)
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct AvatarView(Box<dyn AvatarSurface>);
-impl AvatarView {
-    pub fn new(widget: impl AvatarSurface + 'static) -> Self {AvatarView(Box::new(widget))}
-    pub fn content(&self) -> &AvatarContent {self.0.content()}
-    pub fn set_content(&mut self, content: AvatarContent) {self.0.set_content(content);}
-
-    pub fn view(&self) -> &dyn Drawable {self.0.as_ref()}
-    pub fn view_mut(&mut self) -> &mut dyn Drawable {self.0.as_mut()}
-}
-
-#[derive(Clone, Debug)]
-pub struct CameraView(Box<dyn CameraSurface>);
-impl CameraView {
-    pub fn new(widget: impl CameraSurface + 'static) -> Self {CameraView(Box::new(widget))}
-    pub fn reset(&mut self, theme: &Theme) {self.0.reset(theme);}
-    pub fn error(&mut self, theme: &Theme, message: &str, disabled: bool) {
-        self.0.error(theme, message, disabled);
-    }
-    pub fn disable(&mut self, disabled: bool) {self.0.disable(disabled);}
-    pub fn preview(&mut self, image: Image) {self.0.preview(image);}
-    pub fn zoom(&self) -> f32 {self.0.zoom()}
-
-    pub fn view(&self) -> &dyn Drawable {self.0.as_ref()}
-    pub fn view_mut(&mut self) -> &mut dyn Drawable {self.0.as_mut()}
-}
-
-#[derive(Clone, Debug)]
-pub struct VideoView(Box<dyn PlaybackSurface>);
-impl VideoView {
-    pub fn new(widget: impl PlaybackSurface + 'static) -> Self {VideoView(Box::new(widget))}
-    pub fn set_player(&mut self, player: Player, size: (u32, u32)) {self.0.set_player(player, size);}
-    pub fn progress(&mut self, value: f32) {self.0.progress(value);}
-    pub fn badge(&mut self, theme: &Theme, badge: PlaybackBadge) {self.0.badge(theme, badge);}
-    pub fn playing(&mut self, theme: &Theme, playing: bool) {self.0.playing(theme, playing);}
-    pub fn position(&mut self, theme: &Theme, seconds: u64) {self.0.position(theme, seconds);}
-    pub fn duration(&mut self, theme: &Theme, seconds: u64) {self.0.duration(theme, seconds);}
-}
-impl VideoView {
-    pub fn view(&self) -> &dyn Drawable {self.0.as_ref()}
-    pub fn view_mut(&mut self) -> &mut dyn Drawable {self.0.as_mut()}
 }

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use crate::closure::FormSubmit;
 use crate::design_system::{Content, Icons, Theme};
 use crate::items::{Action, ActionItem, Display, Input, InputValidation, ListItem};
-pub use crate::items::{FormAction, FormItem, FormValidState, NumberVariant, State};
+pub use crate::items::{FormItem, FormValidState, NumberVariant, State};
 use crate::messages::ChatRoom;
 use crate::profile::Profile;
 use crate::{ContactInvitations, Flow, Page, ProfileFeature};
@@ -110,11 +110,11 @@ impl Form {
         Form::Flow {
             inputs: vec![FormItem::new("New message", Input::selection(
                 selector_id, "contacts", items, vec![], usize::MAX,
-                vec![FormAction::Custom(ActionItem::new(
+                vec![ActionItem::new(
                     Action::flow(Flow::from_form(Form::Flow {
                         inputs: vec![contact], pages: vec![], on_submit: Some(on_submit),
                     })), "New contact", Icons::Add,
-                ))], false, true), InputValidation::required())],
+                )], false, true), InputValidation::required())],
             pages: vec![],
             on_submit: Some(ChatRoom::submit_message(invitations.clone(), features)),
         }
@@ -155,11 +155,11 @@ impl Form {
             inputs: vec![FormItem::new("Add members", Input::selection(
                 selector_id, "contacts",
                 items.into_iter().map(|(item, name)| (item, name.to_string())).collect(),
-                vec![], usize::MAX, vec![FormAction::Custom(ActionItem::new(
+                vec![], usize::MAX, vec![ActionItem::new(
                     Action::flow(Flow::from_form(Form::Flow {
                         inputs: vec![contact], pages: vec![], on_submit: Some(on_submit),
                     })), "New contact", Icons::Add,
-                ))], false, true), InputValidation::required())],
+                )], false, true), InputValidation::required())],
             pages: vec![], on_submit: Some(ChatRoom::submit_members(room)),
         }
     }

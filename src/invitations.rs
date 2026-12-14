@@ -127,8 +127,13 @@ impl ContactInvitations {
         crate::FormItem {
             title: "New contact".into(),
             input: crate::Input::text(input_id, "AirName", None, false, None, Some(vec![
-                crate::FormAction::Paste, crate::FormAction::ScanQRCode("Scan an AirName QR code".into()),
-            ].into_iter().map(|action| action.get(input_id)).collect())),
+                crate::ActionItem::new_with_active(
+                    crate::Action::Paste {id: input_id}, "Paste clipboard", "Pasted", crate::Icons::Paste,
+                ),
+                crate::ActionItem::new(
+                    crate::Action::scan_qr("Scan an AirName QR code", input_id), "Scan QR code", crate::Icons::QrCode,
+                ),
+            ])),
             validation: Box::new(crate::InputValidation::new(move |ctx: &mut Context, value: String| {
                 if value.trim().is_empty() {return crate::FormValidState::Invalid;}
                 match invitations.validate_contact(ctx, &value, &excluded, allow_self) {

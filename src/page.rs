@@ -12,7 +12,7 @@ use crate::blocking::Block;
 use crate::closure::{FormSubmit, NavFn, ReviewItemGetter, SuccessGetter};
 use crate::design_system::{
     Bumper, Content, Header, HeaderIcon, Icons, PageCallbacks, PageLifecycle, PageView,
-    QrCodeFound, TextInputEvent, Theme,
+    PhotoCaptured, QrCodeFound, TextInputEvent, Theme,
 };
 use crate::messages::{ChatRoom, Photo, Video};
 use crate::form::{Form, FormItem, FormValues, SubmitRequest};
@@ -29,10 +29,6 @@ mod messages;
 pub use messages::ApprovedSend;
 mod watch;
 pub use watch::*;
-mod media;
-pub use media::*;
-mod video;
-pub use video::*;
 
 pub trait PageBuilder: Debug + dyn_clone::DynClone {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>>;

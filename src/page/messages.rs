@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::HashMap, rc::{Rc, Weak}};
 use crate::air::profile::{Profile, PublicProfile};
 use crate::blocking::Block;
 use crate::design_system::{
-    AvatarContent, Bumper, Header, MessageBarEvent, PageCallbacks, PageView,
+    Bumper, Header, MessageBarEvent, PageCallbacks, PageView,
     Photo, SendEvent, TextInputEvent, Theme,
 };
 use crate::items::{Action, Display, Item, ListItem};
@@ -26,11 +26,52 @@ impl ChatRoom {
         ), move |ctx, _, (rooms, profiles, reads, _), query| {
             let query = query.to_lowercase();
             let terms = query.split_whitespace().collect::<Vec<_>>();
-            let messages = if terms.is_empty() {Vec::new()} else {
-                SearchMessage::history(ctx, &rooms, &profiles).into_iter()
-                    .filter(|entry| terms.iter().all(|term| entry.text.contains(term)))
-                    .map(|entry| entry.item(&invitations, &terms, features.clone())).collect()
-            };
+            let mut messages = Vec::new();
+            if !terms.is_empty() {
+                let me = ctx.air.me();
+                let names = profiles.iter().filter_map(|instance| {
+                    let profile = instance.pending().visible(ctx);
+                    Some((profile.name?, profile.username.clone()))
+                }).collect::<HashMap<_, _>>();
+                for instance in &rooms {
+                    let room = RoomView::new(ctx, instance);
+                    if !room.visible(me) || room.acceptance(me) != Some(true) {continue;}
+                    let title = room.name(ctx);
+                    let avatar = if let Some(group) = &room.group {group.photo.clone()} else {
+                        Profile::from_name(ctx, room.direct_contact(me).unwrap_or(me)).pending().visible(ctx).avatar
+                    };
+                    for message in room.messages(me) {
+                        let Some(excerpt) = message.excerpt(me, room.group.is_some(), |name| {
+                            names.get(&name).cloned().unwrap_or_else(|| name.to_string())
+                        }, &terms) else {continue;};
+                        let timestamp = ptsd::utils::Timestamp::from_u64(message.timestamp);
+                        let target = instance.clone();
+                        let id = message.id;
+                        let invitations = invitations.clone();
+                        let features = features.clone();
+                        messages.push(((std::cmp::Reverse(message.timestamp), instance.id(), id), ListItem {
+                            avatar: Some(avatar.clone()), title: title.clone(),
+                            subtitle: format!("{} · {}\n{}", timestamp.date(), timestamp.time(), excerpt),
+                            secondary: None, badge: false, flair: None,
+                            action: Some(Action::custom(move |ctx: &mut Context, theme: &Theme| {
+                                // A result can become stale between its last refresh and the tap.
+                                let visible = {
+                                    let data = RoomView::new(ctx, &target);
+                                    let me = ctx.air.me();
+                                    if !data.visible(me) || data.acceptance(me) != Some(true) {return;}
+                                    data.messages(me).any(|message| message.id == id)
+                                };
+                                if visible {
+                                    Flow::new(vec![Page::messaging(
+                                        ctx, &invitations, target.clone(), Some(id), features.clone(),
+                                    )]).show(ctx, theme);
+                                }
+                            })),
+                        }));
+                    }
+                }
+                messages.sort_by_key(|(key, _)| *key);
+            }
             let items = ChatRoom::list_items(&invitations, ctx, rooms, profiles, reads, features.clone(), &query);
             if terms.is_empty() {return vec![Display::list(None, items, Some("No messages yet."))];}
             if items.is_empty() && messages.is_empty() {
@@ -38,7 +79,9 @@ impl ChatRoom {
             }
             let mut sections = Vec::new();
             if !items.is_empty() {sections.push(Display::list(Some("Conversations"), items, None));}
-            if !messages.is_empty() {sections.push(Display::list(Some("Messages"), messages, None));}
+            if !messages.is_empty() {
+                sections.push(Display::list(Some("Messages"), messages.into_iter().map(|(_, item)| item).collect(), None));
+            }
             sections
         })
     }
@@ -403,93 +446,4 @@ impl ApprovedSend {
 
 impl Drop for ApprovedSend {
     fn drop(&mut self) {self.stop_typing();}
-}
-
-#[derive(Debug, Clone)]
-struct SearchMessage {
-    room: Rc<Instance<ChatRoom>>,
-    id: Id,
-    timestamp: u64,
-    avatar: AvatarContent,
-    title: String,
-    preview: String,
-    text: String,
-}
-
-impl SearchMessage {
-    pub fn history(ctx: &mut Context, rooms: &[Instance<ChatRoom>], profiles: &[Instance<Profile>]) -> Vec<Self> {
-        let me = ctx.air.me();
-        let profiles = profiles.iter().filter_map(|instance| {
-            let profile = instance.pending().visible(ctx);
-            Some((profile.name?, profile.username.clone()))
-        }).collect::<HashMap<_, _>>();
-        let mut entries = Vec::new();
-        for instance in rooms {
-            let room = RoomView::new(ctx, instance);
-            if !room.visible(me) || room.acceptance(me) != Some(true) {
-                continue;
-            }
-            let title = room.name(ctx);
-            let avatar = if let Some(group) = &room.group {group.photo.clone()} else {
-                Profile::from_name(ctx, room.direct_contact(me).unwrap_or(me)).pending().visible(ctx).avatar
-            };
-            let instance = Rc::new(instance.clone());
-            for message in room.messages(me) {
-                let preview = message.preview_with(me, room.group.is_some(), |name| {
-                    profiles.get(&name).cloned().unwrap_or_else(|| name.to_string())
-                });
-                entries.push(SearchMessage {
-                    room: instance.clone(), id: message.id, timestamp: message.timestamp,
-                    avatar: avatar.clone(), title: title.clone(),
-                    text: preview.to_lowercase(), preview,
-                });
-            }
-        }
-        entries.sort_by_cached_key(|entry| {
-            (std::cmp::Reverse(entry.timestamp), entry.room.id(), entry.id)
-        });
-        entries
-    }
-
-    pub fn excerpt(&self, terms: &[&str]) -> String {
-        let text = self.preview.split_whitespace().collect::<Vec<_>>().join(" ");
-        let lowercase = text.to_lowercase();
-        let matched = terms.iter().filter_map(|term| lowercase.find(term)).min().unwrap_or(0);
-        // Lowercasing can expand a Unicode character, so translate the match
-        // back to a character offset before cutting the original text.
-        let mut bytes = 0;
-        let characters = text.chars().collect::<Vec<_>>();
-        let start = text.chars().take_while(|character| {
-            bytes += character.to_lowercase().map(char::len_utf8).sum::<usize>();
-            bytes <= matched
-        }).count().saturating_sub(16);
-        let end = (start + 100).min(characters.len());
-        format!("{}{}{}", if start > 0 {"…"} else {""},
-            characters[start..end].iter().collect::<String>(),
-            if end < characters.len() {"…"} else {""})
-    }
-
-    pub fn item(&self, invitations: &ContactInvitations, terms: &[&str], features: Vec<ProfileFeature>) -> ListItem {
-        let timestamp = ptsd::utils::Timestamp::from_u64(self.timestamp);
-        let room = self.room.clone();
-        let id = self.id;
-        let invitations = invitations.clone();
-        let action = Action::custom(move |ctx: &mut Context, theme: &Theme| {
-            // A result can become stale between its last refresh and the tap.
-            let visible = {
-                let data = RoomView::new(ctx, room.as_ref());
-                let me = ctx.air.me();
-                if !data.visible(me)
-                    || data.acceptance(ctx.air.me()) != Some(true) {return;}
-                data.messages(me).any(|message| message.id == id)
-            };
-            if visible {
-                Flow::new(vec![Page::messaging(
-                    ctx, &invitations, room.as_ref().clone(), Some(id), features.clone(),
-                )]).show(ctx, theme);
-            }
-        });
-        ListItem::avatar(self.avatar.clone(), &self.title, &format!("{} · {}\n{}",
-            timestamp.date(), timestamp.time(), self.excerpt(terms)), None, Some(action), false, None)
-    }
 }
