@@ -1,138 +1,21 @@
-use ptsd::task::{LocalTask, Task};
 use prism::Context;
 use prism::air::{Instance, Name};
-use prism::drawable::text::Align;
-use prism::events::{ChildEvent, DynEvent, Event};
-use ptsd::layout::Offset;
+use prism::events::{ChildEvent, Event};
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
 use std::collections::HashSet;
-use std::fmt::{self, Debug};
-use std::future::Future;
-use std::pin::Pin;
 
-use crate::closure::{FormSubmit, NavFn, ReviewItemGetter, SuccessGetter};
-use crate::design_system::{
-    Content, Footer, Header, Icons, PageCallbacks, PageView, Selector,
-    TextSize, TextStyle, Theme,
-};
-use crate::items::{Action, ActionItem, DeferredAction, Display, ListItem};
+use crate::closure::FormSubmit;
+use crate::design_system::{Content, Icons, Theme};
+use crate::items::{Action, ActionItem, Display, Input, InputValidation, ListItem};
 pub use crate::items::{FormAction, FormItem, FormValidState, NumberVariant, State};
 use crate::messages::ChatRoom;
-use crate::profiles::Profile;
-use crate::{Bumper, ContactInvitations, Flow, Page, PageType, ProfileFeature};
+use crate::profile::Profile;
+use crate::{ContactInvitations, Flow, Page, ProfileFeature};
 
 mod runtime;
-pub use runtime::{FormQuery, Submission, SubmitFinished, SubmitRequest};
-
-#[derive(Debug, Clone)]
-pub struct Success {
-    pub title: String,
-    pub getter: Box<dyn SuccessGetter>,
-}
-
-impl Success {
-    pub fn new(title: &str, getter: impl SuccessGetter + 'static) -> Self {
-        Success { title: title.to_string(), getter: Box::new(getter) }
-    }
-
-    pub fn page(title: &str, getter: Box<dyn SuccessGetter>, on_submit: Option<Box<dyn FormSubmit>>) -> PageType {
-        let lifecycle = Box::new(move |
-            _: &mut Context, theme: &Theme, _: Option<NavFn>, _: usize,
-        | -> PageCallbacks {
-            let event_theme = theme.clone();
-            let mut getter = getter.clone();
-            let mut on_submit = on_submit.clone();
-            let mut values = None;
-            let mut submission = Submission::default();
-            let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
-                let Some(new) = event.downcast_ref::<FormValues>() else {
-                    return submission.handle(ctx, page, event, &event_theme, None);
-                };
-                if values.as_ref() == Some(new) {return true;}
-                values = Some(new.clone());
-                if let Some(mut submit) = on_submit.take() {
-                    let result = submit(ctx, new);
-                    submission.start(page, result, ctx, &event_theme, None);
-                }
-                let (icon, description) = getter(new.clone());
-                let children = crate::Item::collection(ctx, &event_theme,
-                    vec![Display::icon(icon), Display::Text {
-                        text: description, size: TextSize::H4,
-                        style: TextStyle::Heading, align: Align::Center,
-                    }].into_iter().map(crate::Item::Display).collect(), Offset::Center);
-                page.content_mut().replace(ctx, children, false);
-                true
-            });
-            (Some(on_event), None, None)
-        });
-        PageType::Content {
-            header: Header::stack(title, None), items: vec![], bumper: Bumper::Done,
-            offset: Offset::Center, lifecycle: Some(lifecycle),
-            identity: None, reveal_child: None, edge_to_edge: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Review {
-    pub title: String,
-    pub primary_label: Option<String>,
-    pub getter: Box<dyn ReviewItemGetter>,
-}
-
-impl Review {
-    pub fn new(title: &str, getter: impl ReviewItemGetter + 'static) -> Self {
-        Review {title: title.into(), primary_label: None, getter: Box::new(getter)}
-    }
-
-    pub fn with_label(title: &str, primary_label: &str, getter: impl ReviewItemGetter + 'static) -> Self {
-        Review {title: title.into(), primary_label: Some(primary_label.into()), getter: Box::new(getter)}
-    }
-
-    pub fn page(title: &str, primary_label: Option<&str>, getter: Box<dyn ReviewItemGetter>, on_submit: Box<dyn FormSubmit>) -> PageType {
-        let request_id = Uuid::new_v4();
-        let lifecycle = Box::new(move |
-            _: &mut Context, theme: &Theme, next: Option<NavFn>, _: usize,
-        | -> PageCallbacks {
-            let event_theme = theme.clone();
-            let mut getter = getter.clone();
-            let mut on_submit = on_submit.clone();
-            let mut values = None;
-            let mut submission = Submission::default();
-            let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
-                if let Some(new) = event.downcast_ref::<FormValues>() {
-                    if values.as_ref() == Some(new) {return true;}
-                    values = Some(new.clone());
-                    let children = crate::Item::collection(ctx, &event_theme,
-                        getter(new).into_iter().map(crate::Item::Display).collect(), Offset::Start);
-                    page.content_mut().replace(ctx, children, false);
-                    if submission.pending() {page.disable_actions(true);}
-                    return true;
-                }
-                if let Some(SubmitRequest(target)) = event.downcast_ref::<SubmitRequest>() {
-                    if *target != request_id {return false;}
-                    if submission.pending() {return true;}
-                    let Some(values) = values.as_ref() else {return true;};
-                    let result = on_submit(ctx, values);
-                    submission.start(page, result, ctx, &event_theme, next.clone());
-                    return true;
-                }
-                submission.handle(ctx, page, event, &event_theme, next.clone())
-            });
-            (Some(on_event), None, None)
-        });
-        PageType::Content {
-            header: Header::stack(title, None), items: vec![], bumper: Bumper::Footer(Footer::stack(
-                primary_label, Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(SubmitRequest(request_id))),
-                None,
-            )),
-            offset: Offset::Start, lifecycle: Some(lifecycle),
-            identity: None, reveal_child: None, edge_to_edge: false,
-        }
-    }
-}
+pub use runtime::{FormQuery, SubmitRequest};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FormValues(Vec<Option<State>>);
@@ -144,17 +27,15 @@ impl Event for FormValues {
 }
 
 impl FormValues {
-    pub fn recipients(&self, index: usize) -> Result<Vec<Name>, &'static str> {
-        let Some(State::Selection(keys)) = self.get(index) else {return Ok(vec![]);};
+    pub fn recipients(&self, index: usize) -> Vec<Name> {
+        let Some(State::Selection(keys)) = self.get(index) else {return vec![];};
         let mut recipients = Vec::new();
         let mut seen = HashSet::new();
         for key in keys {
-            let name = key.parse::<Name>().map_err(|_| {
-                "One of the selected contacts is invalid. Choose your contacts again."
-            })?;
+            let name = key.parse::<Name>().unwrap();
             if seen.insert(name) {recipients.push(name);}
         }
-        Ok(recipients)
+        recipients
     }
 
     pub fn new(values: impl IntoIterator<Item = (usize, State)>) -> Self {
@@ -172,6 +53,15 @@ impl FormValues {
         );
         query.values()
     }
+    pub fn from_flow(ctx: &mut Context, flow: &mut ptsd::navigation::Flow) -> Self {
+        let query = FormQuery::default();
+        for page in flow.stored.iter_mut().take(flow.index).chain(flow.current.iter_mut()) {
+            prism::drawable::Drawable::event(
+                page.as_mut(), ctx, &prism::drawable::LayoutTree::default(), Box::new(query.clone()),
+            );
+        }
+        query.values()
+    }
     pub fn get(&self, index: usize) -> Option<&State> {self.0.get(index)?.as_ref()}
     pub fn update(&mut self, values: Self) {
         if self.0.len() < values.0.len() {self.0.resize(values.0.len(), None);}
@@ -185,9 +75,8 @@ impl FormValues {
 pub enum Form {
     Flow {
         inputs: Vec<FormItem>,
-        review: Option<Review>,
-        success: Option<Success>,
-        on_submit: Box<dyn FormSubmit>,
+        pages: Vec<Page>,
+        on_submit: Option<Box<dyn FormSubmit>>,
     },
     Page {
         title: String,
@@ -198,8 +87,8 @@ pub enum Form {
 }
 
 impl Form {
-    pub fn flow(inputs: Vec<FormItem>, review: Option<Review>, success: Option<Success>, on_submit: Box<dyn FormSubmit>) -> Self {
-        Form::Flow { inputs, review, success, on_submit }
+    pub fn flow(inputs: Vec<FormItem>, pages: Vec<Page>, on_submit: Option<Box<dyn FormSubmit>>) -> Self {
+        Form::Flow {inputs, pages, on_submit}
     }
 
     pub fn page(title: &str, inputs: Vec<FormItem>, display: Vec<Display>, on_save: Box<dyn FormSubmit>) -> Self {
@@ -213,33 +102,36 @@ impl Form {
             }).map(|(item, name)| (item, name.to_string())).collect();
 
         let selector_id = Uuid::new_v4();
-        let contact = FormItem::contact(invitations, vec![], true);
+        let input_id = Uuid::new_v4();
+        let contact = ContactInvitations::field(invitations, input_id, vec![], true);
         let on_submit = Profile::submit_selection(
-            selector_id, invitations, theme, vec![], &contact.input,
+            selector_id, invitations, theme, vec![], input_id,
         );
         Form::Flow {
-            inputs: vec![FormItem::selection("New message", Selector::new(
-                selector_id, "contacts", items, usize::MAX, vec![FormAction::Custom(ActionItem::new(
+            inputs: vec![FormItem::new("New message", Input::selection(
+                selector_id, "contacts", items, vec![], usize::MAX,
+                vec![FormAction::Custom(ActionItem::new(
                     Action::flow(Flow::from_form(Form::Flow {
-                        inputs: vec![contact], review: None, success: None, on_submit,
+                        inputs: vec![contact], pages: vec![], on_submit: Some(on_submit),
                     })), "New contact", Icons::Add,
-                ))], false, true,
-            ))],
-            review: None, success: None,
-            on_submit: ChatRoom::submit_message(invitations.clone(), features),
+                ))], false, true), InputValidation::required())],
+            pages: vec![],
+            on_submit: Some(ChatRoom::submit_message(invitations.clone(), features)),
         }
     }
 
     pub fn select_contact(invitations: &ContactInvitations, theme: &Theme, selector_id: Uuid, excluded: Vec<Name>) -> Form {
-        let contact = FormItem::contact(invitations, excluded.clone(), true);
-        let on_submit = Profile::submit_selection(selector_id, invitations, theme, excluded, &contact.input);
-        Form::Flow {inputs: vec![contact], review: None, success: None, on_submit}
+        let input_id = Uuid::new_v4();
+        let contact = ContactInvitations::field(invitations, input_id, excluded.clone(), true);
+        let on_submit = Profile::submit_selection(selector_id, invitations, theme, excluded, input_id);
+        Form::Flow {inputs: vec![contact], pages: vec![], on_submit: Some(on_submit)}
     }
 
     pub fn new_contact(invitations: &ContactInvitations, features: Vec<ProfileFeature>) -> Form {
-        let contact = FormItem::contact(invitations, vec![], false);
-        let on_submit = Profile::submit_contact(invitations.clone(), &contact.input, features);
-        Form::Flow {inputs: vec![contact], review: None, success: None, on_submit}
+        let input_id = Uuid::new_v4();
+        let contact = ContactInvitations::field(invitations, input_id, vec![], false);
+        let on_submit = Profile::submit_contact(invitations.clone(), input_id, features);
+        Form::Flow {inputs: vec![contact], pages: vec![], on_submit: Some(on_submit)}
     }
 
     pub fn add_members(invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme, room: Instance<ChatRoom>) -> Form {
@@ -254,66 +146,36 @@ impl Form {
         items.sort_by_key(|(_, name)| *name);
         items.dedup_by_key(|(_, name)| *name);
         let selector_id = Uuid::new_v4();
-        let contact = FormItem::contact(invitations, members.clone(), true);
+        let input_id = Uuid::new_v4();
+        let contact = ContactInvitations::field(invitations, input_id, members.clone(), true);
         let on_submit = Profile::submit_selection(
-            selector_id, invitations, theme, members, &contact.input,
+            selector_id, invitations, theme, members, input_id,
         );
         Form::Flow {
-            inputs: vec![FormItem::selection("Add members", Selector::new(
+            inputs: vec![FormItem::new("Add members", Input::selection(
                 selector_id, "contacts",
                 items.into_iter().map(|(item, name)| (item, name.to_string())).collect(),
-                usize::MAX, vec![FormAction::Custom(ActionItem::new(
+                vec![], usize::MAX, vec![FormAction::Custom(ActionItem::new(
                     Action::flow(Flow::from_form(Form::Flow {
-                        inputs: vec![contact], review: None, success: None, on_submit,
+                        inputs: vec![contact], pages: vec![], on_submit: Some(on_submit),
                     })), "New contact", Icons::Add,
-                ))], false, true,
-            ))],
-            review: None, success: None, on_submit: ChatRoom::submit_members(room),
+                ))], false, true), InputValidation::required())],
+            pages: vec![], on_submit: Some(ChatRoom::submit_members(room)),
         }
-    }
-}
-
-#[derive(Clone)]
-pub struct PendingSubmit {
-    future: LocalTask<FormComplete>,
-}
-impl PendingSubmit {
-    pub fn new(future: impl Future<Output = FormComplete> + 'static) -> PendingSubmit {
-        PendingSubmit {future: Task::defer(future)}
-    }
-}
-impl fmt::Debug for PendingSubmit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {f.write_str("PendingSubmit")}
-}
-
-impl Future for PendingSubmit {
-    type Output = FormComplete;
-    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<FormComplete> {
-        Pin::new(&mut self.get_mut().future).poll(cx).map(Option::unwrap)
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum FormComplete {
-    Replace(Page),
+    Replace(Box<Page>),
     Action(Action),
     Error(String),
-    Pending(PendingSubmit),
     Reset(Box<dyn crate::design_system::Callback>),
     Continue,
     Stay,
 }
 
 impl FormComplete {
-    pub fn pending(future: impl Future<Output = FormComplete> + 'static) -> Self {
-        FormComplete::Pending(PendingSubmit::new(future))
-    }
-
-    pub async fn resolved(mut self) -> Self {
-        while let FormComplete::Pending(pending) = self {self = pending.await;}
-        self
-    }
-
     pub fn then(self, next: Option<crate::NavFn>) -> Self {
         match self {
             FormComplete::Continue => next.map(|next| {
@@ -321,11 +183,6 @@ impl FormComplete {
                         (next.borrow_mut())(ctx, theme);
                     }))
                 }).unwrap_or(FormComplete::Continue),
-            FormComplete::Pending(pending) => {
-                FormComplete::Pending(PendingSubmit::new(async move {
-                    pending.await.resolved().await.then(next)
-                }))
-            }
             other => other,
         }
     }
@@ -340,24 +197,15 @@ impl FormComplete {
                 }));
             }
             FormComplete::Replace(page) => {
-                let flow = Flow::new(vec![page.clone()]).build_as_flow(ctx, theme);
+                let flow = Flow::new(vec![page.as_ref().clone()]).build_as_flow(ctx, theme);
                 ctx.emit(NavigationEvent::Restart(Some(flow)));
             }
             FormComplete::Action(action) => (action.get())(ctx, theme),
             FormComplete::Error(message) => {
-                (Flow::new(vec![Page::Static(Box::new(crate::PageType::display(
+                (Flow::new(vec![crate::Page::display(
                     "Unable to complete", vec![Display::instructions(message)], None,
                     crate::Bumper::Done, crate::Offset::Center,
-                )))]).build(ctx, theme))(ctx, theme);
-            }
-            FormComplete::Pending(pending) => {
-                let pending = pending.clone();
-                let theme = theme.clone();
-                ctx.emit(DeferredAction::new(async move {
-                    let result = pending.await.resolved().await;
-                    Box::new(move |ctx: &mut Context| result.clone().run(ctx, &theme))
-                        as Box<dyn ptsd::utils::Callback>
-                }));
+                )]).build(ctx, theme))(ctx, theme);
             }
             FormComplete::Continue | FormComplete::Stay => {}
         }

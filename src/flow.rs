@@ -1,14 +1,14 @@
 use prism::drawable::{Drawable, LayoutTree};
-use prism::events::{DynEvent};
+use prism::events::DynEvent;
 use ptsd::navigation::{
     Flow as NavigationFlow, FlowContainer, NavigationChanged, NavigationEvent,
 };
 
 use std::{cell::RefCell, fmt::Debug, rc::Rc};
 
-use crate::design_system::{Callback, Context, FormEvent, Theme};
-use crate::form::{Form, FormQuery, Review, Success};
-use crate::page::{Page, PageType};
+use crate::design_system::{Callback, Context, Theme};
+use crate::form::{Form, FormValues, SubmitRequest};
+use crate::page::Page;
 use crate::closure::NavFn;
 use crate::{
     Action, Bumper, Display, Offset, PageChanged,
@@ -29,50 +29,35 @@ impl Flow {
         prompt: (&str, &str), target: Display, action: (&str, Action),
         cancel: (&str, Action), completion: Option<(&str, &str)>,
     ) -> Self {
-        let mut pages = vec![Page::Static(Box::new(PageType::display(
+        let mut pages = vec![Page::display(
             prompt.0, vec![target.clone(), Display::confirmation_message(prompt.1)], None,
             Bumper::double(action.0, action.1, cancel.0, cancel.1), Offset::Center,
-        )))];
+        )];
         if let Some((title, message)) = completion {
-            pages.push(Page::Static(Box::new(PageType::display(
+            pages.push(Page::display(
                 title, vec![target, Display::confirmation_message(message)],
                 None, Bumper::Done, Offset::Center,
-            ))));
+            ));
         }
         Flow(pages)
     }
 
     pub fn from_form(form: Form) -> Self {
         match form {
-            Form::Flow {inputs, on_submit, review, success} => {
-                let mut pages: Vec<Page> = vec![];
-
-                let mut submit = review.is_none().then(|| on_submit.clone());
-
-                inputs.into_iter().enumerate().rev().map(|(index, input)| {
-                    Page::Static(Box::new(PageType::Form {
-                        items: vec![input], first: index, on_submit: submit.take(),
-                    }))
-                }).collect::<Vec<Page>>().into_iter().rev().for_each(|s| pages.push(s));
-
-                if let Some(review) = review {
-                    pages.push(Page::Static(Box::new(Review::page(
-                        &review.title, review.primary_label.as_deref(), review.getter, on_submit.clone(),
-                    ))));
-                }
-
-                if let Some(success) = success {
-                    pages.push(Page::Static(Box::new(Success::page(
-                        &success.title, success.getter, submit.clone(),
-                    ))));
-                }
-
-                Flow(pages)
+            Form::Flow {inputs, mut on_submit, pages} => {
+                let mut fields = inputs.into_iter().enumerate().rev().map(|(index, input)| {
+                    Page::Form {
+                        items: vec![input], first: index, on_submit: on_submit.take(),
+                    }
+                }).collect::<Vec<_>>();
+                fields.reverse();
+                fields.extend(pages);
+                Flow(fields)
             },
             Form::Page {title, inputs, display, on_save} => {
-                Flow(vec![Page::Static(Box::new(PageType::edit(
+                Flow(vec![Page::edit(
                     &title, None, inputs, display, on_save,
-                )))])
+                )])
             }
         }
     }
@@ -107,23 +92,15 @@ impl FlowWrapper {
     pub fn new(flow: NavigationFlow) -> Self {FlowWrapper(flow, true)}
 
     pub fn refresh(&mut self, ctx: &mut Context) {
-        let query = FormQuery::default();
-        for page in self.0.stored.iter_mut().take(self.0.index).chain(self.0.current.iter_mut()) {
-            page.event(ctx, &LayoutTree::default(), Box::new(query.clone()));
-        }
+        let values = FormValues::from_flow(ctx, &mut self.0);
         if let Some(current) = &mut self.0.current {
-            current.event(ctx, &LayoutTree::default(), Box::new(query.values()));
+            current.event(ctx, &LayoutTree::default(), Box::new(values));
         }
     }
 
     pub fn activate(&mut self, ctx: &mut Context, _: ()) {
         self.1 = false;
         self.refresh(ctx);
-    }
-
-    pub fn on_form_event(&mut self, ctx: &mut Context, event: FormEvent) -> Vec<Box<dyn DynEvent>> {
-        if matches!(event, FormEvent::Changed(_)) {self.refresh(ctx);}
-        prism::events![event]
     }
 
     pub fn on_navigation_changed(&mut self, ctx: &mut Context, event: NavigationChanged) -> Vec<Box<dyn DynEvent>> {
@@ -141,9 +118,11 @@ impl crate::Controller for FlowWrapper {
     fn view(&self) -> &dyn prism::drawable::Drawable {&self.0}
     fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {&mut self.0}
     fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
-        if let Some(value) = event.downcast_ref::<FormEvent>() {return self.on_form_event(ctx, value.clone());}
-        if let Some(value) = event.downcast_ref::<NavigationChanged>() {return self.on_navigation_changed(ctx, value.clone());}
-        if let Some(value) = event.downcast_ref::<PageChanged>() {return self.on_page_changed(ctx, value.clone());}
+        if let Some(SubmitRequest(id, _)) = event.downcast_ref::<SubmitRequest>() {
+            return prism::events![SubmitRequest(*id, FormValues::from_flow(ctx, &mut self.0))];
+        }
+        if let Some(value) = event.downcast_ref::<NavigationChanged>() {return self.on_navigation_changed(ctx, *value);}
+        if let Some(value) = event.downcast_ref::<PageChanged>() {return self.on_page_changed(ctx, *value);}
         vec![event]
     }
     fn navigation(&mut self) -> Option<&mut NavigationFlow> {Some(&mut self.0)}

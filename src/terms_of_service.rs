@@ -1,14 +1,14 @@
 use prism::air::{Instance, Name};
 use ptsd::utils::Callback;
 
-use crate::design_system::{Footer, Header, PageCallbacks};
-use crate::profiles::{Profile, ProfileAction};
-use crate::{Accounts, Action, Bumper, Context, Display, Icons, Item, Offset, Page, PageType, PageView, Theme};
+use crate::design_system::Header;
+use crate::profile::{Profile, ProfileAction};
+use crate::{Accounts, Action, Bumper, Context, Display, Icons, Item, Offset, Page, Theme};
 
 pub struct TermsOfService;
 
 impl TermsOfService {
-    pub fn page(ctx: &Context, profile: Instance<Profile>, terms: Vec<(String, String)>, on_accepted: Box<dyn Callback>) -> Page {
+    pub fn page(ctx: &Context, mut profile: Instance<Profile>, terms: Vec<(String, String)>, mut on_accepted: Box<dyn Callback>) -> Page {
         let owner = ctx.air.me();
 
         let mut items = Vec::new();
@@ -18,20 +18,7 @@ impl TermsOfService {
         }
 
         let accounts = Accounts::get(ctx).filter(|accounts| accounts.can_switch());
-        let mut accepting = profile.clone();
-        let on_create = move |page: &mut PageView, _: &mut Context| {
-            let mut profile = profile;
-            page.spawn(async move {
-                while !TermsOfService::accepted(&profile, owner) {profile.next().await;}
-            }, move |ctx, _, ()| {
-                if ctx.air.me() == owner {(on_accepted.clone())(ctx);}
-            });
-        };
-        let lifecycle = Box::new(move |_: &mut Context, _: &Theme, _: Option<crate::NavFn>, _: usize| -> PageCallbacks {
-            (None, None, Some(Box::new(on_create.clone())))
-        });
-
-        Page::from(PageType::Content {
+        Page::Content {
             header: Header::Home {
                 title: "Terms of Service".into(),
                 icon: accounts.as_ref().map(|accounts| crate::HeaderIcon {
@@ -40,18 +27,16 @@ impl TermsOfService {
                 }),
             },
             items,
-            bumper: Bumper::Footer(Footer::home(Some((
+            bumper: Bumper::home(Some((
                 "Agree and continue".into(), Action::custom(move |ctx: &mut Context, _: &Theme| {
                     if ctx.air.me() != owner {return;}
-                    let current = accepting.pending();
-                    if current.name != Some(owner) || current.terms_of_service_accepted {return;}
-                    drop(current);
-                    accepting.send(ProfileAction::AcceptTermsOfService);
+                    profile.send(ProfileAction::AcceptTermsOfService);
+                    on_accepted(ctx);
                 }).get(),
-            )), None)),
+            )), None),
             offset: Offset::Start,
-            lifecycle: Some(lifecycle), identity: None, reveal_child: None, edge_to_edge: false,
-        })
+            lifecycle: None, identity: None, reveal_child: None, edge_to_edge: false,
+        }
     }
 
     pub fn accepted(profile: &Instance<Profile>, owner: Name) -> bool {

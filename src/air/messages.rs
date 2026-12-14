@@ -1,67 +1,28 @@
-use prism::{Context, air::{Air, Contract, Id, Instance, Metadata, Name, Pending}};
-use prism::events::{DynEvent, ListenCallback};
-use prism::hardware::{Data, Hardware};
+use prism::{Context, air::{Contract, Id, Instance, Metadata, Name}};
+use prism::events::ChangeHandler;
+use prism::hardware::Data;
 use ptsd::layout::Offset;
 use ptsd::navigation::NavigationEvent;
 use ptsd::utils::Timestamp;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-use std::{
-    cell::{Cell, RefCell}, collections::BTreeMap, future::Future, pin::Pin,
-    rc::Rc,
-};
+use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc};
 
-use crate::design_system::{
-    Header, HeaderIcon, Icons, MediaState, MessageView, PageCallbacks, PageView, Task, Theme,
-};
-use crate::form::SubmitRequest;
-use crate::messaging::ReceivedMedia;
-use crate::profiles::Profile;
-use crate::items::{Action, Display, Item};
+use crate::design_system::{HeaderIcon, Icons, MessageView, Theme};
+use crate::moderation::media::{MediaState, ReceivedMedia};
+use crate::profile::Profile;
+use crate::items::{Action, Display};
 use crate::{
-    ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, ListWatch, NavFn, ProfileFeature, Value,
-    Page, PageType, ValueItem, Watcher,
+    ActionItem, Bumper, ContactInvitations, ContractWatch, Flow, ListWatch, ProfileFeature, Watch,
+    Page,
 };
 pub use crate::design_system::{MessageContent, SystemMessage, Sticker, StickerPack, Gif};
 pub use crate::design_system::{Photo, Video, VideoClip};
 pub use super::chat_room::{
-    ChatRoom, ChatRoomAction, GroupDetails, MessageRequest, MessageRequestStatus, MessageRequests, ApprovedSend,
+    ChatRoom, ChatRoomAction, GroupDetails,
 };
-pub use super::notifications::{ContactNotificationState, RoomNotificationState, MessageNotifications};
 
-pub use super::room_snapshot::{ArchivedChat, RoomView};
-
-type SaveRequest = Pin<Box<dyn Future<Output = Result<Data, String>>>>;
-
-#[derive(Clone, Debug, Default)]
-pub struct MessageReceipts(Rc<RefCell<Vec<Pending<Option<Id>>>>>);
-impl MessageReceipts {
-    pub fn send(&self, room: &mut Instance<ChatRoom>, action: ChatRoomAction) {
-        let receipt = room.send(action);
-        if receipt.pending().is_some() {self.0.borrow_mut().push(receipt);}
-    }
-
-    pub fn find(&self, id: Id) -> Option<Pending<Option<Id>>> {
-        self.0.borrow().iter().find(|receipt| *receipt.pending() == Some(id)).cloned()
-    }
-}
-impl Watcher for MessageReceipts {
-    type Output = ();
-    async fn next(&mut self) -> Option<()> {
-        let mut receipts = self.0.borrow().clone();
-        if receipts.is_empty() {return None;}
-        let mut waits = receipts.iter_mut().map(|receipt| Box::pin(receipt.next()))
-            .collect::<Vec<_>>();
-        Task::select(&mut waits).await.map(|_| ())
-    }
-    fn get(&mut self, _: &mut Context) {
-        self.0.borrow_mut().retain(|receipt| {
-            drop(receipt.pending());
-            receipt.try_confirmed().is_none()
-        });
-    }
-}
+pub use super::archived_chat::{ArchivedChat, RoomView};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Eq, Hash)]
 pub struct Message {
@@ -75,19 +36,19 @@ pub struct Message {
 impl Message {
     pub fn details(
         &self, invitations: &ContactInvitations, ctx: &mut Context, room: Instance<ChatRoom>,
-        pops: usize, receipt: Option<Pending<Option<Id>>>, features: Vec<ProfileFeature>,
+        pops: usize, features: Vec<ProfileFeature>,
     ) -> Page {
         let data = RoomView::new(ctx, &room);
         let allowed = data.visible(ctx.air.me())
-            && MessageRequests::state(ctx, &data) == MessageRequestStatus::Accepted;
-        let missing = data.is_left() && !data.messages(ctx.air.me()).any(|stored| stored.id == self.id);
+            && data.acceptance(ctx.air.me()) == Some(true);
+        let missing = matches!(&data, crate::messages::RoomView::Left(_)) && !data.messages(ctx.air.me()).any(|stored| stored.id == self.id);
         drop(data);
         if !allowed || missing {
             return Page::messaging(
-                ctx, invitations, room, (!allowed).then_some(self.id), features, crate::ChatInfo::Show,
+                ctx, invitations, room, (!allowed).then_some(self.id), features,
             );
         }
-        Page::Static(Box::new(self.page(invitations, ctx, room, pops, receipt, features)))
+        self.page(invitations, ctx, room, pops, features)
     }
 
     pub fn report_action(&self, ctx: &Context) -> Option<ActionItem> {
@@ -98,61 +59,47 @@ impl Message {
 
     pub fn open(
         &self, invitations: &ContactInvitations, ctx: &mut Context, theme: &Theme,
-        room: Instance<ChatRoom>, receipt: Option<Pending<Option<Id>>>, features: Vec<ProfileFeature>,
+        room: Instance<ChatRoom>, features: Vec<ProfileFeature>,
     ) {
         // A saved callback may outlive a decision changed on another device.
-        if MessageRequests::state(ctx, &room.pending()) != MessageRequestStatus::Accepted {
-            (Flow::new(vec![Page::messaging(
-                ctx, invitations, room.clone(), None, features.clone(), crate::ChatInfo::Show,
-            )])
-                .build(ctx, theme))(ctx, theme);
+        if room.pending().acceptance(ctx.air.me()) != Some(true) {
+            Flow::from(Page::messaging(
+                ctx, invitations, room, None, features,
+            )).show(ctx, theme);
             return;
         }
         // A left group's copy stays available after later live deletions.
-        let current = crate::messages::RoomView::new(ctx, &room);
+        let current = RoomView::new(ctx, &room);
         if !current.visible(ctx.air.me())
-            || ((current.is_left() || self.author != ctx.air.me())
+            || ((matches!(&current, RoomView::Left(_)) || self.author != ctx.air.me())
                 && !current.messages(ctx.air.me()).any(|message| message.id == self.id)) {
             return;
         }
         drop(current);
-        let info_room = room.clone();
-        let info_message = self.clone();
-        let info_receipt = receipt.clone();
-        let info_invitations = invitations.clone();
-        let info_features = features.clone();
         let header = Some(HeaderIcon {
             icon: Icons::Info, badge: false.into(),
-            action: Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
-                Flow::new(vec![info_message.details(
-                    &info_invitations, ctx, info_room.clone(),
-                    2, info_receipt.clone(), info_features.clone(),
-                )])
-            }),
+            action: {
+                let (message, invitations, room, features) =
+                    (self.clone(), invitations.clone(), room.clone(), features.clone());
+                Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
+                    Flow::from(message.details(
+                        &invitations, ctx, room.clone(), 2, features.clone(),
+                    ))
+                })
+            },
         });
-        let page = match &self.body {
-            MessageContent::Photo(photo) => {
-                Page::Static(Box::new(PageType::photo(photo.clone(), header)))
-            }
-            MessageContent::Video(video) => {
-                Page::Static(Box::new(PageType::video(video.clone(), header)))
-            }
-            _ => self.details(
-                invitations, ctx, room.clone(), 1, receipt.clone(), features,
-            ),
-        };
-        (Flow::new(vec![page]).build(ctx, theme))(ctx, theme);
+        Flow::from(match &self.body {
+            MessageContent::Photo(photo) => Page::photo(photo.clone(), header),
+            MessageContent::Video(video) => Page::video(video.clone(), header),
+            _ => self.details(invitations, ctx, room, 1, features),
+        }).show(ctx, theme);
     }
 
-    pub fn current(&self, ctx: &Context, room: &Instance<ChatRoom>, receipt: Option<&Pending<Option<Id>>>) -> Option<Self> {
+    pub fn current(&self, ctx: &Context, room: &Instance<ChatRoom>) -> Option<Self> {
         let data = RoomView::new(ctx, room);
         let me = ctx.air.me();
         if !data.visible(me) {return None;}
-        let id = match receipt.filter(|_| !data.is_left()) {
-            Some(receipt) => receipt.try_confirmed().unwrap_or_else(|| *receipt.pending()),
-            None => Some(self.id),
-        }?;
-        data.messages(me).find(|message| message.id == id).cloned()
+        data.messages(me).find(|message| message.id == self.id).cloned()
     }
 
     pub fn to_view(
@@ -196,200 +143,129 @@ impl Message {
     }
 
     pub fn page(
-        &self, invitations: &ContactInvitations, ctx: &Context,
-        room: Instance<ChatRoom>, pops: usize, receipt: Option<Pending<Option<Id>>>, features: Vec<ProfileFeature>,
-    ) -> PageType {
+        &self, invitations: &ContactInvitations, ctx: &mut Context,
+        room: Instance<ChatRoom>, pops: usize, features: Vec<ProfileFeature>,
+    ) -> Page {
         let message = self.clone();
         let invitations = invitations.clone();
-        let lifecycle = Box::new(move |ctx: &mut Context, theme: &Theme, _: Option<NavFn>, _: usize| -> PageCallbacks {
-            let message = message.clone();
-            let room = room.clone();
-            let receipt = receipt.clone();
-            let id = Uuid::new_v4();
-            let content = message.body.clone();
-            let share = (!matches!(content, MessageContent::Text(_) | MessageContent::System(_))).then(|| {
-                ActionItem::new(Action::custom(move |ctx: &mut Context, _: &Theme| {
-                    ctx.emit(SubmitRequest(id));
-                }), "Share", Icons::Send)
-            });
-            let profile = Profile::from_name(ctx, message.author);
-            let error = Rc::new(RefCell::new(None::<String>));
-            let visible_error = error.clone();
-            let render_theme = theme.clone();
-            let invitations = invitations.clone();
-            let features = features.clone();
-            let watcher = (ContractWatch::new(room.clone()), ContractWatch::new(profile.clone()),
-                MessageReceipt(receipt.clone()), ReceivedMedia::get(ctx));
-            let render_room = room.clone();
-            let (media_id, media_author) = (message.id, message.author);
-            let update = move |ctx: &mut Context, page: &mut PageView, _: (Instance<ChatRoom>, Instance<Profile>, (), ())| {
-                let room = &render_room;
-                let receipt = receipt.as_ref();
-                let data = RoomView::new(ctx, room);
-                let left = data.is_left();
-                let current = message.current(ctx, room, receipt);
-                let mut items = if !data.visible(ctx.air.me()) || ((left || message.author != ctx.air.me()) && current.is_none()) {
-                    vec![Item::Display(Display::instructions("This message is no longer available."))]
+        let title = if self.author == ctx.air.me() {"Sent message"} else {"Received message"};
+        let gif: Watch<Option<Arc<[u8]>>> = match &self.body {
+            MessageContent::Gif(gif) => Watch::new(
+                (ptsd::media::Gifs::get(ctx), gif.clone()),
+                async |(gifs, gif)| {
+                    if ChangeHandler::ready(gifs.bytes(gif)).is_some() {std::future::pending::<()>().await;}
+                    gifs.bytes(gif).await.unwrap();
+                },
+                |(gifs, gif)| ChangeHandler::ready(gifs.bytes(gif)).map(Result::unwrap),
+            ),
+            _ => None.into(),
+        };
+        Page::watching((
+            ContractWatch::new(room), ContractWatch::new(Profile::from_name(ctx, self.author)),
+            (ReceivedMedia::get(ctx), gif,
+                matches!(self.body, MessageContent::Video(_)).then(ListWatch::<VideoClip>::default)),
+        ), move |ctx, _, (room, _, (_, gif, _))| {
+            let data = RoomView::new(ctx, &room);
+            let left = matches!(&data, RoomView::Left(_));
+            Page::display(title, if let Some(current_message) = message.current(ctx, &room)
+                && data.visible(ctx.air.me()) {
+                let confirmed = if left {
+                    current_message.author != ctx.air.me() || data.confirmed_sent(&room, ctx.air.me()).contains(&current_message.id)
                 } else {
-                    let current_message = current.as_ref().unwrap_or(&message);
-                    let obscured = ReceivedMedia::get(ctx).state(
-                        ctx, current_message.author, current_message.id, &current_message.body,
-                    ) != MediaState::Visible;
-                    let confirmed = if left {
-                        current_message.author != ctx.air.me() || data.confirmed_sent(room, ctx.air.me()).contains(&current_message.id)
-                    } else {
-                        room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
-                            .any(|stored| stored.id == current_message.id))
-                    };
-                    let is_mine = message.author == ctx.air.me();
-                    let author = message.author;
-                    let sender_name = if is_mine {"You".to_string()}
-                        else {Profile::from_name(ctx, author).pending().visible(ctx).username};
-                    let bubble = current_message.to_view(ctx, None, false, |_: &mut Context, _: &Theme| {});
-
-                    let mut actions = Vec::new();
-                    // A delete must reference a confirmed ID; optimistic IDs change on replay.
-                    if !left && current.is_some() && confirmed && !matches!(message.body, MessageContent::System(_)) {
-                        let current_message = message.clone();
-                        let receipt = receipt.cloned();
-                        let mut delete_room = room.clone();
-                        let owner = ctx.air.me();
-                        let deleted = Rc::new(Cell::new(false));
-                        let delete = Action::custom(move |ctx: &mut Context, _: &Theme| {
-                            if ctx.air.me() != owner || deleted.get() {return;}
-                            if !delete_room.pending().members.contains(&owner) {return;}
-                            let Some(current_message) = current_message.current(ctx, &delete_room, receipt.as_ref()) else {return;};
-                            if !delete_room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
-                                .any(|stored| stored.id == current_message.id)) {return;}
-                            deleted.set(true);
-                            delete_room.send(ChatRoomAction::DeleteMessage(current_message));
-                            // Close this confirmation before leaving the original message pages.
-                            ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
-                                (0..pops).for_each(|_| ctx.emit(NavigationEvent::Pop));
-                            }));
-                        });
-                        actions.push(ActionItem::new(Action::flow(Flow::action_target(
-                            ("Delete message", "Are you sure you want to delete this message?"),
-                            Display::icon(Icons::Delete), ("Delete", delete),
-                            ("Cancel", Action::None), None,
-                        )), "Delete", Icons::Delete));
-                    }
-                    let timestamp = Timestamp::from_u64(current_message.timestamp);
-                    if !obscured {
-                        if let Some(copy) = ActionItem::copy_message(ctx, &message.body) {actions.push(copy);}
-                        if let Some(share) = share.clone() {actions.push(share);}
-                    }
-                    let invitations = invitations.clone();
-                    let features = features.clone();
-                    actions.push(ActionItem::new(Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
-                        let mut profile = Profile::from_name(ctx, author);
-                        Flow::new(vec![Page::profile(&invitations, ctx, &mut profile, features.clone())])
-                    }), "View profile", Icons::Profile));
-                    if !is_mine && confirmed && !matches!(current_message.body, MessageContent::System(_))
-                        && let Some(report) = current_message.report_action(ctx) {
-                        actions.push(report);
-                    }
-
-                    let mut info = vec![ValueItem::new("Sender", &sender_name)];
-                    if is_mine {
-                        let status = match receipt.filter(|_| !left).map(Pending::try_confirmed) {
-                            Some(Some(Some(_))) => "Sent",
-                            Some(Some(None)) => "Status unavailable",
-                            Some(None) => "Sending…",
-                            None if confirmed => "Sent",
-                            None if current.is_some() => "Sending…",
-                            None => "Status unavailable",
-                        };
-                        info.push(ValueItem::new("Status", status));
-                    }
-                    info.extend([
-                        ValueItem::new("Time sent", &timestamp.time()),
-                        ValueItem::new("Date sent", &timestamp.date()),
-                    ]);
-                    vec![
-                        Display::messages(vec![bubble], false),
-                        Display::table("Info", info, Some(actions)),
-                    ].into_iter().map(Item::Display).collect()
+                    room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
+                        .any(|stored| stored.id == current_message.id))
                 };
-                if let Some(error) = visible_error.borrow().as_deref() {
-                    items.push(Item::Display(Display::instructions(error)));
+                let is_mine = message.author == ctx.air.me();
+                let author = message.author;
+
+                let mut actions = Vec::new();
+                if !left && confirmed && !matches!(message.body, MessageContent::System(_)) {
+                    let current_message = message.clone();
+                    let mut delete_room = room.clone();
+                    let owner = ctx.air.me();
+                    let deleted = Rc::new(Cell::new(false));
+                    let delete = Action::custom(move |ctx: &mut Context, _: &Theme| {
+                        if ctx.air.me() != owner || deleted.get() {return;}
+                        if !delete_room.pending().members.contains(&owner) {return;}
+                        let Some(current_message) = current_message.current(ctx, &delete_room) else {return;};
+                        if !delete_room.confirmed().is_some_and(|room| room.messages(ctx.air.me())
+                            .any(|stored| stored.id == current_message.id)) {return;}
+                        deleted.set(true);
+                        delete_room.send(ChatRoomAction::DeleteMessage(current_message));
+                        // Close this confirmation before leaving the original message pages.
+                        ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
+                            (0..pops).for_each(|_| ctx.emit(NavigationEvent::Pop));
+                        }));
+                    });
+                    actions.push(ActionItem::new(Action::flow(Flow::action_target(
+                        ("Delete message", "Are you sure you want to delete this message?"),
+                        Display::icon(Icons::Delete), ("Delete", delete),
+                        ("Cancel", Action::None), None,
+                    )), "Delete", Icons::Delete));
                 }
-                let children = Item::collection(ctx, &render_theme, items, Offset::Start);
-                page.content_mut().replace(ctx, children, true);
-            };
-            let render = update.clone();
-            let on_create: ListenCallback<PageView> = Box::new(move |page, ctx| {
-                page.watch(ctx, watcher, render);
-            });
-            let event_room = room.clone();
-            let mut request = None;
-            let on_event = Box::new(move |ctx: &mut Context, page: &mut PageView, event: &dyn DynEvent| {
-                if !matches!(event.downcast_ref::<SubmitRequest>(),
-                    Some(SubmitRequest(target)) if *target == id) {
-                    return false;
-                }
-                if ReceivedMedia::get(ctx).state(ctx, media_author, media_id, &content)
-                    != MediaState::Visible {
-                    return true;
-                }
-                let data = RoomView::new(ctx, &event_room);
-                if !data.visible(ctx.air.me()) || ((data.is_left() || media_author != ctx.air.me())
-                    && !data.messages(ctx.air.me()).any(|message| message.id == media_id)) {return true;}
-                if request.is_some_and(|request| page.pending(request)) {return true;}
-                let future: SaveRequest = match &content {
-                    MessageContent::Photo(photo) => {
-                        let photo = photo.clone();
-                        Box::pin(async move {
-                            Task::spawn(move || Data::encoded_media(photo.jpeg())).next().await.unwrap()
-                        })
-                    }
-                    MessageContent::Sticker(sticker) => {
-                        let image = sticker.image();
-                        Box::pin(async move {Ok(Data::Image(image))})
-                    }
-                    MessageContent::Video(video) => {
-                        let bytes = crate::messages::VideoClip::find(ctx, video.clip);
-                        Box::pin(async move {
-                            let bytes = bytes.ok_or(
-                                "This video is still downloading. Try again when it finishes.",
-                            )?;
-                            Task::spawn(move || Data::encoded_media(&bytes)).next().await.unwrap()
-                        })
-                    }
-                    MessageContent::Gif(gif) => {
-                        let gifs = ptsd::media::Gifs::get(ctx);
-                        let gif = gif.clone();
-                        let bytes = async move {gifs.bytes(&gif).await};
-                        Box::pin(async move {
-                            let bytes = bytes.await?;
-                            Task::spawn(move || Data::encoded_media(&bytes)).next().await.unwrap()
-                        })
-                    }
-                    _ => return true,
-                };
-                let (error, update, profile, room) = (error.clone(), update.clone(), profile.clone(), room.clone());
-                let shared = Cell::new(false);
-                request = Some(page.spawn(future, move |ctx, page, result| {
-                    *error.borrow_mut() = match result {
-                        Ok(data) => {
-                            if !shared.replace(true) {ctx.hardware.share(&data);}
-                            None
-                        }
-                        Err(error) => Some(error),
+                if ReceivedMedia::state(
+                    ctx, current_message.author, current_message.id, &current_message.body,
+                ) == MediaState::Visible {
+                    if let Some(copy) = ActionItem::copy_message(ctx, &message.body) {actions.push(copy);}
+                    let video = match &current_message.body {
+                        MessageContent::Video(video) => VideoClip::find(ctx, video.clip), _ => None,
                     };
-                    update(ctx, page, (room.clone(), profile.clone(), (), ()));
-                }));
-                true
-            });
-            (Some(on_event), None, Some(on_create))
-        });
-        PageType::Content {
-            header: Header::stack(
-                if self.author == ctx.air.me() {"Sent message"} else {"Received message"}, None,
-            ), items: vec![], offset: Offset::Start,
-            bumper: Bumper::None, lifecycle: Some(lifecycle),
-            identity: None, reveal_child: None, edge_to_edge: false,
-        }
+                    if match &current_message.body {
+                        MessageContent::Photo(_) | MessageContent::Sticker(_) => true,
+                        MessageContent::Video(_) => video.is_some(),
+                        MessageContent::Gif(_) => gif.is_some(),
+                        MessageContent::Text(_) | MessageContent::System(_) => false,
+                    } {
+                        let message = current_message.clone();
+                        let room = room.clone();
+                        actions.push(ActionItem::new(Action::custom(move |ctx: &mut Context, _: &Theme| {
+                            let data = RoomView::new(ctx, &room);
+                            if !data.visible(ctx.air.me())
+                                || ((matches!(&data, RoomView::Left(_)) || message.author != ctx.air.me())
+                                    && !data.messages(ctx.air.me()).any(|stored| stored.id == message.id))
+                                || ReceivedMedia::state(ctx, message.author, message.id, &message.body)
+                                    != MediaState::Visible {return;}
+                            ctx.hardware.share(&match &message.body {
+                                MessageContent::Photo(photo) => Data::encoded_media(photo.jpeg()).unwrap(),
+                                MessageContent::Sticker(sticker) => Data::Image(sticker.image()),
+                                MessageContent::Video(_) => Data::encoded_media(video.as_deref().unwrap()).unwrap(),
+                                MessageContent::Gif(_) => Data::encoded_media(gif.as_deref().unwrap()).unwrap(),
+                                MessageContent::Text(_) | MessageContent::System(_) => return,
+                            });
+                        }), "Share", Icons::Send));
+                    }
+                }
+                let invitations = invitations.clone();
+                let features = features.clone();
+                actions.push(ActionItem::new(Action::deferred_flow(move |ctx: &mut Context, _: &Theme| {
+                    let mut profile = Profile::from_name(ctx, author);
+                    Flow::from(Page::profile(&invitations, ctx, &mut profile, features.clone()))
+                }), "View profile", Icons::Profile));
+                if !is_mine && confirmed && !matches!(current_message.body, MessageContent::System(_))
+                    && let Some(report) = current_message.report_action(ctx) {
+                    actions.push(report);
+                }
+
+                let mut info = vec![("Sender".into(), if is_mine {"You".into()}
+                    else {Profile::from_name(ctx, author).pending().visible(ctx).username})];
+                if is_mine {
+                    info.push(("Status".into(), if confirmed {"Sent"} else {"Sending…"}.into()));
+                }
+                let timestamp = Timestamp::from_u64(current_message.timestamp);
+                info.extend([
+                    ("Time sent".into(), timestamp.time()),
+                    ("Date sent".into(), timestamp.date()),
+                ]);
+                vec![
+                    Display::messages(vec![current_message.to_view(
+                        ctx, None, false, |_: &mut Context, _: &Theme| {},
+                    )], false),
+                    Display::table("Info", info, Some(actions)),
+                ]
+            } else {
+                vec![Display::instructions("This message is no longer available.")]
+            }, None, Bumper::None, Offset::Start)
+        })
     }
 }
 
@@ -397,7 +273,7 @@ impl Message {
 pub struct RoomReadState {
     pub room: Id,
     pub owner: Name,
-    read: BTreeMap<Id, bool>,
+    pub read: BTreeSet<Id>,
 }
 
 impl Contract for RoomReadState {
@@ -407,63 +283,16 @@ impl Contract for RoomReadState {
 
     fn id() -> Id {Id::hash("Orange.RoomReadState.v1")}
     fn init(room: Id, metadata: Metadata) -> Self {
-        RoomReadState {room, owner: metadata.signer, read: BTreeMap::new()}
+        RoomReadState {room, owner: metadata.signer, read: BTreeSet::new()}
     }
     fn apply(&mut self, messages: Vec<Id>, metadata: Metadata) {
         if metadata.signer == self.owner {
-            for id in messages {self.read.insert(id, true);}
+            self.read.extend(messages);
         }
     }
 }
 
 impl RoomReadState {
-    pub fn on_show(
-        room: Instance<ChatRoom>, mut reads: Instance<RoomReadState>, received: Vec<Id>,
-    ) -> Box<dyn ptsd::utils::Callback> {
-        Box::new(move |ctx: &mut Context| {
-            let data = room.pending();
-            if !data.members.contains(&ctx.air.me())
-                || MessageRequests::state(ctx, &data) != MessageRequestStatus::Accepted {return;}
-            drop(data);
-            let unread = {
-                let reads = reads.pending();
-                received.iter().copied().filter(|id| !reads.read_flag(*id)).collect::<Vec<_>>()
-            };
-            if !unread.is_empty() {reads.send(unread);}
-        })
-    }
-
-    pub fn badge(air: &Air, hardware: &Hardware) -> Value<bool> {
-        let me = air.me();
-        let air = air.clone();
-        let hardware = hardware.clone();
-        Value::watch(
-            (ListWatch::new(air.instances::<ChatRoom>()),
-             ListWatch::new(air.instances::<RoomReadState>()),
-             ListWatch::new(air.instances::<MessageRequest>())),
-            async |watchers| {watchers.next().await;},
-            move |(rooms, reads, decisions), _| {
-                decisions.snapshot();
-                let requests = MessageRequests::new(&air, &hardware);
-                let reads = reads.snapshot().into_iter().filter_map(|instance| {
-                    let read = instance.pending();
-                    (read.owner == me).then(|| (read.room, read.clone()))
-                }).collect::<BTreeMap<_, _>>();
-                rooms.snapshot().iter().any(|instance| {
-                    let room = instance.pending();
-                    if !room.members.contains(&me) {return false;}
-                    match requests.status(&room) {
-                        MessageRequestStatus::Declined => false,
-                        MessageRequestStatus::Pending => true,
-                        MessageRequestStatus::Accepted => {
-                            RoomReadState::unread(&room, me, reads.get(&instance.id())).next().is_some()
-                        }
-                    }
-                })
-            },
-        )
-    }
-
     pub fn open(ctx: &Context, room: Id) -> Instance<Self> {
         // AIR includes the creator in the location. Never share this instance
         // or enable notifications: reading must not notify the other members.
@@ -474,34 +303,11 @@ impl RoomReadState {
         }).unwrap_or_else(|| ctx.air.instances::<RoomReadState>().create(room))
     }
 
-    pub fn is_read(&self, message: &Message) -> bool {
-        (message.author == self.owner
-            && !matches!(message.body, MessageContent::System(SystemMessage::Announcement {..})))
-            || self.read_flag(message.id)
-    }
-
-    pub fn read_flag(&self, id: Id) -> bool {self.read.get(&id).copied().unwrap_or(false)}
-
     pub fn unread<'a>(room: &'a ChatRoom, owner: Name, read: Option<&'a RoomReadState>) -> impl Iterator<Item = Id> + 'a {
         room.messages(owner).filter(move |message| {
             (message.author != owner
                 || matches!(message.body, MessageContent::System(SystemMessage::Announcement {..})))
-                && read.is_none_or(|read| !read.is_read(message))
+                && read.is_none_or(|read| !read.read.contains(&message.id))
         }).map(|message| message.id)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct MessageReceipt(Option<Pending<Option<Id>>>);
-impl Watcher for MessageReceipt {
-    type Output = ();
-    async fn next(&mut self) -> Option<()> {
-        let receipt = self.0.as_mut()?;
-        if receipt.try_confirmed().is_some() {return None;}
-        receipt.next().await;
-        Some(())
-    }
-    fn get(&mut self, _: &mut Context) {
-        if let Some(receipt) = &self.0 {drop(receipt.pending());}
     }
 }

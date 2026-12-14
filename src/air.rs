@@ -1,8 +1,7 @@
 pub mod messages;
-pub mod profiles;
+pub mod profile;
+pub mod link;
 pub mod blocking;
-pub mod typing;
 
 mod chat_room;
-mod notifications;
-mod room_snapshot;
+mod archived_chat;

@@ -1,19 +1,18 @@
 pub use prism::Context;
-pub use ptsd::{colors, Color, TextSize, image};
+pub use ptsd::{colors, Color, image};
 pub use ptsd::utils::{Assets, Timestamp, ValidationFn};
 pub use ptsd::icons::Icons;
 pub use ptsd::avatar::{AvatarContent, AvatarIconStyle, AvatarValue};
-pub use ptsd::number::{Number, Value};
+pub use ptsd::number::{Number, Watch};
 pub use ptsd::media::{
     Photo, Video, VideoClip, Sticker, StickerPack, Gif, MessageContent, SystemMessage,
     SendEvent, AttachmentEvent, MediaProgress, MediaProgressWeak,
     ScrubPhase, PlaybackAction, PlaybackBadge,
 };
-pub use ptsd::task::Task;
 pub use ptsd::content::{Content, ContentChildren, FormEvent};
 pub use ptsd::input::{TextInputEvent, MessageBarEvent};
 use prism::air::{Id, Name};
-use prism::drawable::{Drawable, text::Align};
+use prism::drawable::Drawable;
 use prism::events::ListenCallback;
 use ptsd::layout::Offset;
 use ptsd::Validate;
@@ -23,7 +22,7 @@ use std::{any::Any, fmt::Debug, ops::Range, rc::Rc};
 
 pub use crate::design::{PageView, AvatarView, CameraView, VideoView};
 use crate::design::{Control, Controller, PageSurface};
-pub use crate::Selector;
+use crate::moderation::media::MediaState;
 
 pub type PageCallbacks = (
     Option<Box<dyn PageEvent>>, Option<Box<dyn ptsd::utils::Callback>>,
@@ -34,7 +33,7 @@ pub type ListItemView = Box<dyn Drawable>;
 pub type MessageGroups = Box<dyn Drawable>;
 
 #[derive(Clone, Copy, Debug)]
-pub enum TextStyle {Heading, Primary, Secondary, Error, Keyboard, Label(Color)}
+pub enum TextPurpose {Body, Instructions, Label, FieldLabel, Confirmation, Caption, Error}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfileView {
@@ -55,9 +54,6 @@ pub struct MessageView {
     pub show_info: bool,
     pub on_click: Box<dyn Callback>,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaState {Visible, Checking, Covered}
 
 macro_rules! callback {
     ($name:ident, $($signature:tt)+) => {
@@ -98,7 +94,7 @@ macro_rules! constructors {
             fn image_names(&self) -> Vec<String>;
             fn with_image(&self, name: &str, image: prism::hardware::Image) -> Box<dyn DesignSystem>;
             fn fonts(&self) -> &ptsd::FontResources;
-            fn page(&self, theme: &Theme, header: Header, content: Content, footer: Option<Footer>, disabled: bool, edge_to_edge: bool) -> Box<dyn PageSurface>;
+            fn page(&self, theme: &Theme, header: Header, content: Content, footer: Option<Bumper>, disabled: bool, edge_to_edge: bool) -> Box<dyn PageSurface>;
             $($(#[$attribute])* fn $name(&self, theme: &Theme, $($arg: $ty),*) -> $result;)+
         }
 
@@ -127,7 +123,7 @@ macro_rules! constructors {
             pub fn fonts(&self) -> &ptsd::FontResources {self.0.fonts()}
             #[allow(clippy::too_many_arguments, reason = "Page setup is supplied directly at construction.")]
             pub fn page(
-                &self, ctx: &mut Context, header: Header, content: Content, footer: Option<Footer>,
+                &self, ctx: &mut Context, header: Header, content: Content, footer: Option<Bumper>,
                 disabled: bool, identity: Option<String>,
                 on_event: Option<Box<dyn PageEvent>>, on_show: Option<Box<dyn ptsd::utils::Callback>>,
                 on_create: Option<ListenCallback<PageView>>,
@@ -156,33 +152,39 @@ constructors! {
     fn choice_input(index: usize, items: Vec<(&str, &str, Box<dyn Callback>)>) -> Control;
     fn number_input(kind: crate::NumberVariant, instructions: &str, preset: Option<&str>, focused: bool) -> Control;
     fn keypad() -> Box<dyn Drawable>;
-    fn selection_input(selector: Selector) -> Control;
+    #[allow(clippy::too_many_arguments, reason = "Initial control configuration uses direct arguments.")]
+    fn selection_input(
+        id: Uuid, label: &str, items: Vec<(ptsd::selection::SelectorItem, String)>,
+        selected: Vec<String>, limit: usize, actions: Vec<crate::ActionItem>,
+        chip_subtitles: bool, sort_by_title: bool,
+    ) -> Control;
     fn scanner_input(preset: Option<String>, on_find: Box<dyn QrCodeFound>) -> Control;
-    fn text_view(text: &str, size: TextSize, style: TextStyle, align: Align) -> Box<dyn Drawable>;
+    fn text_view(text: &str, purpose: TextPurpose) -> Box<dyn Drawable>;
     fn alert_view(text: &str, action: Option<(String, Box<dyn Callback>)>) -> Box<dyn Drawable>;
     fn icon_view(icon: Icons, size: f32) -> Box<dyn Drawable>;
     fn image_view(name: &str, width: f32) -> Box<dyn Drawable>;
-    fn data_text(label: &str, data: Option<&str>, instructions: &str, actions: Option<Vec<crate::ActionPresentation>>) -> Box<dyn Drawable>;
-    fn data_table(label: &str, items: ContentChildren, actions: Option<Vec<crate::ActionPresentation>>) -> Box<dyn Drawable>;
-    fn table_row(title: &str, data: &str) -> Box<dyn Drawable>;
+    fn data_text(label: &str, data: Option<&str>, instructions: &str, actions: Option<Vec<crate::ActionItem>>) -> Box<dyn Drawable>;
+    fn data_table(ctx: &mut Context, label: &str, items: Vec<(String, String)>, actions: Option<Vec<crate::ActionItem>>) -> Box<dyn Drawable>;
     fn data_list(
         label: &str, instructions: Option<&str>, items: ContentChildren,
-        actions: Option<Vec<crate::ActionPresentation>>,
+        actions: Option<Vec<crate::ActionItem>>,
     ) -> Box<dyn Drawable>;
     fn currency_view(amount: Number, instructions: &str) -> Box<dyn Drawable>;
     fn number_view(number: Number, instructions: &str) -> Box<dyn Drawable>;
     fn list_section(label: Option<String>, instructions: Option<String>, items: ContentChildren) -> Box<dyn Drawable>;
     fn qr_code(data: &str) -> Box<dyn Drawable>;
     fn avatar_display(content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>) -> Box<dyn Drawable>;
-    fn quick_actions(offset: Offset, actions: Vec<crate::ActionPresentation>) -> Box<dyn Drawable>;
+    fn quick_actions(offset: Offset, actions: Vec<crate::ActionItem>) -> Box<dyn Drawable>;
     fn icon_actions(actions: Vec<(Icons, Box<dyn Callback>)>) -> Box<dyn Drawable>;
     fn list_item(item: &crate::ListItem) -> ListItemView;
     fn avatar_input(content: AvatarContent, flair: Option<(Icons, AvatarIconStyle)>, action: Option<Box<dyn Callback>>) -> AvatarView;
     fn photo_view(photo: &Photo) -> Box<dyn Drawable>;
+    #[allow(clippy::too_many_arguments, reason = "Initial playback configuration uses direct arguments.")]
     fn video_poster(
         photo: &Photo, badge: PlaybackBadge, playing: bool, position: u64,
         duration: u64, progress: f32, action: Box<dyn PlaybackCallback>,
     ) -> VideoView;
+    #[allow(clippy::too_many_arguments, reason = "Initial playback configuration uses direct arguments.")]
     fn video_player(
         player: prism::hardware::Player, size: (u32, u32), badge: PlaybackBadge,
         playing: bool, position: u64, duration: u64, progress: f32,
@@ -190,14 +192,14 @@ constructors! {
     ) -> VideoView;
     fn camera_view(disabled: bool, capture: Box<dyn Callback>) -> CameraView;
     fn message_group(ctx: &mut Context, messages: Vec<MessageView>, group: bool, room: bool) -> MessageGroups;
-    fn typing_panel(names: Value<Vec<Option<String>>>) -> Box<dyn Drawable>;
+    fn typing_panel(names: Watch<Vec<Option<String>>>) -> Box<dyn Drawable>;
 }
 
 #[derive(Debug, Clone)]
 pub struct HeaderIcon {
     pub icon: Icons,
     pub action: crate::Action,
-    pub badge: Value<bool>,
+    pub badge: Watch<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -246,7 +248,11 @@ impl Header {
 }
 
 #[derive(Debug, Clone)]
-pub enum Footer {
+pub enum Bumper {
+    Default,
+    Custom {label: String, action: crate::Action, secondary: Option<(String, crate::Action)>},
+    Done,
+    None,
     Stack {
         label: Option<String>, action: Box<dyn Callback>,
         secondary: Option<(String, Box<dyn Callback>)>,
@@ -259,23 +265,71 @@ pub enum Footer {
     },
 }
 
-impl Footer {
+impl Bumper {
+    pub fn resolve(&self, is_root: bool, next: Option<crate::NavFn>, flow_len: usize) -> Option<Bumper> {
+        match self.clone() {
+            Bumper::Custom { label, action, secondary } => {
+                let on_click = match next {
+                    Some(next) => Box::new(move |ctx: &mut Context, theme: &Theme| {
+                        (action.clone().get())(ctx, theme);
+                        (next.borrow_mut())(ctx, theme);
+                    }) as Box<dyn Callback>,
+                    None => Box::new(move |ctx: &mut Context, theme: &Theme| {
+                        (action.clone().get())(ctx, theme)
+                    }) as Box<dyn Callback>,
+                };
+                let secondary = secondary.map(|(label, action)| {
+                    (
+                        crate::ActionItem::format_label(&label),
+                        Box::new(move |ctx: &mut Context, theme: &Theme| {
+                            (action.clone().get())(ctx, theme);
+                            if !is_root {ctx.emit(ptsd::navigation::NavigationEvent::Pop);}
+                        }) as Box<dyn Callback>,
+                    )
+                });
+                Some(Bumper::stack(Some(&crate::ActionItem::format_label(&label)), on_click, secondary))
+            }
+            Bumper::Default => match next {
+                Some(next) => Some(Bumper::stack(None,
+                    Box::new(move |ctx: &mut Context, theme: &Theme| {
+                        (next.borrow_mut())(ctx, theme);
+                    }), None)),
+                None => {
+                    Some(Bumper::stack_end(Some(flow_len)))
+                }
+            },
+            Bumper::Done => {
+                Some(Bumper::stack_end(Some(flow_len)))
+            }
+            Bumper::None => None,
+            footer => Some(footer),
+        }
+    }
+
+    pub fn custom(label: &str, action: crate::Action) -> Self {
+        Bumper::Custom { label: label.to_string(), action, secondary: None }
+    }
+
+    pub fn double(l1: &str, a1: crate::Action, l2: &str, a2: crate::Action) -> Self {
+        Bumper::Custom { label: l1.to_string(), action: a1, secondary: Some((l2.to_string(), a2)) }
+    }
+
     pub fn stack(label: Option<&str>, action: Box<dyn Callback>, secondary: Option<(String, Box<dyn Callback>)>) -> Self {
-        Footer::Stack {label: label.map(str::to_owned), action, secondary}
+        Bumper::Stack {label: label.map(str::to_owned), action, secondary}
     }
-    pub fn stack_end(steps: Option<usize>) -> Self {Footer::End {steps}}
+    pub fn stack_end(steps: Option<usize>) -> Self {Bumper::End {steps}}
     pub fn home(first: Option<(String, Box<dyn Callback>)>, second: Option<(String, Box<dyn Callback>)>) -> Self {
-        Footer::Home {first, second}
+        Bumper::Home {first, second}
     }
-    pub fn alert(notice: &str) -> Self {Footer::Alert {notice: notice.into(), action: None}}
+    pub fn alert(notice: &str) -> Self {Bumper::Alert {notice: notice.into(), action: None}}
     pub fn input(placeholder: &str, on_send: impl SendFn, valid: impl ValidFn) -> Self {
-        Footer::Input {
+        Bumper::Input {
             placeholder: placeholder.into(), on_send: Box::new(on_send), valid: Box::new(valid),
             attachments: true,
         }
     }
     pub fn text_input(placeholder: &str, on_send: impl SendFn, valid: impl ValidFn) -> Self {
-        Footer::Input {
+        Bumper::Input {
             placeholder: placeholder.into(), on_send: Box::new(on_send), valid: Box::new(valid),
             attachments: false,
         }

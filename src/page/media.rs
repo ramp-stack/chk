@@ -1,14 +1,16 @@
 use prism::Context;
 use prism::events::{
-    ChildEvent, DynEvent, Event, Timer, WindowEvent,
+    ChangeHandler, ChildEvent, DynEvent, Event, Timer, WindowEvent,
 };
 use prism::hardware::{Camera, Image, VideoFrame};
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
 
-use std::time::Duration;
+use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, time::Duration};
 
-use crate::design_system::{CameraView, Photo, Task, Theme};
+use crate::design_system::{CameraView, Photo, Theme};
+
+type PhotoEncoding = Rc<RefCell<Option<tokio::sync::oneshot::Receiver<Option<Photo>>>>>;
 
 pub trait PhotoCaptured: dyn_clone::DynClone {
     fn captured(&mut self, ctx: &mut Context, photo: Photo);
@@ -28,7 +30,7 @@ pub struct CameraCapture {
     view: CameraView,
     camera: Option<Camera>,
     latest: Option<Image>,
-    encoding: Option<Task<Option<Photo>>>,
+    encoding: Option<PhotoEncoding>,
     start: Timer,
     token: Uuid,
     theme: Theme,
@@ -147,7 +149,9 @@ impl crate::Controller for CameraCapture {
                 let zoom = self.view.zoom();
                 self.camera = None;
                 self.view.disable(true);
-                self.encoding = Some(Task::spawn(move || {
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                self.encoding = Some(Rc::new(RefCell::new(Some(receiver))));
+                std::thread::spawn(move || {
                     let image = if zoom > 1.0 {
                         let (source_width, source_height) = image.dimensions;
                         let width = ((source_width as f32 / zoom).round() as u32).max(1);
@@ -160,8 +164,8 @@ impl crate::Controller for CameraCapture {
                         }
                         Image::new((width, height), pixels)
                     } else {image};
-                    Photo::from_image(&image)
-                }));
+                    let _ = sender.send(Photo::from_image(&image));
+                });
             }
             return vec![];
         }
@@ -185,7 +189,7 @@ impl crate::Controller for CameraCapture {
                 let mut frame = camera.next().await?;
                 // Use recent frames without letting a stalled preview monopolize the UI.
                 for _ in 0..8 {
-                    match Task::try_poll(camera.next()) {
+                    match ChangeHandler::ready(camera.next()) {
                         Some(Some(next)) => frame = next, _ => break,
                     }
                 }
@@ -199,7 +203,13 @@ impl crate::Controller for CameraCapture {
         waits.push(Box::pin(async move {
             let update = (async {
                 match source {
-                    Some(task) => task.next().await.flatten(),
+                    Some(receiver) => std::future::poll_fn(|ctx| {
+                        let mut receiver = receiver.borrow_mut();
+                        let Some(pending) = receiver.as_mut() else {return std::task::Poll::Pending;};
+                        let result = Pin::new(pending).poll(ctx);
+                        if result.is_ready() {*receiver = None;}
+                        result
+                    }).await.unwrap(),
                     None => std::future::pending().await,
                 }
             }).await;

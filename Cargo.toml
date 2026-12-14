@@ -15,17 +15,13 @@ path = "src/lib.rs"
 
 [dependencies]
 air = "4.0.1"
-air_server = "2.0.1"
 base64 = "0.22"
 moderation = {path = "../moderation", features = ["media-models"]}
-log = "0.4"
 serde = {version = "1.0.219", features = ["derive"]}
 serde_json = "1"
-tokio = {version = "1", features = ["macros", "time"]}
+tokio = {version = "1", features = ["macros", "sync"]}
 prism = {package = "prism2", version = "3.1.0"}
 ptsd = {package = "ptsd2", version = "0.2.0", git = "https://github.com/ramp-stack/ptsd", rev = "965e94c3094e0e871381b34d9b0ba9976232b10e"}
 dyn-clone = "1.0.20"
 rand = "0.8"
 uuid = {version = "1.16.0", features = ["v4", "js"]}
-image = {version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"]}
-tract-onnx = "=0.22.1"

@@ -1,26 +1,30 @@
 use air::Secret;
-use ptsd::task::Task;
 use prism::air::Air;
 use prism::drawable::Drawable;
-use prism::events::{ChildEvent, DynEvent, Event, ListenCallback, ListenFuture};
+use prism::events::{ChangeHandler, ChildEvent, DynEvent, Event, ListenCallback, ListenFuture};
 use prism::hardware::{Data, Hardware};
 use ptsd::navigation::NavigationEvent;
 use serde::{Deserialize, Serialize};
 
 use std::{cell::RefCell, fmt, marker::PhantomData, rc::Rc};
 
-use crate::design_system::Footer;
-use crate::profiles::{Profile, PublicProfile};
+use crate::air::link::{DeviceLink, LinkOpened};
+use crate::profile::{Profile, PublicProfile};
 use crate::{
     Action, App, AvatarPurpose, Bumper, Context, Display, Flow, FormComplete, FormItem, FormValues,
-    ListItem, ListWatch, Value, Offset, Page, PageType, Theme,
+    ListItem, ListWatch, Watch, Offset, Page, Theme,
 };
-
-mod link;
-use link::{DeviceLink, LinkOpened};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum ProfileVisibility {Private, Public}
+
+#[derive(Clone, Debug)]
+pub enum AccountEvent {Switch(usize), Create(ProfileVisibility), Import(DeviceLink)}
+impl Event for AccountEvent {
+    fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
+        for child in children {*child.event = Some(self.clone());}
+    }
+}
 
 #[derive(Clone)]
 pub struct Accounts(Rc<RefCell<AccountState>>);
@@ -35,20 +39,24 @@ impl Accounts {
         state.profiles[state.selected].visibility
     }
 
-    pub fn badge(&self, ctx: &Context, badge: fn(&Air, &Hardware) -> Value<bool>) -> Value<bool> {
+    pub fn badge(&self, ctx: &Context, badge: fn(&Air, &Hardware) -> Watch<bool>) -> Watch<bool> {
         let state = self.0.borrow();
         let badges = state.profiles.iter().enumerate().filter(|(index, _)| *index != state.selected)
             .map(|(_, profile)| RefCell::new(badge(&profile.air, &ctx.hardware)))
             .collect::<Vec<_>>();
         if badges.is_empty() {return false.into();}
-        Value::watch(badges, async |badges| {
+        Watch::new(badges, async |badges| {
             let mut waits = badges.iter_mut().map(|badge| Box::pin(badge.get_mut().changed()))
                 .collect::<Vec<_>>();
-            Task::select(&mut waits).await;
-        }, |badges, _| badges.iter().fold(false, |visible, badge| badge.borrow_mut().value() || visible))
+            ChangeHandler::wait(&mut waits).await;
+        }, |badges| {
+            let mut visible = false;
+            for badge in badges {visible |= badge.borrow_mut().value();}
+            visible
+        })
     }
 
-    pub fn picker(&self, ctx: &Context, badge: fn(&Air, &Hardware) -> Value<bool>) -> Page {
+    pub fn picker(&self, ctx: &Context, badge: fn(&Air, &Hardware) -> Watch<bool>) -> Page {
         let accounts = self.clone();
         let watchers = self.0.borrow().profiles.iter().map(|profile| (
             (ListWatch::new(profile.air.instances::<Profile>()),
@@ -62,17 +70,17 @@ impl Accounts {
             }).collect();
             let app = state.app.clone();
             drop(state);
-            PageType::display("Profiles", vec![Display::list(None, items, None)], None,
-                Bumper::Footer(Footer::stack(
+            Page::display("Profiles", vec![Display::list(None, items, None)], None,
+                Bumper::stack(
                     Some("Create"), Action::flow(Flow::new(vec![Accounts::create_page()])).get(),
                     Some(("Link".into(), Action::deferred_flow(move |_: &mut Context, theme: &Theme| {
                         Flow::new(vec![DeviceLink::scan(app.clone(), theme)])
                     }).get())),
-                )), Offset::Start)
+                ), Offset::Start)
         })
     }
 
-    pub fn picker_action(&self, badge: fn(&Air, &Hardware) -> Value<bool>) -> Action {
+    pub fn picker_action(&self, badge: fn(&Air, &Hardware) -> Watch<bool>) -> Action {
         let accounts = self.clone();
         Action::deferred_flow(move |ctx: &mut Context, _: &Theme| Flow::from(accounts.picker(ctx, badge)))
     }
@@ -98,7 +106,7 @@ impl Accounts {
                 move |ctx: &mut Context, _: &Theme| ctx.emit(AccountEvent::Create(visibility)),
             ))
         });
-        Page::from(PageType::form(vec![FormItem::enumerator("New Profile", vec![
+        Page::form(vec![FormItem::new("New Profile", crate::Input::enumerator((vec![
             (
                 "Private",
                 "Your profile details stay private. Others can personalize how you appear to them.",
@@ -107,16 +115,16 @@ impl Accounts {
                 "Public",
                 "Anyone can view your profile information. Updates are visible to other people.",
             ),
-        ])], Some(submit)))
+        ]).into_iter().map(|(title, data)| (title.to_string(), data.to_string())).collect()), crate::InputValidation::optional())], Some(submit))
     }
 
     pub fn load(ctx: &Context, app: String) -> Accounts {
         let key = format!("chk.accounts.v1.{}", ctx.air.me());
         let stored = match ctx.hardware.get_cache(&key) {
-            Some(Data::Text(value)) => serde_json::from_str::<StoredAccounts>(&value)
-                .expect("Invalid saved profiles"),
+            Some(value) => serde_json::from_str::<StoredAccounts>(
+                &String::try_from(value).unwrap(),
+            ).unwrap(),
             None => StoredAccounts {profiles: vec![(None, ProfileVisibility::Private)], selected: 0},
-            Some(_) => panic!("Invalid saved profile data"),
         };
         let profiles = stored.profiles.into_iter().map(|(secret, visibility)| {
             let air = match &secret {
@@ -135,9 +143,8 @@ impl Accounts {
     pub fn linking(&self, ctx: &Context) -> bool {
         let state = self.0.borrow();
         match ctx.hardware.get_cache(&format!("{}.linking", state.key)) {
-            Some(Data::Text(name)) => name == state.profiles[state.selected].air.me().to_string(),
+            Some(name) => String::try_from(name).unwrap() == state.profiles[state.selected].air.me().to_string(),
             None => false,
-            Some(_) => panic!("Invalid profile linking state"),
         }
     }
 }
@@ -298,16 +305,13 @@ struct Account {
 }
 impl Account {
     pub fn item(&self, index: usize, current: bool, badge: bool) -> ListItem {
-        let public = match self.visibility {
-            ProfileVisibility::Public => PublicProfile::find(&self.air, self.air.me()),
-            ProfileVisibility::Private => None,
-        };
-        let (label, avatar) = match public {
-            Some(profile) => {
+        let (label, avatar) = match self.visibility {
+            ProfileVisibility::Public => {
+                let profile = PublicProfile::me(&self.air);
                 let profile = profile.pending();
                 (profile.username.clone(), profile.avatar.clone())
             }
-            None => {
+            ProfileVisibility::Private => {
                 let profile = Profile::for_air(&self.air, self.air.me());
                 let profile = profile.pending();
                 (profile.username.clone(), profile.avatar.clone())
@@ -372,12 +376,3 @@ impl AccountState {
         Ok(())
     }
 }
-
-#[derive(Clone, Debug)]
-enum AccountEvent {Switch(usize), Create(ProfileVisibility), Import(DeviceLink)}
-impl Event for AccountEvent {
-    fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
-        for child in children {*child.event = Some(self.clone());}
-    }
-}
-

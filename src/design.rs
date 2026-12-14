@@ -1,20 +1,17 @@
-use ptsd::task::{LocalTask, Task};
 use prism::{Context, drawable::{Drawable, LayoutTree}};
-use prism::events::{ChangeHandler, DynEvent, ListenFuture, ListenCallback, WindowEvent};
+use prism::events::{DynEvent, ListenFuture, ListenCallback, WindowEvent};
 use prism::hardware::{Image, Player};
 use ptsd::content::Content;
 pub use ptsd::input::ComposerDraft;
 use uuid::Uuid;
 
-use std::{collections::BTreeMap, future::Future, ops::{Deref, DerefMut}, rc::Rc};
+use std::ops::{Deref, DerefMut};
 
-use crate::{DeferredAction, State, FormValidState, FormValues, Watcher};
+use crate::{State, FormValidState, FormValues};
 use crate::form::FormQuery;
 use crate::design_system::{
-    Theme, PlaybackBadge, AvatarContent, Footer, Header, PageEvent,
+    Theme, PlaybackBadge, AvatarContent, Bumper, Header, PageEvent,
 };
-
-type PageTask = LocalTask<Rc<dyn Fn(&mut Context, &mut PageView)>>;
 
 pub trait InputControl: Drawable {
     fn state(&self) -> State;
@@ -26,7 +23,7 @@ pub trait PageSurface: Drawable + dyn_clone::DynClone {
     fn content(&self) -> &Content;
     fn content_mut(&mut self) -> &mut Content;
     fn set_header(&mut self, theme: &Theme, header: Header);
-    fn set_footer(&mut self, theme: &Theme, footer: Option<Footer>);
+    fn set_footer(&mut self, theme: &Theme, footer: Option<Bumper>);
     fn disable_actions(&mut self, disabled: bool);
     fn composer_state(&mut self) -> Option<(Uuid, bool)>;
     fn composer_draft(&mut self) -> Option<ComposerDraft> {None}
@@ -145,7 +142,6 @@ pub struct PageView {
     activation: Option<Box<dyn ptsd::utils::Callback>>,
     activate: bool,
     focused: bool,
-    tasks: BTreeMap<Uuid, PageTask>,
 }
 impl PageView {
     pub fn new(
@@ -155,7 +151,7 @@ impl PageView {
     ) -> Self {
         let mut page = PageView {
             surface: widget, identity, events: on_event, activate: on_show.is_some(),
-            activation: on_show, focused: true, tasks: BTreeMap::new(),
+            activation: on_show, focused: true,
         };
         if let Some(on_create) = on_create {on_create(&mut page, ctx);}
         page
@@ -163,35 +159,7 @@ impl PageView {
     pub fn identity(&self) -> Option<&str> {self.identity.as_deref()}
     pub fn focused(&self) -> bool {self.focused}
 
-    pub fn spawn<T: Clone + 'static>(
-        &mut self, future: impl Future<Output = T> + 'static,
-        complete: impl Fn(&mut Context, &mut PageView, T) + 'static,
-    ) -> Uuid {
-        let id = Uuid::new_v4();
-        self.tasks.insert(id, Task::defer(async move {
-            let result = future.await;
-            Rc::new(move |ctx: &mut Context, page: &mut PageView| complete(ctx, page, result.clone()))
-                as Rc<dyn Fn(&mut Context, &mut PageView)>
-        }));
-        id
-    }
-    pub fn pending(&self, id: Uuid) -> bool {self.tasks.contains_key(&id)}
-    pub fn cancel(&mut self, id: Uuid) {self.tasks.remove(&id);}
-
-    pub fn watch<W: Watcher>(&mut self, ctx: &mut Context, mut watcher: W, update: impl Fn(&mut Context, &mut PageView, W::Output) + Clone + 'static) {
-        let (value, future) = watcher.observe(ctx);
-        let next = update.clone();
-        self.spawn(future, move |ctx, page, (changed, watcher)| {
-            if changed.is_some() {page.watch(ctx, watcher, next.clone());}
-        });
-        update(ctx, self, value);
-    }
     pub fn handle_event(&mut self, ctx: &mut Context, event: &dyn DynEvent) -> bool {
-        if let Some(action) = event.downcast_ref::<DeferredAction>() {
-            let action = action.clone();
-            self.spawn(async move {action.complete().await}, |ctx, _, mut callback| callback(ctx));
-            return true;
-        }
         if let Some(query) = event.downcast_ref::<FormQuery>() {
             self.surface.event(ctx, &LayoutTree::default(), Box::new(query.clone()));
         }
@@ -209,9 +177,10 @@ impl PageView {
         } else {false};
         consumed || event.is::<FormQuery>()
     }
+    #[allow(clippy::too_many_arguments, reason = "Page configuration uses direct arguments.")]
     pub fn refresh(
         &mut self, ctx: &mut Context, theme: &Theme, mut content: Content,
-        header: Header, footer: Option<Footer>, events: Option<Box<dyn PageEvent>>,
+        header: Header, footer: Option<Bumper>, events: Option<Box<dyn PageEvent>>,
         activation: Option<Box<dyn ptsd::utils::Callback>>,
     ) {
         content.retain_scroll_from(ctx, self.content());
@@ -244,7 +213,6 @@ impl Controller for PageView {
         if self.identity.is_none() {return;}
         self.content_mut().retain_identity(old.content());
         self.surface.retain_state(ctx, old.surface.as_ref());
-        // Tasks and lifecycle closures must remain paired; new pages create their own tasks.
     }
     fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
         if self.handle_event(ctx, event.as_ref()) {vec![]} else {vec![event]}
@@ -258,31 +226,14 @@ impl Controller for PageView {
                     if let Some(callback) = &mut target.activation {callback(ctx);}
                 }) as ListenCallback<dyn Controller>;
             }
-            let view: ListenFuture<'_, PageView> = Box::pin(async {
-                let callback = self.surface.changed().await;
-                Box::new(move |target: &mut PageView, ctx: &mut Context| {
-                    callback(target.surface.as_mut().as_any_mut(), ctx);
-                }) as ListenCallback<PageView>
-            });
-            let tasks: ListenFuture<'_, PageView> = Box::pin(async {
-                let waits = self.tasks.iter().map(|(id, task)| {
-                    let id = *id;
-                    // A canceled listener must leave the stored result readable next time.
-                    let task = task.clone();
-                    Box::pin(async move {
-                        let complete = task.await.unwrap();
-                        Box::new(move |page: &mut PageView, ctx: &mut Context| {
-                            if page.tasks.remove(&id).is_some() {complete(ctx, page);}
-                        }) as ListenCallback<PageView>
-                    }) as ListenFuture<'_, PageView>
-                }).collect();
-                ChangeHandler::select(waits).await
-            });
-            let callback = ChangeHandler::select(vec![view, tasks]).await;
+            let callback = self.surface.changed().await;
             Box::new(move |target: &mut dyn Controller, ctx: &mut Context| {
-                callback(target.downcast_mut::<PageView>().unwrap(), ctx);
+                callback(target.downcast_mut::<PageView>().unwrap().surface.as_mut().as_any_mut(), ctx);
             }) as ListenCallback<dyn Controller>
         })
+    }
+    fn before_navigation(&mut self, ctx: &mut Context, event: &ptsd::navigation::NavigationEvent) -> bool {
+        !self.handle_event(ctx, event)
     }
 }
 

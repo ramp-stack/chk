@@ -1,11 +1,8 @@
-use ptsd::task::{LocalTask, Task};
-use prism::air::{Instance, Name};
-use prism::events::{ChildEvent, Event};
+use prism::air::{Contract, Instance, Name};
 use prism::hardware::Data;
 use ptsd::navigation::NavigationEvent;
 use uuid::Uuid;
-
-use std::{cell::Cell, fmt, future::Future, rc::Rc};
+use ptsd::selection::{SelectionChange, SelectionEvent, SelectorItem};
 
 use crate::blocking::{Block, BlockAction};
 use crate::design_system::{
@@ -14,40 +11,10 @@ use crate::design_system::{
 use crate::flow::Flow;
 use crate::items::AvatarPurpose;
 use crate::messages::{
-    ChatRoom, ChatRoomAction, ContactNotificationState, ArchivedChat, MessageContent, RoomNotificationState,
+    ChatRoom, ChatRoomAction, ArchivedChat, MessageContent,
 };
-use crate::profiles::Profile;
-use crate::{ContactInvitations, Display, FormComplete, Page, ProfileFeature};
-
-type DeferredCallback = LocalTask<Box<dyn ptsd::utils::Callback>>;
-
-#[derive(Clone, Debug)]
-pub struct ActionPresentation {
-    pub label: String,
-    pub active: Option<String>,
-    pub icon: Icons,
-    pub on_click: Box<dyn Callback>,
-}
-
-#[derive(Clone)]
-pub struct DeferredAction(DeferredCallback);
-impl DeferredAction {
-    pub fn new(future: impl Future<Output = Box<dyn ptsd::utils::Callback>> + 'static) -> Self {
-        DeferredAction(Task::defer(future))
-    }
-
-    pub async fn complete(&self) -> Box<dyn ptsd::utils::Callback> {self.0.clone().await.unwrap()}
-}
-impl fmt::Debug for DeferredAction {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("DeferredAction")
-    }
-}
-impl Event for DeferredAction {
-    fn pass(&self, _: &mut Context, children: &mut [ChildEvent<'_, Self>]) {
-        for child in children {*child.event = Some(self.clone());}
-    }
-}
+use crate::profile::Profile;
+use crate::{ContactInvitations, Display, Page, ProfileFeature};
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -61,6 +28,11 @@ pub enum Action {
 }
 
 impl Action {
+    pub fn select(id: Uuid, item: impl Into<SelectorItem>, key: impl Into<String>) -> Box<dyn Callback> {
+        let event = SelectionEvent(id, SelectionChange::Select(item.into(), key.into()));
+        Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(event.clone()))
+    }
+
     pub fn messaging_restriction() -> Action {
         Action::Custom {action: Box::new(|ctx: &mut Context, theme: &Theme| {
             (Flow::new(vec![Page::messaging_restriction(ctx)]).build(ctx, theme))(ctx, theme);
@@ -88,9 +60,9 @@ impl Action {
             }));
         });
         Action::Flow {
-            flow: Flow::new(vec![Page::Static(Box::new(crate::PageType::scan_qr(
+            flow: Flow::new(vec![crate::Page::scan_qr(
                 instructions, None, on_find,
-            )))]),
+            )]),
         }
     }
 
@@ -150,67 +122,9 @@ impl Action {
         }
     }
 
-    pub fn mute(ctx: &mut Context, room: &Instance<ChatRoom>, muted: bool) -> Action {
-        let data = room.pending();
-        let (kind, target, avatar) = if data.is_group() {
-            let details = data.group_details();
-            ("group", details.name, details.photo)
-        } else {
-            let me = ctx.air.me();
-            let name = data.members.iter().copied().find(|name| *name != me).unwrap_or(me);
-            let profile = Profile::from_name(ctx, name);
-            let profile = profile.pending().visible(ctx);
-            (if name == me { "chat" } else { "user" }, if name == me {
-                format!("{} (You)", profile.username)
-            } else {profile.username.clone()}, profile.avatar.clone())
-        };
-        let room = room.clone();
-        let (label, past_action, icon, style) = if muted {
-            ("Mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
-        } else {("Unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
-        Action::Flow {
-            flow: Flow::action_target(
-                (&format!("{label} {kind}"),
-                    &format!("Are you sure you want to {} {target}?", label.to_lowercase())),
-                Display::avatar(avatar, AvatarPurpose::Custom {icon, style}),
-                (label, Action::Custom {
-                    action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                        RoomNotificationState::set_muted(ctx, &room, muted);
-                    }),
-                }),
-                ("Cancel", Action::None),
-                Some((if muted {"Notifications muted"} else {"Notifications unmuted"},
-                    &format!("{target} has been {past_action}."))),
-            ),
-        }
-    }
-
-    pub fn mute_profile(ctx: &Context, profile: &Instance<Profile>, muted: bool) -> Action {
-        let name = profile.pending().name.unwrap();
-        let is_me = name == ctx.air.me();
-        let profile = profile.clone();
-        let (label, past_action, icon, style) = if muted {
-            ("Mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
-        } else {("Unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
+    pub fn mute<C: Contract>(instance: Instance<C>, muted: bool) -> Action {
         Action::Custom {
-            action: Box::new(move |ctx: &mut Context, theme: &Theme| {
-                let profile = profile.pending().visible(ctx);
-                let target =
-                    if is_me {format!("{} (You)", profile.username)} else {profile.username.clone()};
-                Flow::action_target(
-                    (&format!("{label} {}", if is_me {"chat"} else {"user"}),
-                        &format!("Are you sure you want to {} {target}?", label.to_lowercase())),
-                    Display::avatar(profile.avatar.clone(), AvatarPurpose::Custom {icon, style}),
-                    (label, Action::Custom {
-                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                            ContactNotificationState::set_muted(ctx, name, muted);
-                        }),
-                    }),
-                    ("Cancel", Action::None),
-                    Some((if muted {"Notifications muted"} else {"Notifications unmuted"},
-                        &format!("{target} has been {past_action}."))),
-                ).show(ctx, theme);
-            }),
+            action: Box::new(move |_: &mut Context, _: &Theme| instance.notify(!muted)),
         }
     }
 
@@ -276,7 +190,7 @@ impl Action {
                     None => ChatRoom::create(ctx, vec![name]),
                 };
                 let mut flow = Flow::new(vec![Page::messaging(
-                    ctx, &invitations, room, None, features.clone(), crate::ChatInfo::Show,
+                    ctx, &invitations, room, None, features.clone(),
                 )]);
                 (flow.build(ctx, theme))(ctx, theme);
             }),
@@ -287,42 +201,20 @@ impl Action {
         Action::Share { data: invitations.contact_url(name) }
     }
 
-    pub fn leave_group(room: Instance<ChatRoom>, cancelled: Rc<Cell<bool>>) -> Action {
-        let decided = Rc::new(Cell::new(false));
+    pub fn leave_group(mut room: Instance<ChatRoom>) -> Action {
         Action::Custom {
-            action: Box::new(move |ctx: &mut Context, theme: &Theme| {
-                if cancelled.get() || decided.replace(true) {return;}
-                let data = room.pending();
-                if !data.is_group() || !data.members.contains(&ctx.air.me()) {return;}
-                drop(data);
-                let owner = ctx.air.me();
-                let save = ArchivedChat::capture(ctx, &room).save(ctx);
-                let mut room = room.clone();
-                let cancelled = cancelled.clone();
-                let decided = decided.clone();
-                FormComplete::pending(async move {
-                    if let Err(error) = save.await {
-                        decided.set(false);
-                        return FormComplete::Error(format!("Could not save this conversation: {error}"));
-                    }
-                    FormComplete::Action(Action::Custom {
-                        action: Box::new(move |ctx: &mut Context, _: &Theme| {
-                            if cancelled.get() || ctx.air.me() != owner {return;}
-                            if room.pending().members.contains(&owner) {
-                                room.send(ChatRoomAction::LeaveGroup);
-                            }
-                            room.notify(false);
-                            ctx.emit(NavigationEvent::Root(None));
-                        }),
-                    })
-                }).run(ctx, theme);
+            action: Box::new(move |ctx: &mut Context, _: &Theme| {
+                ArchivedChat::capture(ctx, &room).save(ctx);
+                room.send(ChatRoomAction::LeaveGroup);
+                room.notify(false);
+                ctx.emit(NavigationEvent::Root(None));
             }),
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct ActionItem(Action, String, Option<String>, Icons);
+pub struct ActionItem(pub Action, pub String, pub Option<String>, pub Icons);
 impl ActionItem {
     pub fn format_label(label: &str) -> String {
         let mut output = String::with_capacity(label.len());
@@ -352,31 +244,47 @@ impl ActionItem {
 
     pub fn leave_group(room: Instance<ChatRoom>) -> ActionItem {
         ActionItem(Action::deferred_flow(move |_: &mut Context, _: &Theme| {
-            let details = room.pending().group_details();
-            let cancelled = Rc::new(Cell::new(false));
+            let details = room.pending().group.clone().unwrap();
             Flow::action_target(
                 ("Leave group", &format!("Are you sure you want to leave {}?", details.name)),
                 Display::avatar(details.photo, AvatarPurpose::Custom {
                     icon: Icons::Leave, style: AvatarIconStyle::Danger,
                 }),
-                ("Leave group", Action::leave_group(room.clone(), cancelled.clone())),
-                ("Cancel", Action::custom(move |_: &mut Context, _: &Theme| cancelled.set(true))),
+                ("Leave group", Action::leave_group(room.clone())),
+                ("Cancel", Action::None),
                 None,
             )
         }), "Leave Group".into(), None, Icons::Leave)
     }
 
     pub fn mute(ctx: &mut Context, room: Instance<ChatRoom>) -> Self {
-        let muted = RoomNotificationState::is_muted_for(&ctx.air, &room);
-        let (label, icon) =
-            if muted { ("Unmute group", Icons::Unmute) } else { ("Mute group", Icons::Mute) };
-        ActionItem(Action::mute(ctx, &room, !muted), label.into(), None, icon)
-    }
-
-    pub fn mute_profile(ctx: &Context, profile: &Instance<Profile>) -> Self {
-        let muted = ContactNotificationState::is_muted_for(&ctx.air, profile.pending().name.unwrap());
-        let (label, icon) = if muted { ("Unmute", Icons::Unmute) } else { ("Mute", Icons::Mute) };
-        ActionItem(Action::mute_profile(ctx, profile, !muted), label.into(), None, icon)
+        let mute = room.notifications_enabled();
+        let data = room.pending();
+        let (kind, target, avatar) = if data.group.is_some() {
+            let details = data.group.clone().unwrap();
+            ("group", details.name, details.photo)
+        } else {
+            let me = ctx.air.me();
+            let name = data.members.iter().copied().find(|name| *name != me).unwrap_or(me);
+            let profile = Profile::from_name(ctx, name);
+            let profile = profile.pending().visible(ctx);
+            (if name == me { "chat" } else { "user" }, if name == me {
+                format!("{} (You)", profile.username)
+            } else {profile.username.clone()}, profile.avatar.clone())
+        };
+        drop(data);
+        let (label, past_action, icon, style) = if mute {
+            ("Mute", "muted", Icons::Mute, AvatarIconStyle::Danger)
+        } else {("Unmute", "unmuted", Icons::Unmute, AvatarIconStyle::Success)};
+        ActionItem(Action::Flow {flow: Flow::action_target(
+            (&format!("{label} {kind}"),
+                &format!("Are you sure you want to {} {target}?", label.to_lowercase())),
+            Display::avatar(avatar, AvatarPurpose::Custom {icon, style}),
+            (label, Action::mute(room, mute)),
+            ("Cancel", Action::None),
+            Some((if mute {"Notifications muted"} else {"Notifications unmuted"},
+                &format!("{target} has been {past_action}."))),
+        )}, if kind == "group" {format!("{label} group")} else {label.to_owned()}, None, icon)
     }
 
     pub fn copy_message(ctx: &mut Context, content: &MessageContent) -> Option<Self> {
@@ -403,14 +311,6 @@ impl ActionItem {
     }
 
     pub fn icon_action(&self) -> (Icons, Box<dyn Callback>) {(self.3, self.0.get())}
-
-    pub fn presentation(&self) -> ActionPresentation {
-        ActionPresentation {
-            label: ActionItem::format_label(&self.1),
-            active: self.2.as_deref().map(ActionItem::format_label), icon: self.3,
-            on_click: self.0.get(),
-        }
-    }
 
     pub fn block_profile(ctx: &mut Context, profile: &Instance<Profile>) -> Self {
         let name = profile.pending().name.unwrap();

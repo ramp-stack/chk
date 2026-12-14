@@ -9,7 +9,7 @@ use crate::design_system::{
     AvatarContent, AvatarIconStyle, AvatarView, Context, FormEvent, Icons, Theme,
 };
 use crate::items::Action;
-use crate::{Bumper, Display, Flow, ListItem, Offset, Page, PageType, State};
+use crate::{Bumper, Display, Flow, ListItem, Offset, Page, State};
 
 #[derive(Debug, Clone)]
 pub enum AvatarEvent {Pick(Uuid), Upload(Uuid), Set(Uuid, AvatarContent)}
@@ -56,8 +56,8 @@ impl AvatarInput {
     pub fn content(&self) -> &AvatarContent {self.avatar.content()}
 
     pub fn picker(theme: &Theme, id: Uuid) -> Flow {
-        let items = AvatarInput::options(theme).iter().filter_map(|asset| {
-            let content = AvatarContent::image(theme.image(asset)?);
+        let items = AvatarInput::options(theme).iter().map(|asset| {
+            let content = AvatarContent::image(theme.image(asset).unwrap());
             let label = Path::new(asset).file_name().unwrap().to_str().unwrap()
                 .split(|c: char| matches!(c, '-' | '_' | '.') || c.is_whitespace())
                 .filter(|word| !word.is_empty()).map(|word| {
@@ -71,16 +71,16 @@ impl AvatarInput {
                     ctx.emit(AvatarEvent::Set(id, selected.clone()));
                 }));
             });
-            Some(ListItem::avatar(content, &label, "", None, Some(action), false, None))
+            ListItem::avatar(content, &label, "", None, Some(action), false, None)
         }).collect();
-        Flow::new(vec![Page::Static(Box::new(PageType::display(
+        Flow::new(vec![Page::display(
             "Profile photo", vec![Display::list(None, items, None)], None,
             Bumper::custom("Upload photo", Action::custom(move |ctx: &mut Context, _: &Theme| {
                 ctx.emit(NavigationEvent::reset_with_fn(move |ctx: &mut Context| {
                     ctx.emit(AvatarEvent::Upload(id));
                 }));
             })), Offset::Start,
-        )))])
+        )])
     }
 }
 
@@ -95,11 +95,7 @@ impl AvatarInput {
     pub fn on_avatar_event(&mut self, ctx: &mut Context, event: AvatarEvent) -> Vec<Box<dyn DynEvent>> {
         match event {
             AvatarEvent::Pick(id) if id == self.id => {
-                if AvatarInput::options(&self.theme).is_empty() {
-                    self.picked = Some(ctx.hardware.pick::<Image>());
-                } else {
-                    AvatarInput::picker(&self.theme, id).build(ctx, &self.theme)(ctx, &self.theme);
-                }
+                AvatarInput::picker(&self.theme, id).build(ctx, &self.theme)(ctx, &self.theme);
             }
             AvatarEvent::Upload(id) if id == self.id => self.picked = Some(ctx.hardware.pick::<Image>()),
             AvatarEvent::Set(id, content) if id == self.id => {
@@ -131,7 +127,7 @@ impl crate::Controller for AvatarInput {
     fn view_mut(&mut self) -> &mut dyn prism::drawable::Drawable {self.avatar.view_mut()}
     fn dispatch(&mut self, ctx: &mut Context, event: Box<dyn DynEvent>) -> Vec<Box<dyn DynEvent>> {
         if let Some(value) = event.downcast_ref::<AvatarEvent>() {return self.on_avatar_event(ctx, value.clone());}
-        if let Some(value) = event.downcast_ref::<FormEvent>() {return self.on_form_event(ctx, value.clone());}
+        if let Some(value) = event.downcast_ref::<FormEvent>() {return self.on_form_event(ctx, *value);}
         vec![event]
     }
     fn input_state(&self) -> Option<State> {Some(State::Avatar(self.content().clone()))}

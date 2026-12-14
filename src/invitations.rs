@@ -1,20 +1,15 @@
-use air::{DefaultResolver, Location, Resolver, Secret};
-use air::inbox::{Inbox, RequestType};
-use air::names::secp256k1::SecretKey;
-use air_server::Client;
-use ptsd::task::Task;
+pub use prism::service::ContractDelivery;
 use prism::{
-    air::{Air, Contract, Id, Instance, Name},
-    drawable::{Drawable},
+    air::Name,
+    drawable::Drawable,
     events::{ListenCallback, ListenFuture},
 };
 
 use std::{
     cell::RefCell, collections::{HashSet, VecDeque}, rc::Rc,
-    sync::Arc, time::Duration, future::Future, pin::Pin,
 };
 
-use crate::{Action, Context, Theme, Value};
+use crate::{Action, Context, Theme, Watch};
 use crate::blocking::Block;
 
 type InvitationParser<T> = Rc<dyn Fn(&str) -> Option<T>>;
@@ -42,7 +37,7 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
         Self {
             url: Rc::new(url), parse: Rc::new(parse), on_open: Rc::new(on_open),
             inbox: Rc::new(RefCell::new(InvitationInbox {
-                queue: VecDeque::new(), pending: HashSet::new(), changed: Value::shared(()),
+                queue: VecDeque::new(), pending: HashSet::new(), changed: Watch::shared(()),
             })),
         }
     }
@@ -66,149 +61,6 @@ impl<T: Clone + std::fmt::Debug + 'static> Invitations<T> {
     pub fn attach(&self, ctx: &Context) -> bool {
         let invitations = self.clone();
         ctx.hardware.listen_app_links(move |url| invitations.receive(url))
-    }
-}
-
-pub struct ContractDelivery;
-
-impl ContractDelivery {
-    pub fn mailbox(token: Id) -> Secret {
-        let key = SecretKey::from_array(*Id::hash(&("CHK.Invitation.Mailbox.v1", token))).unwrap();
-        serde_json::from_value(serde_json::json!({
-            "name": key.public_key().to_string(), "temporary": key, "path": [],
-        })).unwrap()
-    }
-
-    pub async fn publish<C: Contract>(mut instance: Instance<C>, publisher: Name, token: Id) {
-        while instance.confirmed().is_none() {instance.next().await;}
-        let mailbox = ContractDelivery::mailbox(token);
-        instance.share(mailbox.name());
-        let id = instance.id();
-        ContractDelivery::discover::<C>(ContractDelivery::connect().await, publisher, mailbox,
-            move |location| Id::hash(location) == id).await;
-    }
-
-    pub async fn receive_contract<C: Contract>(air: Air, sender: Name, token: Id, id: Id) -> Instance<C> {
-        if let Some(instance) = air.instances::<C>().list().remove(&id) {return instance;}
-        let delivery = async {
-            ContractDelivery::receive_from::<C>(air.clone(), ContractDelivery::connect().await, sender,
-                ContractDelivery::mailbox(token), move |location| Id::hash(location) == id).await
-        };
-        tokio::select! {
-            instance = ContractDelivery::observed::<C>(&air, id) => instance,
-            instance = delivery => instance,
-        }
-    }
-
-    pub async fn connect() -> Arc<Client> {
-        let identity = DefaultResolver::default().resolve(Name::orange_me(), None).await;
-        let mut delay = Duration::from_millis(250);
-        loop {
-            match Client::new((*identity).clone(), "wss").await {
-                Ok(client) => return Arc::new(client),
-                Err(error) => log::warn!("Shared invitation connection failed: {error}"),
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(10));
-        }
-    }
-
-    pub async fn receive_from<C: Contract>(
-        air: Air, client: Arc<Client>, sender: Name, mailbox: Secret,
-        accepts: impl Fn(&Location) -> bool + Send + 'static,
-    ) -> Instance<C> {
-        let location = ContractDelivery::discover::<C>(
-            client.clone(), sender, mailbox.clone(), accepts,
-        ).await;
-        ContractDelivery::receive_location::<C>(air, client, mailbox, location).await
-    }
-
-    pub async fn receive_location<C: Contract>(air: Air, client: Arc<Client>, sender: Secret, location: Location) -> Instance<C> {
-        let id = Id::hash(&location);
-        if let Some(instance) = air.instances::<C>().list().remove(&id) {return instance;}
-        let delivery = async {
-            ContractDelivery::relay(client, sender, air.me(), location).await;
-            std::future::pending::<()>().await;
-        };
-        tokio::select! {
-            instance = ContractDelivery::observed::<C>(&air, id) => instance,
-            _ = delivery => unreachable!("Delivery waits for the received contract"),
-        }
-    }
-
-    pub async fn observed<C: Contract>(air: &Air, id: Id) -> Instance<C> {
-        let mut instances = air.instances::<C>();
-        loop {
-            if let Some(instance) = instances.list().remove(&id) {return instance;}
-            instances.next().await;
-        }
-    }
-
-    pub async fn discover<C: Contract>(
-        client: Arc<Client>, sender: Name, mailbox: Secret,
-        accepts: impl Fn(&Location) -> bool + Send + 'static,
-    ) -> Location {
-        let mut resolver = DefaultResolver::default();
-        let mut inbox = Inbox::new(mailbox.clone()).unwrap();
-        inbox.process_notification(&mut resolver, sender).await;
-        let route = RequestType::Channel(sender);
-        let request = inbox.requests().remove(&route).unwrap();
-        let mut responses = client.send(request).await;
-        let mut seen = HashSet::new();
-        let mut candidates: Vec<Pin<Box<dyn Future<Output = Option<Location>> + Send>>> = vec![];
-        loop {
-            tokio::select! {
-                response = responses.recv(), if candidates.len() < 8 => {
-                    let response = response.expect("Shared invitation discovery transport stopped");
-                    if let Some((_, location)) = inbox.response(&mut resolver, route, response).await
-                        && location.server == Name::orange_me()
-                        && location.contract == C::id() && accepts(&location) && seen.insert(location)
-                    {
-                        candidates.push(Box::pin(ContractDelivery::authenticate::<C>(
-                            client.clone(), mailbox.clone(), location,
-                        )));
-                    }
-                    if let Some(request) = inbox.requests().remove(&route) {
-                        responses = client.send(request).await;
-                    }
-                }
-                candidate = Task::select(&mut candidates), if !candidates.is_empty() => {
-                    if let Some(Some(location)) = candidate {return location;}
-                }
-            }
-        }
-    }
-
-    pub async fn authenticate<C: Contract>(
-        client: Arc<Client>, mailbox: Secret, location: Location,
-    ) -> Option<Location> {
-        let mut instance = air::Instance::<C>::receive(mailbox, location).unwrap();
-        let responses = client.send(instance.start()).await;
-        let response = responses.recv().await.expect("Shared invitation verification transport stopped");
-        instance.response(&mut DefaultResolver::default(), response).await;
-        // Publishers confirm initialization before advertising a location; an empty first record is invalid.
-        instance.confirmed().is_some().then_some(location)
-    }
-
-    pub async fn relay(client: Arc<Client>, mailbox: Secret, recipient: Name, location: Location) {
-        let mut resolver = DefaultResolver::default();
-        let mut inbox = Inbox::new(mailbox).unwrap();
-        inbox.send(&mut resolver, recipient, location).await;
-        let mut pending = vec![];
-        loop {
-            for (route, request) in inbox.requests().into_iter().filter(|(route, _)| {
-                matches!(route, RequestType::Channel(name) | RequestType::Notifying(name)
-                    if *name == recipient)
-            }) {
-                let client = client.clone();
-                pending.push(Box::pin(async move {
-                    let responses = client.send(request).await;
-                    (route, responses.recv().await.expect("Shared invitation relay transport stopped"))
-                }));
-            }
-            let Some((route, response)) = Task::select(&mut pending).await else {return;};
-            inbox.response(&mut resolver, route, response).await;
-        }
     }
 }
 
@@ -242,15 +94,11 @@ impl<T: Clone + std::fmt::Debug + 'static> crate::Controller for InvitationLinks
             let inbox = self.inbox.clone();
             let received = async move {
                 let mut changed = inbox.borrow().changed.clone();
-                loop {
-                    if let Some((url, payload)) = {
-                        let mut inbox = inbox.borrow_mut();
-                        let received = inbox.queue.pop_front();
-                        if let Some((url, _)) = &received {inbox.pending.remove(url);}
-                        received
-                    } {return (url, payload);}
-                    changed.next().await;
-                }
+                while inbox.borrow().queue.is_empty() {changed.next().await;}
+                let mut inbox = inbox.borrow_mut();
+                let (url, payload) = inbox.queue.pop_front().unwrap();
+                inbox.pending.remove(&url);
+                (url, payload)
             };
             tokio::select! {
                 biased;
@@ -274,6 +122,23 @@ pub struct ContactInvitations {
 }
 
 impl ContactInvitations {
+    pub fn field(invitations: &ContactInvitations, input_id: uuid::Uuid, excluded: Vec<Name>, allow_self: bool) -> crate::FormItem {
+        let invitations = invitations.clone();
+        crate::FormItem {
+            title: "New contact".into(),
+            input: crate::Input::text(input_id, "AirName", None, false, None, Some(vec![
+                crate::FormAction::Paste, crate::FormAction::ScanQRCode("Scan an AirName QR code".into()),
+            ].into_iter().map(|action| action.get(input_id)).collect())),
+            validation: Box::new(crate::InputValidation::new(move |ctx: &mut Context, value: String| {
+                if value.trim().is_empty() {return crate::FormValidState::Invalid;}
+                match invitations.validate_contact(ctx, &value, &excluded, allow_self) {
+                    Ok(_) => crate::FormValidState::Valid,
+                    Err(error) => crate::FormValidState::InvalidWithData(error.into()),
+                }
+            })),
+        }
+    }
+
     pub fn new(invitations: Invitations<Name>) -> Self {
         ContactInvitations {invitations: Some(invitations)}
     }
@@ -305,5 +170,5 @@ impl ContactInvitations {
 struct InvitationInbox<T> {
     queue: VecDeque<(String, T)>,
     pending: HashSet<String>,
-    changed: Value<()>,
+    changed: Watch<()>,
 }

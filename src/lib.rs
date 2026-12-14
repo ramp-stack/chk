@@ -7,16 +7,14 @@ pub use ptsd::{Validate, Validator, Watched, layout::Offset, utils::{Timestamp, 
 use std::{fmt, rc::Rc};
 
 pub mod design_system;
-pub use design_system::{DesignSystem, Theme, Color, HeaderIcon, Icons, image};
+pub use design_system::{DesignSystem, Theme, Color, HeaderIcon, Icons, Bumper, image};
 
 pub mod invitations;
 pub use invitations::{Invitations, InvitationLinks, ContactInvitations, ContractDelivery};
 
-pub mod messaging;
-pub use messaging::ReceivedMedia;
-
 pub mod moderation;
 pub use moderation::{Moderation, ModerationConfig};
+pub use moderation::media::ReceivedMedia;
 
 pub mod listener;
 pub use listener::*;
@@ -28,12 +26,10 @@ pub mod form;
 pub use form::*;
 pub mod items;
 pub use items::*;
-pub mod page_type;
 pub mod page;
 pub use page::*;
 pub mod air;
 pub use air::*;
-pub use profiles::ProfileFeature;
 
 pub mod root;
 pub use root::{Root, RootInfo, RootIcon, ProfileMode};
@@ -63,7 +59,7 @@ pub trait App: Sized + 'static {
     fn keyboard(&self, _ctx: &Context, _theme: &Theme) -> Option<Box<dyn Drawable>> {None}
     fn terms(&self) -> Option<Vec<(String, String)>> {None}
     fn moderation() -> Option<ModerationConfig> {None}
-    fn media_filter(_ctx: &Context) -> Option<moderation::filtering::LocalFilter> {None}
+    fn media_filter(_ctx: &Context) -> Option<moderation::media::LocalFilter> {None}
 
     fn invitations(&self, _ctx: &mut Context) -> Option<Invitations<Self::Invitation>> {None}
 
@@ -95,7 +91,7 @@ pub struct Application<A: App> {
     inner: Box<dyn Drawable>,
     app: Option<Rc<A>>,
     invitations: Option<Invitations<A::Invitation>>,
-    ready: Value<bool>,
+    ready: Watch<bool>,
 }
 
 impl<A: App> Application<A> {
@@ -103,9 +99,9 @@ impl<A: App> Application<A> {
         let theme = app.theme();
         ctx.set_resource(theme.clone());
         if let Some(terms) = app.terms() {
-            let profile = profiles::Profile::me(ctx);
+            let profile = profile::Profile::me(ctx);
             if !TermsOfService::accepted(&profile, ctx.air.me()) {
-                let ready = Value::shared(false);
+                let ready = Watch::shared(false);
                 let mut resume = ready.clone();
                 let page = TermsOfService::page(ctx, profile, terms,
                     Box::new(move |_: &mut Context| resume.set(true)));
@@ -173,3 +169,9 @@ impl<A: App> crate::Controller for Application<A> {
         Box::pin(prism::events::ChangeHandler::select(waits))
     }
 }
+
+// Current WIPS:
+// Video playback
+// Camera capture
+// Account linking
+// Media Filtering

@@ -3,15 +3,14 @@ use prism::air::Name;
 use prism::drawable::Drawable;
 use ptsd::content::{ContentBuilder, ContentChildren, ContentEntry};
 use ptsd::layout::{Column, Offset, Padding, Size};
-use ptsd::selection::{SelectionChange, SelectionEvent, SelectorItem};
-use uuid::Uuid;
+use ptsd::selection::SelectorItem;
 
 use std::ops::Range;
 
 use crate::blocking::Block;
-use crate::design_system::{Callback, Color, Icons, ListItemView, Theme};
-use crate::profiles::Profile;
-pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number, Value};
+use crate::design_system::{Color, Icons, ListItemView, Theme};
+use crate::profile::Profile;
+pub use crate::design_system::{AvatarContent, AvatarIconStyle, Number, Watch};
 
 mod action;
 pub use action::*;
@@ -21,27 +20,6 @@ mod display;
 pub use display::*;
 mod input;
 pub use input::*;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ValueItem {
-    pub title: String,
-    pub data: String,
-}
-impl ValueItem {
-    pub fn new(title: &str, data: &str) -> Self {
-        ValueItem { title: title.to_string(), data: data.to_string() }
-    }
-
-    pub fn collection(ctx: &mut Context, theme: &Theme, items: Vec<ValueItem>) -> ContentChildren {
-        ContentChildren::deferred(ctx, Offset::Start, items.into_iter().map(|item| {
-            let theme = theme.clone();
-            let build: Box<dyn ContentBuilder> = Box::new(move |_: &mut Context, _: Range<usize>| {
-                vec![theme.table_row(&item.title, &item.data)]
-            });
-            (1, vec![], Some(build))
-        }).collect(), Column::center(0.0))
-    }
-}
 
 #[derive(Debug, Clone)]
 pub enum Item {
@@ -170,48 +148,3 @@ impl From<ListItem> for SelectorItem {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Selector {
-    pub id: Uuid,
-    pub label: String,
-    pub items: Vec<(SelectorItem, String)>,
-    pub selected: Vec<String>,
-    pub limit: usize,
-    pub actions: Vec<FormAction>,
-    pub chip_subtitles: bool,
-    pub sort_by_title: bool,
-}
-
-impl PartialEq for Selector {
-    fn eq(&self, other: &Self) -> bool {self.id == other.id}
-}
-
-impl Selector {
-    pub fn new<I: Into<SelectorItem>>(
-        id: Uuid, label: &str, items: Vec<(I, String)>, limit: usize,
-        actions: Vec<FormAction>, chip_subtitles: bool, sort_by_title: bool,
-    ) -> Selector {
-        Selector {
-            id, label: label.into(),
-            items: items.into_iter().map(|(item, key)| (item.into(), key)).collect(),
-            selected: vec![], limit, actions, chip_subtitles, sort_by_title,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments, reason = "Selector settings are supplied directly at construction.")]
-    pub fn with_preset<I: Into<SelectorItem>>(
-        id: Uuid, label: &str, items: Vec<(I, String)>, selected: Vec<String>, limit: usize,
-        actions: Vec<FormAction>, chip_subtitles: bool, sort_by_title: bool,
-    ) -> Selector {
-        Selector {
-            id, label: label.into(),
-            items: items.into_iter().map(|(item, key)| (item.into(), key)).collect(),
-            selected, limit, actions, chip_subtitles, sort_by_title,
-        }
-    }
-
-    pub fn select(id: Uuid, item: impl Into<SelectorItem>, key: impl Into<String>) -> Box<dyn Callback> {
-        let event = SelectionEvent(id, SelectionChange::Select(item.into(), key.into()));
-        Box::new(move |ctx: &mut Context, _: &Theme| ctx.emit(event.clone()))
-    }
-}

@@ -1,6 +1,6 @@
-use ptsd::task::Task;
 use prism::Context;
 use prism::air::{Contract, Id, Instance, Instances};
+use prism::events::ChangeHandler;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::future::{Future, ready};
 use std::pin::Pin;
 
 use crate::design_system::Theme;
-use crate::{PageBuilder, PageType};
+use crate::{PageBuilder, Page};
 
 type ContractUpdate<'a, C> = Pin<Box<dyn Future<Output = Option<Instance<C>>> + 'a>>;
 type WatchUpdate<W> = Pin<Box<dyn Future<Output = (Option<()>, W)>>>;
@@ -24,13 +24,13 @@ pub trait Watcher: Debug + Clone + 'static {
         // Prime deferred subscriptions before the final snapshot and retain them while hidden.
         let mut pending = Box::pin(async move {(watcher.next().await, watcher)});
         let pending: WatchUpdate<Self> =
-            match Task::try_poll(pending.as_mut()) {
+            match ChangeHandler::ready(pending.as_mut()) {
                 Some(update) => Box::pin(ready(update)), None => pending,
             };
         (self.get(ctx), pending)
     }
 }
-impl<T: Clone + PartialEq + Debug + 'static> Watcher for crate::Value<T> {
+impl<T: Clone + PartialEq + Debug + 'static> Watcher for crate::Watch<T> {
     type Output = T;
     async fn next(&mut self) -> Option<()> {self.changed().await; Some(())}
     fn get(&mut self, _: &mut Context) -> T {self.value()}
@@ -40,7 +40,7 @@ impl<W: Watcher> Watcher for Vec<W> {
     async fn next(&mut self) -> Option<()> {
         let mut waits = self.iter_mut().map(|watcher| Box::pin(watcher.next()))
             .collect::<Vec<_>>();
-        while let Some(update) = Task::select(&mut waits).await {
+        while let Some(update) = ChangeHandler::wait(&mut waits).await {
             if update.is_some() {return update;}
         }
         None
@@ -73,7 +73,7 @@ impl<C: Contract> Watcher for ListWatch<C> {
                 .map(|instance| Box::pin(async move {instance.next_snapshot().await; None})
                     as ContractUpdate<'_, C>).collect();
             waits.push(Box::pin(async move {Some(instances.next().await)}));
-            Task::select(&mut waits).await.unwrap()
+            ChangeHandler::wait(&mut waits).await.unwrap()
         };
         if let Some(instance) = added {self.current.get_mut().entry(instance.id()).or_insert(instance);}
         Some(())
@@ -99,7 +99,7 @@ macro_rules! impl_watcher_for_tuple {
                     $(Box::pin($value.next()),)+
                 ];
                 let mut waits = waits;
-                while let Some(update) = Task::select(&mut waits).await {
+                while let Some(update) = ChangeHandler::wait(&mut waits).await {
                     if update.is_some() {return update;}
                 }
                 None
@@ -175,7 +175,7 @@ impl<W: Watcher, F> Debug for Watching<W, F> {
         f.debug_tuple("Watching").field(&self.watcher).finish()
     }
 }
-impl<W: Watcher, F: FnMut(&mut Context, &Theme, W::Output) -> PageType + Clone + 'static>
+impl<W: Watcher, F: FnMut(&mut Context, &Theme, W::Output) -> Page + Clone + 'static>
     PageBuilder for Watching<W, F> {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<()>> + '_>> {
         Box::pin(async {
@@ -184,7 +184,7 @@ impl<W: Watcher, F: FnMut(&mut Context, &Theme, W::Output) -> PageType + Clone +
             update
         })
     }
-    fn build(&mut self, ctx: &mut Context, theme: &Theme) -> PageType {
+    fn build(&mut self, ctx: &mut Context, theme: &Theme) -> Page {
         self.pending = None;
         let (value, pending) = self.watcher.observe(ctx);
         self.pending = Some(Box::pin(async move {pending.await.0}));
