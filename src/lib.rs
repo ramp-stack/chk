@@ -1,6 +1,6 @@
 pub use ::air::{Contract, Id, Name, live::{Air, Instance}};
 pub use image::RgbaImage;
-pub use maverick_os::{Data, Hardware, Image};
+pub use maverick_os::{Data, Hardware, Image, Media};
 
 use std::{ops::{Bound, RangeBounds}, rc::Rc};
 
@@ -45,7 +45,6 @@ pub enum Value {
     Select(Vec<usize>),
     Data(Option<Data>),
     Gif(media::Gif),
-    Sticker(media::Sticker),
 }
 
 impl From<String> for Value {
@@ -74,7 +73,6 @@ impl Value {
             Value::Data(Some(Data::Media(media))) => media.duration().is_zero(),
             Value::Data(Some(Data::File(path))) => path.as_os_str().is_empty(),
             Value::Gif(gif) => gif.url.trim().is_empty(),
-            Value::Sticker(sticker) => sticker.bytes.is_empty(),
         }
     }
 }
@@ -94,10 +92,9 @@ pub enum Action {
     Paste,
     QrCodeScan,
     TakePhoto,
-    PickPhoto,
+    PickImage,
     PickVideo,
     PickGif,
-    PickSticker,
     Done,
     Cancel,
 }
@@ -141,10 +138,9 @@ impl Action {
             Action::Paste => "Paste",
             Action::QrCodeScan => "Scan QR",
             Action::TakePhoto => "Take photo",
-            Action::PickPhoto => "Pick photo",
+            Action::PickImage => "Pick image",
             Action::PickVideo => "Pick video",
             Action::PickGif => "Pick GIF",
-            Action::PickSticker => "Pick sticker",
             Action::Done => "Done",
             Action::Cancel => "Cancel",
         }
@@ -165,10 +161,9 @@ impl Action {
             Action::Paste
             | Action::QrCodeScan
             | Action::TakePhoto
-            | Action::PickPhoto
+            | Action::PickImage
             | Action::PickVideo
             | Action::PickGif
-            | Action::PickSticker
             | Action::Done
             | Action::Cancel => Ok(None),
         }
@@ -228,7 +223,7 @@ impl Get {
         Get::Avatar {
             label: label.into(),
             required,
-            solutions: vec![Action::PickPhoto, Action::TakePhoto],
+            solutions: vec![Action::PickImage, Action::TakePhoto],
         }
     }
 
@@ -282,6 +277,8 @@ pub enum Display {
         actions: Vec<(String, Action)>,
     },
     Avatar(Option<Image>),
+    Photo(Image),
+    Video(Media),
     QrCode(String),
     List {
         items: Vec<ListItem>,
@@ -323,6 +320,10 @@ impl Display {
     }
 
     pub fn avatar(image: Option<Image>) -> Display {Display::Avatar(image)}
+
+    pub fn photo(photo: Image) -> Display {Display::Photo(photo)}
+
+    pub fn video(video: Media) -> Display {Display::Video(video)}
 
     pub fn qr_code(data: impl Into<String>) -> Display {Display::QrCode(data.into())}
 

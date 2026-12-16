@@ -100,10 +100,7 @@ impl Orange {
                 ))
             })))],
             "Message",
-            vec![
-                Action::PickPhoto, Action::TakePhoto, Action::PickVideo,
-                Action::PickGif, Action::PickSticker,
-            ],
+            vec![Action::PickImage, Action::TakePhoto, Action::PickVideo, Action::PickGif],
             move |_, value| room.send_message(value),
         )
     }

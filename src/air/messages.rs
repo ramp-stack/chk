@@ -7,7 +7,7 @@ use std::{cmp::Reverse, collections::BTreeSet, rc::Rc};
 use crate::{
     Action, Activity, Attachment, Context, Data, Hardware, Image, ListItem, RgbaImage, Value,
     archived_chat::{ArchivedChat, RoomView},
-    media::{Gif, MessageContent, Photo, Sticker, SystemMessage},
+    media::{Gif, MessageContent, Photo, SystemMessage},
     profile::{Profile, PublicProfile},
 };
 
@@ -291,9 +291,8 @@ impl Message {
     pub fn copy_action(&self) -> Option<Action> {
         match &self.body {
             MessageContent::Text(text) => Some(Action::copy_text(text.clone())),
-            MessageContent::Photo(photo) => photo.to_image().ok().map(Action::copy_image),
-            MessageContent::Sticker(sticker) => {
-                Some(Action::copy_image(Attachment::to_image(&sticker.image)))
+            MessageContent::Photo(photo) | MessageContent::Sticker(photo) => {
+                photo.to_image().ok().map(Action::copy_image)
             }
             MessageContent::Gif(gif) => Some(Action::copy_text(gif.url.clone())),
             MessageContent::Video(_) | MessageContent::System(_) => None,
@@ -302,9 +301,8 @@ impl Message {
     pub fn share_action(&self) -> Option<Action> {
         match &self.body {
             MessageContent::Text(text) => Some(Action::share_text(text.clone())),
-            MessageContent::Photo(photo) => photo.to_image().ok().map(Action::share_image),
-            MessageContent::Sticker(sticker) => {
-                Some(Action::share_image(Attachment::to_image(&sticker.image)))
+            MessageContent::Photo(photo) | MessageContent::Sticker(photo) => {
+                photo.to_image().ok().map(Action::share_image)
             }
             MessageContent::Gif(gif) => Some(Action::share_text(gif.url.clone())),
             MessageContent::Video(_) | MessageContent::System(_) => None,
@@ -660,10 +658,6 @@ impl Room {
         self.instance.clone().send(ChatRoomAction::Send(Id::random(), MessageContent::Gif(gif.clone())));
         self.instance.clone().send(ChatRoomAction::Typing(false));
     }
-    pub fn send_sticker(&self, sticker: &Sticker) {
-        self.instance.clone().send(ChatRoomAction::Send(Id::random(), MessageContent::Sticker(sticker.clone())));
-        self.instance.clone().send(ChatRoomAction::Typing(false));
-    }
     pub fn send_message(&self, value: &Value) -> Result<(), String> {
         if !self.can_send() {return Err("You cannot send messages in this conversation.".into());}
         match value {
@@ -671,10 +665,6 @@ impl Room {
             Value::Data(Some(Data::Image(image))) => self.send_photo(image),
             Value::Gif(gif) => {
                 self.send_gif(gif);
-                Ok(())
-            }
-            Value::Sticker(sticker) => {
-                self.send_sticker(sticker);
                 Ok(())
             }
             _ => Err("Enter a message or attach media.".into()),

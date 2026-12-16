@@ -101,44 +101,6 @@ pub struct Video {
     pub duration_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Sticker {
-    pub bytes: Arc<[u8]>,
-    pub image: Arc<RgbaImage>,
-}
-
-impl Hash for Sticker {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.bytes.hash(state);
-        self.image.dimensions().hash(state);
-        self.image.as_raw().hash(state);
-    }
-}
-
-impl Serialize for Sticker {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD.encode(&self.bytes))
-    }
-}
-
-impl<'de> Deserialize<'de> for Sticker {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = String::deserialize(deserializer)?;
-        let bytes = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
-        let image = image::load_from_memory(&bytes).map_err(serde::de::Error::custom)?.into_rgba8();
-        Ok(Sticker {bytes: bytes.into(), image: Arc::new(image)})
-    }
-}
-
-impl Sticker {
-    pub fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
-        let image = image::load_from_memory(bytes.as_slice()).map(|image| image.into_rgba8()).ok()?;
-        Some(Sticker {bytes: bytes.into(), image: Arc::new(image)})
-    }
-
-    pub fn bytes(&self) -> &[u8] { &self.bytes }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Gif {
     pub id: String,
@@ -169,7 +131,7 @@ impl Gif {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageContent {
-    Text(String), Sticker(Sticker), Gif(Gif), Photo(Photo), Video(Video),
+    Text(String), Sticker(Photo), Gif(Gif), Photo(Photo), Video(Video),
     System(SystemMessage),
 }
 impl MessageContent {
