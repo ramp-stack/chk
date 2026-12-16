@@ -4,13 +4,9 @@ pub use maverick_os::{Data, Hardware, Image};
 
 use std::{ops::{Bound, RangeBounds}, rc::Rc};
 
-pub mod media;
-pub use media::*;
 pub mod air;
 pub use air::*;
-pub mod account;
-pub use account::*;
-pub mod orange;
+// pub mod orange;
 
 pub trait App {
     fn name() -> &'static str;
@@ -31,7 +27,7 @@ pub struct Root {
     pub badge: bool,
     pub activity: Activity,
 }
-
+ 
 impl Root {
     pub fn icon(label: impl Into<String>, icon: impl Into<String>, badge: bool, activity: Activity) -> Root {
         Root {label: label.into(), image: RootImage::Icon(icon.into()), badge, activity}
@@ -484,7 +480,7 @@ impl Activity {
         match self {
             Activity::Collect {gets, ..} => Get::validate_all(gets, values),
             Activity::ViewAndEdit {items, ..} => Get::validate_all(items.iter().filter_map(|item| match item {
-                Item::Edit {get, ..} => Some(get),
+                Item::Edit(get, _) => Some(get),
                 Item::Display(_) => None,
             }), values),
             Activity::ViewAndInput {..} => Ok(values.first().is_some_and(|value| !value.is_empty())),
