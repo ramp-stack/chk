@@ -135,6 +135,17 @@ impl DeviceLink {
         Some(format!("chk-link-v3:{}", URL_SAFE_NO_PAD.encode(bytes)))
     }
 
+    pub fn is_valid(code: &str) -> bool {
+        code.trim().strip_prefix("chk-link-v3:")
+            .and_then(|rest| URL_SAFE_NO_PAD.decode(rest.trim()).ok())
+            .is_some_and(|bytes| bytes.len() == 64)
+    }
+
+    pub fn try_receive(air: Air, value: &str, app: String) -> Result<DeviceLink, String> {
+        if !DeviceLink::is_valid(value) {return Err("Scan a valid Link to device QR code.".into());}
+        Ok(DeviceLink::receive(air, value.trim(), app))
+    }
+
     pub fn completed(&self) -> bool {
         let state = self.0.borrow();
         state.contract.as_ref().is_some_and(|session| {

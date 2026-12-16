@@ -1,11 +1,15 @@
-use crate::{Attachment, RgbaImage};
-use serde_with::serde_as;
-use air::{Contract, Id, Metadata, Name};
+use air::{Contract, Id, Metadata, Name, live::{Air, Instance}};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use serde_with::serde_as;
 
-use air::live::{Air, Instance};
-use crate::media::{MessageContent, SystemMessage};
+use std::{cmp::Reverse, collections::BTreeSet, rc::Rc};
+
+use crate::{
+    Action, Activity, Attachment, Context, Data, Hardware, Image, ListItem, RgbaImage, Value,
+    archived_chat::{ArchivedChat, RoomView},
+    media::{Gif, MessageContent, Photo, Sticker, SystemMessage},
+    profile::{Profile, PublicProfile},
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Eq, Hash)]
 pub struct Message {
@@ -278,6 +282,34 @@ impl Message {
             if end < characters.len() {"…"} else {""}))
     }
     pub fn can_report(&self, viewer: Name) -> bool {self.author != viewer && self.body.notice().is_none()}
+    pub fn text(&self) -> &str {
+        match &self.body {
+            MessageContent::Gif(gif) => &gif.url,
+            _ => self.body.summary(),
+        }
+    }
+    pub fn copy_action(&self) -> Option<Action> {
+        match &self.body {
+            MessageContent::Text(text) => Some(Action::copy_text(text.clone())),
+            MessageContent::Photo(photo) => photo.to_image().ok().map(Action::copy_image),
+            MessageContent::Sticker(sticker) => {
+                Some(Action::copy_image(Attachment::to_image(&sticker.image)))
+            }
+            MessageContent::Gif(gif) => Some(Action::copy_text(gif.url.clone())),
+            MessageContent::Video(_) | MessageContent::System(_) => None,
+        }
+    }
+    pub fn share_action(&self) -> Option<Action> {
+        match &self.body {
+            MessageContent::Text(text) => Some(Action::share_text(text.clone())),
+            MessageContent::Photo(photo) => photo.to_image().ok().map(Action::share_image),
+            MessageContent::Sticker(sticker) => {
+                Some(Action::share_image(Attachment::to_image(&sticker.image)))
+            }
+            MessageContent::Gif(gif) => Some(Action::share_text(gif.url.clone())),
+            MessageContent::Video(_) | MessageContent::System(_) => None,
+        }
+    }
 }
 
 impl RoomReadState {
@@ -323,5 +355,334 @@ impl ChatRoom {
         self.messages(owner).filter(move |message| message.author != owner
             || matches!(message.body.notice(), Some(SystemMessage::Announcement {..})))
             .map(|message| message.id)
+    }
+    pub fn open(air: &Air, hardware: &Hardware, id: Id) -> Option<Room> {
+        air.instances::<ChatRoom>().list().into_values().find(|item| item.id() == id).map(|instance| {
+            let archive = ArchivedChat::load(air, id, hardware);
+            Room {air: air.clone(), instance, archive}
+        })
+    }
+    pub fn get(ctx: &Context, id: Id) -> Room {
+        ChatRoom::open(&ctx.air(), &ctx.hardware, id).unwrap()
+    }
+    pub fn save(ctx: &Context, id: Id, values: &[Value]) -> Result<(), String> {
+        ChatRoom::open(&ctx.air(), &ctx.hardware, id)
+            .ok_or_else(|| "Chat room not found.".to_string())?
+            .save_group(values)
+    }
+    pub fn list(air: &Air, hardware: &Hardware) -> Vec<Room> {
+        let mut rooms = air.instances::<ChatRoom>().list().into_values().filter_map(|instance| {
+            let archive = ArchivedChat::load(air, instance.id(), hardware);
+            let room = Room {air: air.clone(), instance, archive};
+            room.is_visible().then_some(room)
+        }).collect::<Vec<_>>();
+        rooms.sort_by(|a, b| Reverse(a.last_timestamp()).cmp(&Reverse(b.last_timestamp())).then_with(|| a.id().cmp(&b.id())));
+        rooms
+    }
+    pub fn has_unread(air: &Air, hardware: &Hardware) -> bool {
+        ChatRoom::list(air, hardware).into_iter().any(|room| room.has_unread())
+    }
+    pub fn direct(air: &Air, recipient: Name) -> Option<Room> {
+        ChatRoom::find_direct(air, recipient).map(|instance| Room {air: air.clone(), instance, archive: None})
+    }
+    pub fn start(air: &Air, recipients: Vec<Name>) -> Room {
+        Room {air: air.clone(), instance: ChatRoom::create(air, recipients), archive: None}
+    }
+    pub fn list_recent_messages(
+        ctx: &Context, open: impl Fn(&Context, Id) -> Activity + 'static,
+    ) -> Vec<ListItem> {
+        let open = Rc::new(open);
+        ChatRoom::list(&ctx.air(), &ctx.hardware).into_iter().map(|room| {
+            let room_id = room.id();
+            let open = open.clone();
+            ListItem {
+                title: room.title(),
+                subtitle: room.preview(),
+                secondary: room.badge_label(),
+                avatar: room.avatar(),
+                badge: room.has_unread(),
+                action: Some(Action::run("Open", move |ctx| Ok(Some(open(ctx, room_id))))),
+            }
+        }).collect()
+    }
+    pub fn list_contacts(
+        ctx: &Context, open: impl Fn(&Context, Name) -> Activity + 'static,
+    ) -> Vec<ListItem> {
+        Profile::contact_items(ctx, open)
+    }
+    pub fn search_items(
+        ctx: &Context, open: impl Fn(&Context, Id) -> Activity + 'static,
+    ) -> Vec<ListItem> {
+        let open = Rc::new(open);
+        let mut items = Vec::new();
+        for room in ChatRoom::list(&ctx.air(), &ctx.hardware) {
+            let title = room.title();
+            let avatar = room.avatar();
+            let room_id = room.id();
+            let previews = room.message_previews();
+            let subtitles: Vec<Option<String>> = if previews.is_empty() {vec![None]}
+                else {previews.into_iter().map(Some).collect()};
+            for subtitle in subtitles {
+                let open = open.clone();
+                items.push(ListItem {
+                    title: title.clone(),
+                    subtitle,
+                    secondary: None,
+                    avatar: avatar.clone(),
+                    badge: false,
+                    action: Some(Action::run("Open", move |ctx| Ok(Some(open(ctx, room_id))))),
+                });
+            }
+        }
+        items
+    }
+}
+
+#[derive(Clone)]
+pub struct Room {
+    air: Air,
+    instance: Instance<ChatRoom>,
+    archive: Option<Rc<ArchivedChat>>,
+}
+
+impl Room {
+    fn view(&self) -> RoomView<'_> {
+        RoomView::new(self.air.me(), self.instance.pending(), || self.archive.clone())
+    }
+    pub fn id(&self) -> Id {self.instance.id()}
+    pub fn instance(&self) -> Instance<ChatRoom> {self.instance.clone()}
+    pub fn is_visible(&self) -> bool {self.view().visible(self.air.me())}
+    pub fn is_group(&self) -> bool {self.view().group.is_some()}
+    pub fn is_accepted(&self) -> bool {self.acceptance() == Some(true)}
+    pub fn is_left(&self) -> bool {matches!(self.view(), RoomView::Left(_))}
+    pub fn is_muted(&self) -> bool {!self.instance.notifications_enabled()}
+    pub fn set_muted(&self, muted: bool) {self.instance.notify(!muted);}
+    pub fn acceptance(&self) -> Option<bool> {self.view().acceptance(self.air.me())}
+    pub fn can_send(&self) -> bool {!self.is_left() && self.view().can_send(&self.air)}
+    pub fn direct_contact(&self) -> Option<Name> {self.view().direct_contact(self.air.me())}
+    pub fn title(&self) -> String {
+        self.view().title(self.air.me(), |name| Profile::username(&self.air, name))
+    }
+    pub fn name(&self) -> String {self.title()}
+    pub fn members(&self) -> Vec<Name> {self.view().members.clone()}
+    pub fn member_count(&self) -> usize {self.view().members.len()}
+    pub fn member_labels(&self) -> Vec<String> {
+        let me = self.air.me();
+        self.view().members.iter().map(|member| {
+            let suffix = if *member == me {" (You)".into()}
+                else {format!(" ({})", Profile::short_name(*member))};
+            format!("{}{}", Profile::username(&self.air, *member), suffix)
+        }).collect()
+    }
+    pub fn list_members(
+        &self, open: impl Fn(&Context, Name) -> Activity + 'static,
+    ) -> Vec<ListItem> {
+        let me = self.air.me();
+        let open = Rc::new(open);
+        self.view().members.iter().map(|&member| {
+            let profile = Profile::get(&self.air, member);
+            let open = open.clone();
+            let title = if member == me {format!("{} (You)", profile.username)}
+                else {profile.username.clone()};
+            ListItem {
+                title,
+                subtitle: Some(Profile::short_name(member)),
+                secondary: None,
+                avatar: profile.avatar_image(),
+                badge: false,
+                action: Some(Action::run("Open", move |ctx| Ok(Some(open(ctx, member))))),
+            }
+        }).collect()
+    }
+    pub fn typing_names(&self) -> Vec<String> {
+        let me = self.air.me();
+        self.view().typing.iter().filter(|name| **name != me)
+            .map(|name| Profile::username(&self.air, *name)).collect()
+    }
+    pub fn avatar(&self) -> Option<Image> {
+        let me = self.air.me();
+        let view = self.view();
+        if let Some(group) = &view.group {
+            group.photo.as_ref().map(Attachment::to_image)
+        } else if let Some(contact) = view.direct_contact(me) {
+            Profile::get(&self.air, contact).avatar_image()
+        } else {None}
+    }
+    pub fn avatar_image(&self) -> Option<Image> {self.avatar()}
+    pub fn preview(&self) -> Option<String> {
+        let me = self.air.me();
+        let view = self.view();
+        if view.acceptance(me).is_none() {return Some("Message request".into());}
+        if matches!(view, RoomView::Left(_)) {return Some("You left this group".into());}
+        view.messages(me).next_back().map(|msg| {
+            msg.preview_with(me, view.group.is_some(), |name| Profile::username(&self.air, name))
+        })
+    }
+    pub fn badge_label(&self) -> Option<String> {
+        if self.acceptance().is_none() {Some("Request".into())}
+        else if self.is_muted() {Some("Muted".into())}
+        else {None}
+    }
+    pub fn status(&self) -> &'static str {
+        if self.is_left() {"Left group"}
+        else if self.is_muted() {"Muted"}
+        else {"Notifications enabled"}
+    }
+    pub fn request_text(&self) -> String {
+        match self.direct_contact() {
+            Some(name) => format!(
+                "{} ({}) wants to send you a message.",
+                Profile::username(&self.air, name),
+                Profile::short_name(name),
+            ),
+            None => format!("{} wants to send you a message.", self.title()),
+        }
+    }
+    pub fn last_timestamp(&self) -> u64 {
+        self.view().messages(self.air.me()).next_back().map_or(0, |msg| msg.timestamp)
+    }
+    pub fn has_unread(&self) -> bool {
+        if self.is_left() {return false;}
+        let owner = self.air.me();
+        let read_instance = RoomReadState::for_room(&self.air, self.instance.id());
+        let read = read_instance.pending();
+        let room = self.instance.pending();
+        RoomReadState::has_unread(&room, owner, Some(&read))
+    }
+    pub fn mark_read(&self) {
+        if self.is_left() || self.acceptance() != Some(true) {return;}
+        let owner = self.air.me();
+        let mut read_instance = RoomReadState::for_room(&self.air, self.instance.id());
+        let unread: Vec<Id> = {
+            let read = read_instance.pending();
+            let room = self.instance.pending();
+            RoomReadState::unread(&room, owner, Some(&read)).collect()
+        };
+        if !unread.is_empty() {read_instance.send(unread);}
+    }
+    pub fn messages(&self) -> Vec<Message> {
+        self.view().messages(self.air.me()).cloned().collect()
+    }
+    pub fn is_confirmed(&self, message: &Message) -> bool {
+        let me = self.air.me();
+        if let RoomView::Left(archive) = self.view() {
+            return message.author != me || archive.sent.contains(&message.id);
+        }
+        self.instance.confirmed()
+            .is_some_and(|room| room.messages(me).any(|stored| stored.id == message.id))
+    }
+    pub fn message_title(&self, message: &Message) -> &'static str {
+        if message.author == self.air.me() {"Sent message"} else {"Received message"}
+    }
+    pub fn message_info(&self, message: &Message) -> Vec<(String, String)> {
+        let me = self.air.me();
+        let mine = message.author == me;
+        let sender = if mine {"You".into()} else {Profile::username(&self.air, message.author)};
+        let mut rows = vec![("Sender".into(), sender)];
+        if mine {
+            let status = if self.is_confirmed(message) {"Sent"} else {"Sending…"};
+            rows.push(("Status".into(), status.into()));
+        }
+        rows.push(("Timestamp".into(), message.timestamp.to_string()));
+        rows
+    }
+    pub fn can_delete(&self, message: &Message) -> bool {
+        !self.is_left() && self.is_confirmed(message) && message.body.notice().is_none()
+    }
+    pub fn can_report(&self, message: &Message) -> bool {
+        self.is_confirmed(message) && message.can_report(self.air.me())
+    }
+    pub fn message_previews(&self) -> Vec<String> {
+        let me = self.air.me();
+        let view = self.view();
+        view.messages(me).rev().map(|msg| {
+            msg.preview_with(me, view.group.is_some(), |name| Profile::username(&self.air, name))
+        }).collect()
+    }
+    pub fn add_member(&self, member: Name) {
+        let already_member = {self.instance.pending().members.contains(&member)};
+        if already_member {return;}
+        PublicProfile::share_with(&self.air, member);
+        self.instance.share(member);
+        self.instance.clone().send(ChatRoomAction::AddMember(member));
+    }
+    pub fn rename(&self, name: &str) {
+        self.instance.clone().send(ChatRoomAction::RenameGroup(name.trim().to_string()));
+    }
+    pub fn set_photo(&self, image: &Image) -> Result<(), String> {
+        let rgba = Attachment::from_image(image)?;
+        self.instance.clone().send(ChatRoomAction::SetGroupPhoto(Some(rgba)));
+        Ok(())
+    }
+    pub fn save_group(&self, values: &[Value]) -> Result<(), String> {
+        let (current_photo, current_name) = {
+            let pending = self.instance.pending();
+            (
+                pending.group.as_ref().and_then(|group| group.photo.clone()),
+                pending.group.as_ref().map(|group| group.name.clone()).unwrap_or_default(),
+            )
+        };
+        match values.first() {
+            Some(Value::Data(Some(Data::Image(image)))) => {
+                let rgba = Attachment::from_image(image)?;
+                if current_photo.as_ref() != Some(&rgba) {
+                    self.instance.clone().send(ChatRoomAction::SetGroupPhoto(Some(rgba)));
+                }
+            }
+            Some(Value::Data(None)) if current_photo.is_some() => {
+                self.instance.clone().send(ChatRoomAction::SetGroupPhoto(None));
+            }
+            _ => {}
+        }
+        let Some(Value::String(name)) = values.get(1) else {
+            return Err("Enter a group name.".into());
+        };
+        let trimmed = name.trim();
+        if trimmed.is_empty() {return Err("Enter a group name.".into());}
+        if trimmed != current_name {self.rename(trimmed);}
+        Ok(())
+    }
+    pub fn send_text(&self, text: &str) -> Result<(), String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {return Err("Enter a message.".into());}
+        let content = MessageContent::Text(Gif::pasted_url(trimmed).unwrap_or_else(|| trimmed.to_string()));
+        self.instance.clone().send(ChatRoomAction::Send(Id::random(), content));
+        self.instance.clone().send(ChatRoomAction::Typing(false));
+        Ok(())
+    }
+    pub fn send_photo(&self, image: &Image) -> Result<(), String> {
+        let photo = Photo::from_image(image)?;
+        self.instance.clone().send(ChatRoomAction::Send(Id::random(), MessageContent::Photo(photo)));
+        self.instance.clone().send(ChatRoomAction::Typing(false));
+        Ok(())
+    }
+    pub fn send_gif(&self, gif: &Gif) {
+        self.instance.clone().send(ChatRoomAction::Send(Id::random(), MessageContent::Gif(gif.clone())));
+        self.instance.clone().send(ChatRoomAction::Typing(false));
+    }
+    pub fn send_sticker(&self, sticker: &Sticker) {
+        self.instance.clone().send(ChatRoomAction::Send(Id::random(), MessageContent::Sticker(sticker.clone())));
+        self.instance.clone().send(ChatRoomAction::Typing(false));
+    }
+    pub fn send_message(&self, value: &Value) -> Result<(), String> {
+        if !self.can_send() {return Err("You cannot send messages in this conversation.".into());}
+        match value {
+            Value::String(text) => self.send_text(text),
+            Value::Data(Some(Data::Image(image))) => self.send_photo(image),
+            Value::Gif(gif) => {
+                self.send_gif(gif);
+                Ok(())
+            }
+            Value::Sticker(sticker) => {
+                self.send_sticker(sticker);
+                Ok(())
+            }
+            _ => Err("Enter a message or attach media.".into()),
+        }
+    }
+    pub fn leave(&self, hardware: &Hardware) {
+        ArchivedChat::save(&self.air, &self.instance, hardware);
+        self.instance.notify(false);
+        self.instance.clone().send(ChatRoomAction::LeaveGroup);
     }
 }

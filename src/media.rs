@@ -1,6 +1,7 @@
 use air::{Id, Name};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{RgbaImage, ImageEncoder};
+use maverick_os::{Image, ImageFormat, Pixel};
 use serde_with::{SerializeAs, DeserializeAs};
 use serde::{Deserialize, Serialize, Serializer, Deserializer};
 
@@ -13,6 +14,21 @@ pub struct Attachment {
     pub name: String,
     pub media_type: String,
     pub bytes: Vec<u8>,
+}
+
+impl Attachment {
+    pub fn to_image(image: &RgbaImage) -> Image {
+        let pixels = image.pixels().map(|pixel| Pixel {
+            red: pixel[0], green: pixel[1], blue: pixel[2], alpha: pixel[3],
+        }).collect();
+        Image::new(image.dimensions(), pixels)
+    }
+
+    pub fn from_image(image: &Image) -> Result<RgbaImage, String> {
+        let (width, height) = image.dimensions;
+        let raw: Vec<u8> = image.iter().flat_map(|pixel| [pixel.red, pixel.green, pixel.blue, pixel.alpha]).collect();
+        RgbaImage::from_raw(width, height, raw).ok_or_else(|| "Invalid image dimensions".to_string())
+    }
 }
 
 impl SerializeAs<RgbaImage> for Attachment {
@@ -42,6 +58,15 @@ pub struct Photo {
 impl Photo {
     pub fn size(&self) -> (u32, u32) {self.jpeg.1}
     pub fn jpeg(&self) -> &[u8] { &self.jpeg.0 }
+    pub fn to_image(&self) -> Result<Image, String> {Image::read(self.jpeg())}
+
+    pub fn from_image(image: &Image) -> Result<Photo, String> {
+        let (width, height) = image.dimensions;
+        if width == 0 || height == 0 {return Err("Image dimensions cannot be zero".into());}
+        let mut bytes = Vec::new();
+        image.write(&mut bytes, ImageFormat::Jpeg)?;
+        Ok(Photo {jpeg: (bytes.into(), (width, height)), width, height})
+    }
 
     pub fn save_jpeg<S: Serializer>(jpeg: &JpegData, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD.encode(&jpeg.0))

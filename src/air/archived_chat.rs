@@ -1,8 +1,9 @@
-use air::{Id, Name};
+use air::{Id, Name, live::{Air, Instance, Ref}};
 use serde::{Deserialize, Serialize};
+
 use std::{collections::HashSet, ops::Deref, rc::Rc};
-use air::live::{Air, Instance, Ref};
-use crate::messages::ChatRoom;
+
+use crate::{Data, Hardware, messages::ChatRoom};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArchivedChat {
@@ -22,6 +23,19 @@ impl ArchivedChat {
         }
     }
     pub fn key(owner: Name, room: Id) -> String {format!("chk.left-group.v1.{owner}.{room}")}
+    pub fn save(air: &Air, room: &Instance<ChatRoom>, hardware: &Hardware) {
+        let archive = ArchivedChat::capture(air, room);
+        let key = ArchivedChat::key(air.me(), room.id());
+        if let Ok(json) = serde_json::to_string(&archive) {
+            let _ = hardware.set_cache(&key, &Data::Text(json));
+        }
+    }
+    pub fn load(air: &Air, room: Id, hardware: &Hardware) -> Option<Rc<ArchivedChat>> {
+        match hardware.get_cache(&ArchivedChat::key(air.me(), room)) {
+            Some(Data::Text(json)) => serde_json::from_str(&json).ok().map(Rc::new),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]

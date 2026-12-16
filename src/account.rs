@@ -1,7 +1,14 @@
 use air::{Secret, live::Air};
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, fmt, rc::Rc};
-use crate::{Display, link::ProfileVisibility, profile::{Profile, PublicProfile}};
+
+use std::{cell::RefCell, rc::Rc};
+
+use crate::{
+    Action, Data, Hardware, ListItem,
+    link::ProfileVisibility,
+    messages::ChatRoom,
+    profile::{Profile, PublicProfile},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredAccounts {
@@ -92,20 +99,67 @@ impl Accounts {
             ProfileVisibility::Public => PublicProfile::lookup(&account.air, account.air.me()).is_none(),
         }
     }
-}
-impl fmt::Debug for Accounts {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Accounts").field("count", &self.0.borrow().profiles.len()).finish()
+    pub fn load(air: &Air, app: impl Into<String>, hardware: &Hardware) -> Accounts {
+        let state = AccountState::load(air.clone(), app.into(), |key| {
+            match hardware.get_cache(key) {
+                Some(Data::Text(text)) => Some(text),
+                _ => None,
+            }
+        });
+        Accounts(Rc::new(RefCell::new(state)))
+    }
+    pub fn switch(&self, index: usize, hardware: &Hardware) -> Result<(), String> {
+        let len = {self.0.borrow().profiles.len()};
+        if index >= len {return Err("Profile not found".into());}
+        self.0.borrow_mut().update(index, None, |key, value| {
+            let _ = hardware.set_cache(key, &Data::Text(value));
+        });
+        Ok(())
+    }
+    pub fn create(&self, visibility: ProfileVisibility, hardware: &Hardware) {
+        self.0.borrow_mut().create_with(visibility, |key, value| {
+            let _ = hardware.set_cache(key, &Data::Text(value));
+        });
+    }
+    pub fn insert(&self, secret: Secret, visibility: ProfileVisibility, hardware: &Hardware) {
+        self.0.borrow_mut().insert_with(secret, visibility, |key, value| {
+            let _ = hardware.set_cache(key, &Data::Text(value));
+        });
+    }
+    pub fn profiles(&self, hardware: &Hardware) -> Vec<(usize, Profile, bool, bool)> {
+        let state = self.0.borrow();
+        state.profiles.iter().enumerate().map(|(index, account)| {
+            let profile = Profile::get(&account.air, account.air.me());
+            (index, profile, index == state.selected, ChatRoom::has_unread(&account.air, hardware))
+        }).collect()
+    }
+    pub fn has_other_unread(&self, hardware: &Hardware) -> bool {
+        let state = self.0.borrow();
+        state.profiles.iter().enumerate().any(|(index, account)| {
+            index != state.selected && ChatRoom::has_unread(&account.air, hardware)
+        })
+    }
+    pub fn profile_items(&self, hardware: &Hardware) -> Vec<ListItem> {
+        self.profiles(hardware).into_iter().map(|(index, profile, active, unread)| {
+            let switch_accounts = self.clone();
+            ListItem {
+                title: profile.username.clone(),
+                subtitle: Some(if active {"Active".into()} else {Profile::short_name(profile.name)}),
+                secondary: None,
+                avatar: profile.avatar_image(),
+                badge: unread,
+                action: Some(Action::run("Switch profile", move |ctx| {
+                    switch_accounts.switch(index, &ctx.hardware)?;
+                    Ok(None)
+                })),
+            }
+        }).collect()
     }
 }
-
 pub struct TermsOfService;
 impl TermsOfService {
     pub fn accepted(profile: &crate::profile::Profile, owner: crate::Name) -> bool {
         profile.name == owner && profile.terms_of_service_accepted
-    }
-    pub fn content(terms: Vec<(String, String)>) -> Vec<Display> {
-        terms.into_iter().flat_map(|(title, text)| [Display::Label(title), Display::Text(text)]).collect()
     }
     pub fn accept(air: &Air, owner: crate::Name) -> bool {
         if air.me() != owner {return false;}
