@@ -13,26 +13,28 @@ pub trait App {
 }
 
 #[derive(Clone)]
-pub enum RootImage {
-    Icon(String),
-    Avatar(Option<Image>),
+pub enum Root {
+    General {
+        label: String,
+        icon: String,
+        badge: bool,
+        activity: Activity,
+    },
+    Identity {
+        label: String,
+        airname: Name,
+        badge: bool,
+        activity: Activity,
+    },
 }
 
-#[derive(Clone)]
-pub struct Root {
-    pub label: String,
-    pub image: RootImage,
-    pub badge: bool,
-    pub activity: Activity,
-}
- 
 impl Root {
-    pub fn icon(label: impl Into<String>, icon: impl Into<String>, badge: bool, activity: Activity) -> Root {
-        Root {label: label.into(), image: RootImage::Icon(icon.into()), badge, activity}
+    pub fn general(label: impl Into<String>, icon: impl Into<String>, badge: bool, activity: Activity) -> Root {
+        Root::General {label: label.into(), icon: icon.into(), badge, activity}
     }
 
-    pub fn avatar(label: impl Into<String>, image: Option<Image>, badge: bool, activity: Activity) -> Root {
-        Root {label: label.into(), image: RootImage::Avatar(image), badge, activity}
+    pub fn identity(label: impl Into<String>, airname: Name, badge: bool, activity: Activity) -> Root {
+        Root::Identity {label: label.into(), airname, badge, activity}
     }
 }
 
@@ -520,9 +522,9 @@ pub struct ListItem {
     pub action: Option<Action>,
 }
 
-pub type ValidateFn = Rc<dyn Fn(&Value) -> Result<(), String>>;
-pub type FinishFn = Rc<dyn Fn(&Context, &[Value]) -> Result<Option<Activity>, String>>;
-pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
-pub type ActionFn = Rc<dyn Fn(&Context) -> Result<Option<Activity>, String>>;
-pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
-pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
+// pub type ValidateFn = Rc<dyn Fn(&Value) -> Result<(), String>>;
+// pub type FinishFn = Rc<dyn Fn(&Context, &[Value]) -> Result<Option<Activity>, String>>;
+// pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
+// pub type ActionFn = Rc<dyn Fn(&Context) -> Result<Option<Activity>, String>>;
+// pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
+// pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
