@@ -4,8 +4,6 @@ pub use maverick_os::{Data, Hardware, Image, Media};
 
 use std::{ops::{Bound, RangeBounds}, rc::Rc};
 
-pub mod air;
-pub use air::*;
 // pub mod orange;
 
 pub trait App {
@@ -90,7 +88,6 @@ pub enum Action {
     Copy(Data),
     Share(Data),
     Paste,
-    QrCodeScan,
     TakePhoto,
     PickImage,
     PickVideo,
@@ -128,15 +125,12 @@ impl Action {
 
     pub fn share_image(image: Image) -> Action {Action::Share(Data::Image(image))}
 
-    pub fn scan_qr() -> Action {Action::QrCodeScan}
-
     pub fn label(&self) -> &str {
         match self {
             Action::Open {label, ..} | Action::Run {label, ..} => label,
             Action::Copy(_) => "Copy",
             Action::Share(_) => "Share",
             Action::Paste => "Paste",
-            Action::QrCodeScan => "Scan QR",
             Action::TakePhoto => "Take photo",
             Action::PickImage => "Pick image",
             Action::PickVideo => "Pick video",
@@ -159,7 +153,6 @@ impl Action {
                 Ok(None)
             }
             Action::Paste
-            | Action::QrCodeScan
             | Action::TakePhoto
             | Action::PickImage
             | Action::PickVideo
@@ -176,6 +169,10 @@ pub enum Get {
         label: String,
         required: bool,
         solutions: Vec<Action>,
+        validate: Option<ValidateFn>,
+    },
+    ScanQr {
+        label: String,
         validate: Option<ValidateFn>,
     },
     Choice {
@@ -200,6 +197,10 @@ impl Get {
         label: impl Into<String>, required: bool, solutions: Vec<Action>, validate: Option<ValidateFn>,
     ) -> Get {
         Get::String {label: label.into(), required, solutions, validate}
+    }
+
+    pub fn scan_qr(label: impl Into<String>, validate: Option<ValidateFn>) -> Get {
+        Get::ScanQr {label: label.into(), validate}
     }
 
     pub fn choice(label: impl Into<String>, options: Vec<(&str, &str)>) -> Get {
@@ -230,14 +231,18 @@ impl Get {
     pub fn is_required(&self) -> bool {
         match self {
             Get::String {required, ..} | Get::Avatar {required, ..} => *required,
-            Get::Choice {..} => true,
+            Get::ScanQr {..} | Get::Choice {..} => true,
             Get::Select {count, ..} => !count.contains(&0),
         }
     }
 
     pub fn validate(&self, value: &Value) -> Result<(), String> {
         if value.is_empty() {return Ok(());}
-        if let Get::String {validate: Some(validate), ..} = self {validate(value)} else {Ok(())}
+        match self {
+            Get::String {validate: Some(validate), ..}
+                | Get::ScanQr {validate: Some(validate), ..} => validate(value),
+            _ => Ok(()),
+        }
     }
 
     pub fn validate_all<'a>(
@@ -247,9 +252,10 @@ impl Get {
         for (index, get) in gets.into_iter().enumerate() {
             if let Some(value) = values.get(index) {
                 complete &= match (get, value) {
+                    (Get::ScanQr {..}, Value::String(code)) => !code.trim().is_empty(),
                     (Get::Choice {options, ..}, Value::Choice(selected)) => *selected < options.len(),
                     (Get::Select {count, ..}, Value::Select(selected)) => count.contains(&selected.len()),
-                    (Get::Choice {..} | Get::Select {..}, _) => false,
+                    (Get::ScanQr {..} | Get::Choice {..} | Get::Select {..}, _) => false,
                     _ => !get.is_required() || !value.is_empty(),
                 };
                 get.validate(value)?;
@@ -357,11 +363,6 @@ pub enum Activity {
         instructions: Option<String>,
         finish: FinishFn,
     },
-    ScanQr {
-        title: String,
-        prompt: String,
-        on_scan: Rc<dyn Fn(&Context, &str) -> Result<Option<Activity>, String>>,
-    },
     Search {
         title: String,
         placeholder: String,
@@ -403,17 +404,6 @@ impl Activity {
         finish: impl Fn(&Context, &[Value]) -> Result<Option<Activity>, String> + 'static,
     ) -> Activity {
         Activity::Collect {title: title.into(), gets, instructions, finish: Rc::new(finish)}
-    }
-
-    pub fn scan_qr(
-        title: impl Into<String>, prompt: impl Into<String>,
-        on_scan: impl Fn(&Context, &str) -> Result<Option<Activity>, String> + 'static,
-    ) -> Activity {
-        Activity::ScanQr {
-            title: title.into(),
-            prompt: prompt.into(),
-            on_scan: Rc::new(on_scan),
-        }
     }
 
     pub fn search(
@@ -471,7 +461,6 @@ impl Activity {
             }
             Activity::View {..}
             | Activity::Collect {..}
-            | Activity::ScanQr {..}
             | Activity::ViewAndEdit {..}
             | Activity::ViewAndInput {..} => Vec::new(),
         }
@@ -485,7 +474,7 @@ impl Activity {
                 Item::Display(_) => None,
             }), values),
             Activity::ViewAndInput {..} => Ok(values.first().is_some_and(|value| !value.is_empty())),
-            Activity::View {..} | Activity::ScanQr {..} | Activity::Search {..} => Ok(false),
+            Activity::View {..} | Activity::Search {..} => Ok(false),
         }
     }
 
@@ -501,7 +490,7 @@ impl Activity {
                 submit(ctx, &values[0])?;
                 Ok(None)
             }
-            Activity::View {..} | Activity::ScanQr {..} | Activity::Search {..} => Ok(None),
+            Activity::View {..} | Activity::Search {..} => Ok(None),
         }
     }
 }
