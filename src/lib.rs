@@ -1,40 +1,69 @@
-pub use ::air::{Contract, Id, Name, live::{Air, Instance}};
-pub use image::RgbaImage;
+pub use ::air::{Contract, Id, Name, live::{Air, Instance, Instances, traits::{DynInstance, DynInstances}}};
 pub use maverick_os::{Data, Hardware, Image, Media};
 
 use std::{ops::{Bound, RangeBounds}, rc::Rc};
 
-// pub mod orange;
+pub mod air;
+pub use air::*;
+
+pub type ValidateFn = Rc<dyn Fn(&Value) -> Result<(), String>>;
+pub type FinishFn = Rc<dyn Fn(&Context, &[Value]) -> Result<Outcome, String>>;
+pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
+pub type ActionFn = Rc<dyn Fn(&Context) -> Result<Outcome, String>>;
+pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
+pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
+pub type ViewFn = Rc<dyn Fn(&Context) -> Vec<Display>>;
+pub type ItemsFn = Rc<dyn Fn(&Context) -> Vec<Item>>;
+
+#[derive(Clone)]
+pub enum Outcome {
+    None,
+    Open(Activity),
+    Success {
+        title: String,
+        message: String,
+        avatar: (Visual, String, Tone),
+    },
+}
+
+impl Outcome {
+    pub fn success(
+        title: impl Into<String>, message: impl Into<String>,
+        visual: Visual, icon: impl Into<String>, tone: Tone,
+    ) -> Outcome {
+        Outcome::Success {
+            title: title.into(), message: message.into(),
+            avatar: (visual, icon.into(), tone),
+        }
+    }
+}
 
 pub trait App {
-    fn name() -> &'static str;
     fn roots(ctx: &Context) -> Vec<Root>;
     fn terms() -> Option<Vec<(String, String)>> {None}
 }
 
 #[derive(Clone)]
-pub enum Root {
-    General {
-        label: String,
-        icon: String,
-        badge: bool,
-        activity: Activity,
-    },
-    Identity {
-        label: String,
-        airname: Name,
-        badge: bool,
-        activity: Activity,
-    },
+pub enum Visual {
+    Icon(String),
+    Identity(Name),
+}
+
+#[derive(Clone)]
+pub struct Root {
+    pub content: Visual,
+    pub label: String,
+    pub badge: bool,
+    pub activity: Activity,
 }
 
 impl Root {
     pub fn general(label: impl Into<String>, icon: impl Into<String>, badge: bool, activity: Activity) -> Root {
-        Root::General {label: label.into(), icon: icon.into(), badge, activity}
+        Root {label: label.into(), content: Visual::Icon(icon.into()), badge, activity}
     }
 
     pub fn identity(label: impl Into<String>, airname: Name, badge: bool, activity: Activity) -> Root {
-        Root::Identity {label: label.into(), airname, badge, activity}
+        Root {label: label.into(), content: Visual::Identity(airname), badge, activity}
     }
 }
 
@@ -42,9 +71,9 @@ impl Root {
 pub enum Value {
     String(String),
     Choice(usize),
-    Select(Vec<usize>),
+    Select(Vec<Id>),
     Data(Option<Data>),
-    Gif(media::Gif),
+    Gif(String),
 }
 
 impl From<String> for Value {
@@ -60,6 +89,10 @@ impl Value {
         match self {Value::Choice(index) => Some(*index), _ => None}.unwrap()
     }
 
+    pub fn select(&self) -> &[Id] {
+        match self {Value::Select(ids) => Some(ids.as_slice()), _ => None}.unwrap()
+    }
+
     pub fn is_empty(&self) -> bool {
         match self {
             Value::String(value) => value.trim().is_empty(),
@@ -72,7 +105,7 @@ impl Value {
             }
             Value::Data(Some(Data::Media(media))) => media.duration().is_zero(),
             Value::Data(Some(Data::File(path))) => path.as_os_str().is_empty(),
-            Value::Gif(gif) => gif.url.trim().is_empty(),
+            Value::Gif(url) => url.trim().is_empty(),
         }
     }
 }
@@ -81,6 +114,7 @@ impl Value {
 pub enum Action {
     Open {
         label: String,
+        icon: String,
         activity: Box<Activity>,
     },
     Run {
@@ -99,13 +133,13 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn open(label: impl Into<String>, activity: Activity) -> Action {
-        Action::Open {label: label.into(), activity: Box::new(activity)}
+    pub fn open(label: impl Into<String>, icon: impl Into<String>, activity: Activity) -> Action {
+        Action::Open {label: label.into(), icon: icon.into(), activity: Box::new(activity)}
     }
 
     pub fn run(
         label: impl Into<String>,
-        run: impl Fn(&Context) -> Result<Option<Activity>, String> + 'static,
+        run: impl Fn(&Context) -> Result<Outcome, String> + 'static,
     ) -> Action {
         Action::Run {label: label.into(), run: Rc::new(run)}
     }
@@ -115,7 +149,7 @@ impl Action {
     ) -> Action {
         Action::Run {label: label.into(), run: Rc::new(move |_| {
             instance.clone().send(message.clone());
-            Ok(None)
+            Ok(Outcome::None)
         })}
     }
 
@@ -132,7 +166,7 @@ impl Action {
             Action::Open {label, ..} | Action::Run {label, ..} => label,
             Action::Copy(_) => "Copy",
             Action::Share(_) => "Share",
-            Action::Paste => "Paste",
+            Action::Paste => "Paste Clipboard",
             Action::TakePhoto => "Take photo",
             Action::PickImage => "Pick image",
             Action::PickVideo => "Pick video",
@@ -142,17 +176,17 @@ impl Action {
         }
     }
 
-    pub fn execute(&self, ctx: &Context) -> Result<Option<Activity>, String> {
+    pub fn execute(&self, ctx: &Context) -> Result<Outcome, String> {
         match self {
-            Action::Open {activity, ..} => Ok(Some((**activity).clone())),
+            Action::Open {activity, ..} => Ok(Outcome::Open((**activity).clone())),
             Action::Run {run, ..} => run(ctx),
             Action::Copy(data) => {
                 ctx.hardware.set_clipboard(data);
-                Ok(None)
+                Ok(Outcome::None)
             }
             Action::Share(data) => {
                 ctx.hardware.share(data);
-                Ok(None)
+                Ok(Outcome::None)
             }
             Action::Paste
             | Action::TakePhoto
@@ -160,7 +194,7 @@ impl Action {
             | Action::PickVideo
             | Action::PickGif
             | Action::Done
-            | Action::Cancel => Ok(None),
+            | Action::Cancel => Ok(Outcome::None),
         }
     }
 }
@@ -189,7 +223,7 @@ pub enum Get {
     },
     Avatar {
         label: String,
-        required: bool,
+        presets: Option<String>,
         solutions: Vec<Action>,
     },
 }
@@ -222,17 +256,18 @@ impl Get {
         }
     }
 
-    pub fn avatar(label: impl Into<String>, required: bool) -> Get {
+    pub fn avatar(label: impl Into<String>, presets: Option<&str>) -> Get {
         Get::Avatar {
             label: label.into(),
-            required,
+            presets: presets.map(Into::into),
             solutions: vec![Action::PickImage, Action::TakePhoto],
         }
     }
 
     pub fn is_required(&self) -> bool {
         match self {
-            Get::String {required, ..} | Get::Avatar {required, ..} => *required,
+            Get::String {required, ..} => *required,
+            Get::Avatar {..} => false,
             Get::ScanQr {..} | Get::Choice {..} => true,
             Get::Select {count, ..} => !count.contains(&0),
         }
@@ -269,6 +304,15 @@ impl Get {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Default,
+    Brand,
+    Success,
+    Warning,
+    Danger,
+}
+
 #[derive(Clone)]
 pub enum Display {
     Text(String),
@@ -284,16 +328,23 @@ pub enum Display {
         rows: Vec<(String, String)>,
         actions: Vec<(String, Action)>,
     },
-    Avatar(Option<Image>),
+    Avatar {
+        image: Option<Image>,
+        flair: (String, Tone),
+    },
     Photo(Image),
     Video(Media),
-    QrCode(String),
+    QrCode {
+        data: String,
+        instructions: String,
+    },
     List {
         items: Vec<ListItem>,
         empty: Option<String>,
     },
     Messages {
-        messages: Vec<messages::Message>,
+        room: Id,
+        messages: Option<Vec<Id>>,
         on_select: Option<MessageActionFn>,
     },
 }
@@ -327,20 +378,24 @@ impl Display {
         Display::Table {label: label.into(), rows, actions}
     }
 
-    pub fn avatar(image: Option<Image>) -> Display {Display::Avatar(image)}
+    pub fn avatar(image: Option<Image>, icon: impl Into<String>, tone: Tone) -> Display {
+        Display::Avatar {image, flair: (icon.into(), tone)}
+    }
 
     pub fn photo(photo: Image) -> Display {Display::Photo(photo)}
 
     pub fn video(video: Media) -> Display {Display::Video(video)}
 
-    pub fn qr_code(data: impl Into<String>) -> Display {Display::QrCode(data.into())}
+    pub fn qr_code(data: impl Into<String>, instructions: impl Into<String>) -> Display {
+        Display::QrCode {data: data.into(), instructions: instructions.into()}
+    }
 
     pub fn list(items: Vec<ListItem>, empty: Option<String>) -> Display {
         Display::List {items, empty}
     }
 
-    pub fn messages(messages: Vec<messages::Message>, on_select: Option<MessageActionFn>) -> Display {
-        Display::Messages {messages, on_select}
+    pub fn messages(room: Id, messages: Option<Vec<Id>>, on_select: Option<MessageActionFn>) -> Display {
+        Display::Messages {room, messages, on_select}
     }
 }
 
@@ -356,8 +411,9 @@ pub enum Activity {
         title: String,
         primary: Option<Action>,
         secondary: Option<Action>,
-        utility: Option<(String, Action)>,
-        content: Vec<Display>,
+        utility: Option<(String, Action, bool)>,
+        instances: Option<Vec<Box<dyn DynInstances>>>,
+        content: ViewFn,
     },
     Collect {
         title: String,
@@ -373,13 +429,14 @@ pub enum Activity {
     },
     ViewAndEdit {
         title: String,
-        utility: Option<(String, Action)>,
-        items: Vec<Item>,
+        utility: Option<(String, Action, bool)>,
+        instances: Option<Vec<Box<dyn DynInstances>>>,
+        items: ItemsFn,
         save: SaveFn,
     },
     ViewAndInput {
         title: String,
-        utility: Option<(String, Action)>,
+        utility: Option<(String, Action, bool)>,
         content: Vec<Display>,
         placeholder: String,
         solutions: Vec<Action>,
@@ -390,20 +447,23 @@ pub enum Activity {
 impl Activity {
     pub fn view(
         title: impl Into<String>, primary: Option<Action>,
-        secondary: Option<Action>, utility: Option<(&str, Action)>, content: Vec<Display>,
+        secondary: Option<Action>, utility: Option<(&str, Action, bool)>,
+        instances: Option<Vec<Box<dyn DynInstances>>>,
+        content: impl Fn(&Context) -> Vec<Display> + 'static,
     ) -> Activity {
         Activity::View {
             title: title.into(),
             primary,
             secondary,
-            utility: utility.map(|(icon, action)| (icon.to_string(), action)),
-            content,
+            utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
+            instances,
+            content: Rc::new(content),
         }
     }
 
     pub fn collect(
         title: impl Into<String>, gets: Vec<Get>, instructions: Option<String>,
-        finish: impl Fn(&Context, &[Value]) -> Result<Option<Activity>, String> + 'static,
+        finish: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
     ) -> Activity {
         Activity::Collect {title: title.into(), gets, instructions, finish: Rc::new(finish)}
     }
@@ -421,25 +481,28 @@ impl Activity {
     }
 
     pub fn view_and_edit(
-        title: impl Into<String>, utility: Option<(&str, Action)>, items: Vec<Item>,
+        title: impl Into<String>, utility: Option<(&str, Action, bool)>,
+        instances: Option<Vec<Box<dyn DynInstances>>>,
+        items: impl Fn(&Context) -> Vec<Item> + 'static,
         save: impl Fn(&Context, &[Value]) -> Result<(), String> + 'static,
     ) -> Activity {
         Activity::ViewAndEdit {
             title: title.into(),
-            utility: utility.map(|(icon, action)| (icon.to_string(), action)),
-            items,
+            utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
+            instances,
+            items: Rc::new(items),
             save: Rc::new(save),
         }
     }
 
     pub fn view_and_input(
-        title: impl Into<String>, utility: Option<(&str, Action)>,
+        title: impl Into<String>, utility: Option<(&str, Action, bool)>,
         content: Vec<Display>, placeholder: impl Into<String>, solutions: Vec<Action>,
         submit: impl Fn(&Context, &Value) -> Result<(), String> + 'static,
     ) -> Activity {
         Activity::ViewAndInput {
             title: title.into(),
-            utility: utility.map(|(icon, action)| (icon.to_string(), action)),
+            utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
             content,
             placeholder: placeholder.into(),
             solutions,
@@ -468,63 +531,71 @@ impl Activity {
         }
     }
 
-    pub fn can_submit(&self, values: &[Value]) -> Result<bool, String> {
+    pub fn can_submit(&self, ctx: &Context, values: &[Value]) -> Result<bool, String> {
         match self {
             Activity::Collect {gets, ..} => Get::validate_all(gets, values),
-            Activity::ViewAndEdit {items, ..} => Get::validate_all(items.iter().filter_map(|item| match item {
-                Item::Edit(get, _) => Some(get),
-                Item::Display(_) => None,
-            }), values),
+            Activity::ViewAndEdit {items, ..} => {
+                let items = items(ctx);
+                Get::validate_all(items.iter().filter_map(|item| match item {
+                    Item::Edit(get, _) => Some(get),
+                    Item::Display(_) => None,
+                }), values)
+            }
             Activity::ViewAndInput {..} => Ok(values.first().is_some_and(|value| !value.is_empty())),
             Activity::View {..} | Activity::Search {..} => Ok(false),
         }
     }
 
-    pub fn submit(&self, ctx: &Context, values: &[Value]) -> Result<Option<Activity>, String> {
-        if !self.can_submit(values)? {return Ok(None);}
+    pub fn submit(&self, ctx: &Context, values: &[Value]) -> Result<Outcome, String> {
+        if !self.can_submit(ctx, values)? {return Ok(Outcome::None);}
         match self {
             Activity::Collect {finish, ..} => finish(ctx, values),
             Activity::ViewAndEdit {save, ..} => {
                 save(ctx, values)?;
-                Ok(None)
+                Ok(Outcome::None)
             }
             Activity::ViewAndInput {submit, ..} => {
                 submit(ctx, &values[0])?;
-                Ok(None)
+                Ok(Outcome::None)
             }
-            Activity::View {..} | Activity::Search {..} => Ok(None),
+            Activity::View {..} | Activity::Search {..} => Ok(Outcome::None),
         }
     }
 }
 
 #[derive(Clone)]
 pub struct Context {
+    base: Air,
     pub hardware: Hardware,
     pub accounts: Accounts,
 }
 
 impl Context {
-    pub fn new(air: &Air, app: impl Into<String>, hardware: Hardware) -> Context {
-        let accounts = Accounts::load(air, app, &hardware);
-        Context {hardware, accounts}
+    pub fn new(air: &Air, _app: impl Into<String>, hardware: Hardware) -> Context {
+        let accounts = Accounts::load(air.me(), &hardware);
+        Context {base: air.clone(), hardware, accounts}
     }
 
-    pub fn air(&self) -> Air {self.accounts.active()}
+    pub fn base_name(&self) -> Name {self.base.me()}
+
+    pub fn air(&self) -> Air {self.air_for(&self.accounts.current())}
+
+    pub fn air_for(&self, account: &Account) -> Air {
+        match &account.secret {
+            Some(secret) => self.base.with_identity(secret.clone()),
+            None => self.base.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct ListItem {
+    pub id: Id,
     pub title: String,
     pub subtitle: Option<String>,
     pub secondary: Option<String>,
-    pub avatar: Option<Image>,
+    pub visual: Option<Visual>,
     pub badge: bool,
+    pub flair: Option<(String, Tone)>,
     pub action: Option<Action>,
 }
-
-// pub type ValidateFn = Rc<dyn Fn(&Value) -> Result<(), String>>;
-// pub type FinishFn = Rc<dyn Fn(&Context, &[Value]) -> Result<Option<Activity>, String>>;
-// pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
-// pub type ActionFn = Rc<dyn Fn(&Context) -> Result<Option<Activity>, String>>;
-// pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
-// pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;

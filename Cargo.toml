@@ -16,4 +16,8 @@ path = "src/lib.rs"
 [dependencies]
 maverick_os = {version = "5.0.2", path = "../maverick_os"}
 air = "4.0.1"
-image = {version = "0.24.9", default-features = false, features = ["png", "jpeg", "gif", "webp"]}
+air_server = "2.0.1"
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+rand = "0.8"
+base64 = "0.22"
