@@ -1,4 +1,5 @@
-use air::{Contract, Id, Metadata, Name, live::{Air, Instance}};
+use air::{Contract, Id, Metadata, Name};
+use air_live::{Air, Instance};
 use serde::{Deserialize, Serialize};
 
 use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet}, rc::Rc};
@@ -268,14 +269,15 @@ impl ChatRoom {
         self.all_messages(air).into_iter().filter(|m| m.author != me && !read.contains(&m.id))
             .map(|m| m.id).collect()
     }
+    fn is_muted_air(&self, air: &Air) -> bool {
+        match self.direct_contact(air.me()) {
+            Some(c) => Mute::is_muted_air(air, c),
+            None => ChatRoom::chain(air, self.id).unwrap().0.notifications_muted(),
+        }
+    }
     fn is_unread(&self, air: &Air) -> bool {
         let me = air.me();
-        if self.left == Some(me)
-            || self.direct_contact(me).is_some_and(|contact| Mute::is_muted_air(air, contact))
-            || ChatRoom::chain(air, self.id).unwrap().0.notifications_muted()
-        {
-            return false;
-        }
+        if self.left == Some(me) || self.is_muted_air(air) {return false;}
         match self.acceptance(me) {
             Some(false) => false,
             None => true,
@@ -357,10 +359,7 @@ impl ChatRoom {
         let (air, open) = (ctx.air(), Rc::new(open));
         ChatRoom::list(&air).into_iter().map(|r| {
             let (id, open) = (r.id, open.clone());
-            let muted = r.members.contains(&air.me()) && (
-                r.direct_contact(air.me()).is_some_and(|c| Mute::is_muted_air(&air, c))
-                    || r.instance(ctx).notifications_muted()
-            );
+            let muted = r.members.contains(&air.me()) && r.is_muted_air(&air);
             let secondary = r.acceptance(air.me()).is_none().then(|| "Request".into());
             ListItem {
                 id, title: r.title_for(&air), subtitle: r.preview(&air), secondary, visual: r.visual_for(&air),
@@ -392,27 +391,31 @@ impl ChatRoom {
 
     pub fn respond(&self, ctx: &Context, accept: bool) {
         let air = ctx.air();
-        let muted = self.direct_contact(air.me()).is_some_and(|c| Mute::is_muted_air(&air, c));
+        let me = air.me();
+        let muted = self.direct_contact(me).is_some_and(|c| Mute::is_muted_air(&air, c));
+        if accept {
+            for &m in &self.members {
+                if m != me {PublicProfile::share_with(&air, m);}
+            }
+        }
         let mut instance = self.instance(ctx);
         instance.notify(accept && !muted);
         instance.send(ChatRoomAction::Respond(accept));
     }
     pub fn on_received(air: &Air, room: &Instance<ChatRoom>) {
         let (me, r) = (air.me(), room.pending());
-        let muted = r.direct_contact(me).is_some_and(|c| Mute::is_muted_air(air, c));
         if r.left != Some(me) && r.acceptance(me) != Some(false) {
-            if muted {room.notify(false);}
-            else if !room.notifications_muted() {room.notify(true);}
+            match r.direct_contact(me) {
+                Some(c) => room.notify(!Mute::is_muted_air(air, c)),
+                None if !room.notifications_muted() => room.notify(true),
+                None => {}
+            }
         }
     }
     pub fn is_group(&self) -> bool {self.group.is_some()}
     pub fn is_accepted(&self, ctx: &Context) -> bool {self.acceptance(ctx.air().me()) == Some(true)}
     pub fn instance(&self, ctx: &Context) -> Instance<ChatRoom> {ChatRoom::chain(&ctx.air(), self.id).unwrap().0}
-    pub fn is_muted(&self, ctx: &Context) -> bool {
-        let air = ctx.air();
-        self.direct_contact(air.me()).is_some_and(|c| Mute::is_muted_air(&air, c))
-            || self.instance(ctx).notifications_muted()
-    }
+    pub fn is_muted(&self, ctx: &Context) -> bool {self.is_muted_air(&ctx.air())}
     pub fn set_muted(&self, ctx: &Context, muted: bool) {
         match self.direct_contact(ctx.air().me()) {
             Some(c) => Mute::set(ctx, c, muted),
@@ -559,11 +562,7 @@ impl Mute {
         air.instances::<Mute>().list().into_values()
             .any(|i| {let m = i.pending(); m.muter == air.me() && m.muted == target && m.is_muted})
     }
-    pub fn is_muted(ctx: &Context, target: Name) -> bool {
-        let air = ctx.air();
-        Mute::is_muted_air(&air, target)
-            || ChatRoom::find_direct(&air, target).is_some_and(|r| r.notifications_muted())
-    }
+    pub fn is_muted(ctx: &Context, target: Name) -> bool {Mute::is_muted_air(&ctx.air(), target)}
     pub fn set(ctx: &Context, target: Name, muted: bool) {
         let air = ctx.air();
         air.instances::<Mute>().list().into_values()

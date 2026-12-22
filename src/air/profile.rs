@@ -1,4 +1,5 @@
-use air::{Contract, Id, Metadata, Name, live::{Air, Instance}};
+use air::{Contract, Id, Metadata, Name};
+use air_live::{Air, Instance};
 use maverick_os::{Data, Image};
 use rand::{seq::IteratorRandom, Rng};
 use serde::{Deserialize, Serialize};
@@ -62,7 +63,7 @@ impl Profile {
     }
     pub fn short_name(name: Name) -> String {
         let s = name.to_string();
-        if s.len() <= 22 {s} else {format!("{}...{}", &s[..16], &s[s.len() - 4..])}
+        if s.len() <= 20 {s} else {format!("{}...{}", &s[..14], &s[s.len() - 4..])}
     }
     pub fn for_air(air: &Air, name: Name) -> Profile {
         if let Some(q) = PublicProfile::lookup(air, name) {

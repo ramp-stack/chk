@@ -1,9 +1,8 @@
 use air::{
     Contract, DefaultResolver, Id, Location, Metadata, Name, Response, Secret,
-    live::{Air, Instance},
     names::secp256k1::{PublicKey, SecretKey},
 };
-use air_server::ContractDelivery;
+use air_live::{Air, ContractDelivery, Instance};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 

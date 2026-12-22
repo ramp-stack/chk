@@ -1,4 +1,5 @@
-pub use ::air::{Contract, Id, Name, live::{Air, Instance, Instances, traits::{DynInstance, DynInstances}}};
+pub use ::air::{Contract, Id, Name};
+pub use air_live::{Air, Instance, Instances, traits::{DynInstance, DynInstances}};
 
 use std::{hash::Hash, rc::Rc};
 
