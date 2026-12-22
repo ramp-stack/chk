@@ -24,7 +24,7 @@ impl Accounts {
         let stored = match hardware.get_cache(&key) {
             Some(Data::Text(text)) => serde_json::from_str::<StoredAccounts>(&text).unwrap(),
             _ => StoredAccounts {
-                profiles: vec![Account {secret: None, visibility: ProfileVisibility::Private}],
+                profiles: vec![Account {secret: None, visibility: ProfileVisibility::Public}],
                 selected: 0,
             },
         };

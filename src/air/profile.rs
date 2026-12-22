@@ -62,7 +62,7 @@ impl Profile {
     }
     pub fn short_name(name: Name) -> String {
         let s = name.to_string();
-        if s.len() <= 22 {s} else {format!("{}...{}", &s[..18], &s[s.len() - 4..])}
+        if s.len() <= 22 {s} else {format!("{}...{}", &s[..16], &s[s.len() - 4..])}
     }
     pub fn for_air(air: &Air, name: Name) -> Profile {
         if let Some(q) = PublicProfile::lookup(air, name) {
@@ -108,7 +108,7 @@ impl Profile {
         if target != air.me() && PublicProfile::lookup(&air, target).is_some() {return Ok(());}
         let cur = if target == air.me() {Profile::me(ctx)} else {Profile::for_air(&air, target)};
         let avatar = match values.first() {
-            Some(Value::Data(Some(Data::Image(img)))) => Some(Some(Media(Data::Image(img.clone())))),
+            Some(Value::Data(Some(Data::Image(img)))) => Some(Some(Media::new(Data::Image(img.clone())))),
             Some(Value::Data(None)) => Some(None),
             _ => None,
         };
@@ -205,7 +205,7 @@ impl Contract for PublicProfile {
     }
 }
 impl PublicProfile {
-    fn lookup(air: &Air, name: Name) -> Option<Instance<PublicProfile>> {
+    pub fn lookup(air: &Air, name: Name) -> Option<Instance<PublicProfile>> {
         air.instances::<PublicProfile>().list().into_values()
             .find(|p| {let p = p.pending(); p.name == name && p.initialized})
     }

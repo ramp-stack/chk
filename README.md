@@ -7,9 +7,47 @@ or any platform runtime.
 Bridges (such as Pelican UI or a CLI) interpret `Activity`, `Get`, and `Action` to
 render native interfaces without changing application definitions.
 
+`Context::new` starts with a public account when there are no saved accounts.
+`Accounts::create` and `Accounts::insert` receive each new or linked account's own
+visibility. Saved account settings are not overridden.
+
+`Activity::view` accepts a callback returning `(String, Vec<Display>)`, so the
+title and content are computed together from the current context. Build filtered
+instance sources with `catalog.watch(predicate)`. The `WatchInstances` extension
+trait and source types live in `chk::air` and are re-exported by CHK;
+the predicate should select immutable ownership or identity fields. The source
+supplies a fingerprint of each matching contract's current state, so bridges can
+skip updates that leave the displayed scope unchanged. Catalog discovery remains
+active to include matching instances that arrive after the view opens.
+
+`Display::avatar(image, fallback, flair)` shows the fallback icon when there is no
+image, with `None` for no flair or `Some((icon, tone))` for an action or status marker.
+`Get::avatar(label, fallback, presets)` uses the same fallback for an empty photo input.
+Group avatars use `"group"`; profile avatars use `"profile"`.
+
+Actions can return `Outcome::Back(count)` to close that many opened activities and
+restore the existing activity underneath, including its inputs and scroll position.
+`Outcome::confirmation(...)` displays an action's result, including completion,
+cancellation, or decline. Its supplied icon and tone determine the presentation.
+
+`Value::Data(Option<maverick_os::Data>)` holds selected data; `None` clears an avatar.
+Images and videos use Maverick's native types. `ChatRoom::send_message` creates normal
+AIR media and message instances. Message status stays pending until both the message
+and its media are confirmed.
+Bridges prepare attachment bytes before calling `Activity::submit_media`. That call
+passes native data to the application's callback and makes the prepared bytes available
+only for that submitted value. The normal app context stays unchanged, and sending
+reuses the prepared encoding.
+There is no separate local message overlay or sending queue.
+Restoring saved media keeps its encoded bytes and defers image/video decoding until
+the content is requested. Clones share the decoded result. Message-list previews read
+the stored media tag, so labeling a Photo or Video does not decode saved attachments.
+Unavailable attachments omit preview text. Orange watches media arrivals so incoming
+and outgoing previews update to Photo or Video without a generic Media placeholder.
+
 ## Core Types
 
-- **`App` and `Root`**: An app defines its `name()`, `roots()`, and optional `terms()`.
+- **`App` and `Root`**: An app defines its `roots()` and optional `terms()`.
   Each `Root` points to an `Activity`.
 - **`Activity`**: Semantic unit of what the user is doing:
   - `List` (collections with optional `Headline`, `ListItem` rows, and actions)

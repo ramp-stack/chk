@@ -1,4 +1,3 @@
-pub use ::air::{Contract, Id, Name, live::{Air, Instance, Instances, traits::{DynInstance, DynInstances}}};
 pub use maverick_os::{Data, Hardware, Image, Media};
 
 use std::{ops::{Bound, RangeBounds}, rc::Rc};
@@ -12,33 +11,12 @@ pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
 pub type ActionFn = Rc<dyn Fn(&Context) -> Result<Outcome, String>>;
 pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
 pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
-pub type ViewFn = Rc<dyn Fn(&Context) -> Vec<Display>>;
+pub type ViewFn = Rc<dyn Fn(&Context) -> (String, Vec<Display>)>;
 pub type ItemsFn = Rc<dyn Fn(&Context) -> Vec<Item>>;
 
-#[derive(Clone)]
-pub enum Outcome {
-    None,
-    Open(Activity),
-    Success {
-        title: String,
-        message: String,
-        avatar: (Visual, String, Tone),
-    },
-}
-
-impl Outcome {
-    pub fn success(
-        title: impl Into<String>, message: impl Into<String>,
-        visual: Visual, icon: impl Into<String>, tone: Tone,
-    ) -> Outcome {
-        Outcome::Success {
-            title: title.into(), message: message.into(),
-            avatar: (visual, icon.into(), tone),
-        }
-    }
-}
-
 pub trait App {
+    fn name() -> String;
+    fn appearance() -> Appearance {Appearance::Dark(Color::from_hex("#ffdd00", 255))}
     fn roots(ctx: &Context) -> Vec<Root>;
     fn terms() -> Option<Vec<(String, String)>> {None}
 }
@@ -223,6 +201,7 @@ pub enum Get {
     },
     Avatar {
         label: String,
+        fallback: String,
         presets: Option<String>,
         solutions: Vec<Action>,
     },
@@ -256,9 +235,10 @@ impl Get {
         }
     }
 
-    pub fn avatar(label: impl Into<String>, presets: Option<&str>) -> Get {
+    pub fn avatar(label: impl Into<String>, fallback: &str, presets: Option<&str>) -> Get {
         Get::Avatar {
             label: label.into(),
+            fallback: fallback.into(),
             presets: presets.map(Into::into),
             solutions: vec![Action::PickImage, Action::TakePhoto],
         }
@@ -330,7 +310,8 @@ pub enum Display {
     },
     Avatar {
         image: Option<Image>,
-        flair: (String, Tone),
+        fallback: String,
+        flair: Option<(String, Tone)>,
     },
     Photo(Image),
     Video(Media),
@@ -378,8 +359,8 @@ impl Display {
         Display::Table {label: label.into(), rows, actions}
     }
 
-    pub fn avatar(image: Option<Image>, icon: impl Into<String>, tone: Tone) -> Display {
-        Display::Avatar {image, flair: (icon.into(), tone)}
+    pub fn avatar(image: Option<Image>, fallback: &str, flair: Option<(&str, Tone)>) -> Display {
+        Display::Avatar {image, fallback: fallback.into(), flair: flair.map(|(icon, tone)| (icon.into(), tone))}
     }
 
     pub fn photo(photo: Image) -> Display {Display::Photo(photo)}
@@ -408,11 +389,10 @@ pub enum Item {
 #[derive(Clone)]
 pub enum Activity {
     View {
-        title: String,
         primary: Option<Action>,
         secondary: Option<Action>,
         utility: Option<(String, Action, bool)>,
-        instances: Option<Vec<Box<dyn DynInstances>>>,
+        instances: Option<Vec<InstanceSource>>,
         content: ViewFn,
     },
     Collect {
@@ -430,7 +410,7 @@ pub enum Activity {
     ViewAndEdit {
         title: String,
         utility: Option<(String, Action, bool)>,
-        instances: Option<Vec<Box<dyn DynInstances>>>,
+        instances: Option<Vec<InstanceSource>>,
         items: ItemsFn,
         save: SaveFn,
     },
@@ -446,13 +426,11 @@ pub enum Activity {
 
 impl Activity {
     pub fn view(
-        title: impl Into<String>, primary: Option<Action>,
-        secondary: Option<Action>, utility: Option<(&str, Action, bool)>,
-        instances: Option<Vec<Box<dyn DynInstances>>>,
-        content: impl Fn(&Context) -> Vec<Display> + 'static,
+        primary: Option<Action>, secondary: Option<Action>, utility: Option<(&str, Action, bool)>,
+        instances: Option<Vec<InstanceSource>>,
+        content: impl Fn(&Context) -> (String, Vec<Display>) + 'static,
     ) -> Activity {
         Activity::View {
-            title: title.into(),
             primary,
             secondary,
             utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
@@ -489,7 +467,7 @@ impl Activity {
         Activity::ViewAndEdit {
             title: title.into(),
             utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
-            instances,
+            instances: instances.map(|catalogs| catalogs.into_iter().map(|catalog| (catalog, None)).collect()),
             items: Rc::new(items),
             save: Rc::new(save),
         }
@@ -571,7 +549,7 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(air: &Air, _app: impl Into<String>, hardware: Hardware) -> Context {
+    pub fn new(air: &Air, hardware: Hardware) -> Context {
         let accounts = Accounts::load(air.me(), &hardware);
         Context {base: air.clone(), hardware, accounts}
     }
@@ -598,4 +576,56 @@ pub struct ListItem {
     pub badge: bool,
     pub flair: Option<(String, Tone)>,
     pub action: Option<Action>,
+}
+
+
+#[derive(Clone)]
+pub enum Outcome {
+    None,
+    Open(Activity),
+    Back(usize),
+    Select(ListItem),
+    Confirmation {
+        title: String,
+        message: String,
+        avatar: (Visual, String, Tone),
+    },
+}
+
+impl Outcome {
+    pub fn confirmation(
+        title: impl Into<String>, message: impl Into<String>,
+        visual: Visual, icon: impl Into<String>, tone: Tone,
+    ) -> Outcome {
+        Outcome::Confirmation {
+            title: title.into(), message: message.into(),
+            avatar: (visual, icon.into(), tone),
+        }
+    }
+}
+
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub fn from_hex(hex: &str, alpha: u8) -> Color {
+        let hex = hex.strip_prefix('#').unwrap_or(hex);
+        assert!(hex.len() == 6, "Color was not a Hex Value");
+        let channel = |range: std::ops::Range<usize>| {
+            u8::from_str_radix(&hex[range], 16).expect("Color was not a Hex Value")
+        };
+        Color {r: channel(0..2), g: channel(2..4), b: channel(4..6), a: alpha}
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Appearance {
+    Dark(Color),
+    Light(Color),
 }

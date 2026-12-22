@@ -43,25 +43,19 @@ impl Message {
             "giphy.com" | "www.giphy.com" | "i.giphy.com" | "media.giphy.com"
         )
     }
-    fn preview(&self, air: &Air, me: Name, group: bool) -> String {
+    fn preview(&self, air: &Air, me: Name, group: bool) -> Option<String> {
         let text = match &self.body {
-            MessageContent::MemberAdded(n) => return if *n == me {"You were added".into()}
-                else {format!("{} was added", Profile::username(air, *n))},
-            MessageContent::MemberLeft(n) => return if *n == me {"You left".into()}
-                else {format!("{} left", Profile::username(air, *n))},
+            MessageContent::MemberAdded(n) => return Some(if *n == me {"You were added".into()}
+                else {format!("{} was added", Profile::username(air, *n))}),
+            MessageContent::MemberLeft(n) => return Some(if *n == me {"You left".into()}
+                else {format!("{} left", Profile::username(air, *n))}),
             MessageContent::Text(t) if Message::is_gif_url(t) => "GIF".into(),
             MessageContent::Text(t) => t.clone(),
-            MessageContent::Media(id) => match Media::get(air, *id) {
-                Some(Data::Image(_)) => "Photo".into(),
-                Some(Data::Media(_)) => "Video".into(),
-                Some(Data::File(_)) => "File".into(),
-                Some(Data::Text(t)) => t,
-                None => "Media".into(),
-            },
+            MessageContent::Media(id) => Media::preview(air, *id)?,
         };
-        if self.author == me {format!("You: {text}")}
+        Some(if self.author == me {format!("You: {text}")}
         else if group {format!("{}: {text}", Profile::username(air, self.author))}
-        else {text}
+        else {text})
     }
 }
 
@@ -152,6 +146,15 @@ impl Contract for ChatRoom {
 impl ChatRoom {
     fn acceptance(&self, owner: Name) -> Option<bool> {
         if self.group.is_some() || self.members.first() == Some(&owner) {Some(true)} else {self.accepted}
+    }
+    fn can_send(&self, air: &Air) -> bool {
+        let tip = ChatRoom::chain(air, self.id).unwrap().0;
+        let room = tip.pending();
+        let me = air.me();
+        room.members.contains(&me) && room.acceptance(me) == Some(true)
+            && room.direct_contact(me).filter(|name| *name != me).is_none_or(|name| {
+                !Block::blocked(air, me, name) && !Block::blocked(air, name, me)
+            })
     }
     fn direct_contact(&self, me: Name) -> Option<Name> {
         if self.group.is_some() || !self.members.contains(&me) {return None;}
@@ -267,7 +270,12 @@ impl ChatRoom {
     }
     fn is_unread(&self, air: &Air) -> bool {
         let me = air.me();
-        if self.left == Some(me) {return false;}
+        if self.left == Some(me)
+            || self.direct_contact(me).is_some_and(|contact| Mute::is_muted_air(air, contact))
+            || ChatRoom::chain(air, self.id).unwrap().0.notifications_muted()
+        {
+            return false;
+        }
         match self.acceptance(me) {
             Some(false) => false,
             None => true,
@@ -278,9 +286,9 @@ impl ChatRoom {
         let me = air.me();
         if self.acceptance(me).is_none() {return Some("Tap to preview".into());}
         if self.left == Some(me) {return Some("You left this group".into());}
-        Some(self.all_messages(air).into_iter().next_back()
-            .map(|m| m.preview(air, me, self.is_group()))
-            .unwrap_or_else(|| "No messages yet.".into()))
+        self.all_messages(air).into_iter().next_back().map_or_else(
+            || Some("No messages yet.".into()), |m| m.preview(air, me, self.is_group()),
+        )
     }
 
     pub fn find_direct(air: &Air, recipient: Name) -> Option<Instance<ChatRoom>> {
@@ -331,7 +339,7 @@ impl ChatRoom {
         let cur_photo = room.group.as_ref().and_then(|g| g.photo.clone());
         let cur_name = room.group.as_ref().map(|g| g.name.as_str()).unwrap_or_default();
         let photo = match values.first() {
-            Some(Value::Data(Some(Data::Image(img)))) => Some(Some(Media(Data::Image(img.clone())))),
+            Some(Value::Data(Some(Data::Image(img)))) => Some(Some(Media::new(Data::Image(img.clone())))),
             Some(Value::Data(None)) => Some(None),
             _ => None,
         }.filter(|p| *p != cur_photo);
@@ -349,8 +357,10 @@ impl ChatRoom {
         let (air, open) = (ctx.air(), Rc::new(open));
         ChatRoom::list(&air).into_iter().map(|r| {
             let (id, open) = (r.id, open.clone());
-            let muted = r.direct_contact(air.me()).is_some_and(|c| Mute::is_muted_air(&air, c))
-                || !r.instance(ctx).notifications_enabled();
+            let muted = r.members.contains(&air.me()) && (
+                r.direct_contact(air.me()).is_some_and(|c| Mute::is_muted_air(&air, c))
+                    || r.instance(ctx).notifications_muted()
+            );
             let secondary = r.acceptance(air.me()).is_none().then(|| "Request".into());
             ListItem {
                 id, title: r.title_for(&air), subtitle: r.preview(&air), secondary, visual: r.visual_for(&air),
@@ -367,7 +377,7 @@ impl ChatRoom {
         ChatRoom::list(&air).into_iter().flat_map(|r| {
             let (id, title, visual, group, open) = (r.id, r.title_for(&air), r.visual_for(&air), r.is_group(), open.clone());
             let mut subs: Vec<Option<String>> = r.all_messages(&air).into_iter().rev()
-                .map(|m| Some(m.preview(&air, me, group))).collect();
+                .map(|m| m.preview(&air, me, group)).collect();
             if subs.is_empty() {subs.push(None);}
             subs.into_iter().map(move |subtitle| {
                 let open = open.clone();
@@ -390,7 +400,10 @@ impl ChatRoom {
     pub fn on_received(air: &Air, room: &Instance<ChatRoom>) {
         let (me, r) = (air.me(), room.pending());
         let muted = r.direct_contact(me).is_some_and(|c| Mute::is_muted_air(air, c));
-        if r.left != Some(me) && r.acceptance(me) != Some(false) {room.notify(!muted);}
+        if r.left != Some(me) && r.acceptance(me) != Some(false) {
+            if muted {room.notify(false);}
+            else if !room.notifications_muted() {room.notify(true);}
+        }
     }
     pub fn is_group(&self) -> bool {self.group.is_some()}
     pub fn is_accepted(&self, ctx: &Context) -> bool {self.acceptance(ctx.air().me()) == Some(true)}
@@ -398,7 +411,7 @@ impl ChatRoom {
     pub fn is_muted(&self, ctx: &Context) -> bool {
         let air = ctx.air();
         self.direct_contact(air.me()).is_some_and(|c| Mute::is_muted_air(&air, c))
-            || !self.instance(ctx).notifications_enabled()
+            || self.instance(ctx).notifications_muted()
     }
     pub fn set_muted(&self, ctx: &Context, muted: bool) {
         match self.direct_contact(ctx.air().me()) {
@@ -408,12 +421,18 @@ impl ChatRoom {
     }
     pub fn title(&self, ctx: &Context) -> String {self.title_for(&ctx.air())}
     pub fn avatar(&self, ctx: &Context) -> Option<Image> {self.avatar_for(&ctx.air())}
-    pub fn request_text(&self, ctx: &Context) -> String {
+    pub fn request_sender(&self, ctx: &Context) -> (String, Visual) {
+        if let Some(group) = &self.group {return (group.name.clone(), Visual::Icon("group".into()));}
         let air = ctx.air();
-        match self.direct_contact(air.me()) {
-            Some(n) => format!("{} ({}) wants to send you a message.", Profile::username(&air, n), Profile::short_name(n)),
-            None => format!("{} wants to send you a message.", self.title_for(&air)),
-        }
+        let sender = self.direct_contact(air.me()).unwrap();
+        (
+            PublicProfile::lookup(&air, sender).map(|profile| profile.pending().username.clone())
+                .unwrap_or_else(|| Profile::short_name(sender)),
+            Visual::Identity(sender),
+        )
+    }
+    pub fn request_text(&self, ctx: &Context) -> String {
+        format!("You received a message request from\n{}", self.request_sender(ctx).0)
     }
     pub fn list_members(&self, ctx: &Context, open: impl Fn(&Context, Name) -> Activity + 'static) -> Vec<ListItem> {
         let (air, me, open) = (ctx.air(), ctx.air().me(), Rc::new(open));
@@ -442,18 +461,33 @@ impl ChatRoom {
             .send(unread);
     }
     pub fn messages(&self, ctx: &Context) -> Vec<Message> {self.all_messages(&ctx.air())}
+    pub fn confirmed_message_ids(&self, ctx: &Context) -> BTreeSet<Id> {
+        let air = ctx.air();
+        let (me, (tip, hist)) = (air.me(), ChatRoom::chain(&air, self.id).unwrap());
+        let media = air.instances::<Media>().list();
+        let mut confirmed = BTreeSet::new();
+        for instance in ChatRoom::all_instances(&tip, &hist) {
+            if let Some(room) = instance.confirmed() {
+                confirmed.extend(room.visible_messages(me).filter(|message| {
+                    message.author != me || match &message.body {
+                        MessageContent::Media(id) => media.get(id)
+                            .is_some_and(|instance| instance.confirmed().is_some()),
+                        _ => true,
+                    }
+                }).map(|message| message.id));
+            }
+        }
+        confirmed
+    }
     pub fn message_info(&self, ctx: &Context, message: &Message) -> Vec<(String, String)> {
         let (air, me) = (ctx.air(), ctx.air().me());
         let mine = message.author == me;
         let mut rows = vec![("Sender".into(), if mine {"You".into()} else {Profile::username(&air, message.author)})];
         if mine {
-            let (tip, hist) = ChatRoom::chain(&air, self.id).unwrap();
-            let sent = ChatRoom::all_instances(&tip, &hist).into_iter().any(|i| {
-                i.confirmed().is_some_and(|r| r.visible_messages(me).any(|m| m.id == message.id))
-            });
-            rows.push(("Status".into(), if sent {"Sent"} else {"Sending…"}.into()));
+            let sent = self.confirmed_message_ids(ctx).contains(&message.id);
+            rows.push(("Status".into(), if sent {"Sent"} else {"Sending..."}.into()));
         }
-        rows.push(("Timestamp".into(), message.timestamp.to_string()));
+        rows.push((if mine {"Sent at"} else {"Received at"}.into(), message.timestamp.to_string()));
         rows
     }
     pub fn add_members(&self, ctx: &Context, members: Vec<Name>) {
@@ -471,28 +505,20 @@ impl ChatRoom {
         }
     }
     pub fn send_message(&self, ctx: &Context, value: &Value) -> Result<(), String> {
-        let (air, me) = (ctx.air(), ctx.air().me());
-        let can_send = {
-            let tip = ChatRoom::chain(&air, self.id).unwrap().0;
-            let r = tip.pending();
-            r.members.contains(&me) && r.acceptance(me) == Some(true)
-                && r.direct_contact(me).filter(|n| *n != me).is_none_or(|n| {
-                    !Block::blocked(&air, me, n) && !Block::blocked(&air, n, me)
-                })
-        };
-        if !can_send {return Err("You cannot send messages in this conversation.".into());}
-        match value {
+        let air = ctx.air();
+        if !self.can_send(&air) {return Err("You cannot send messages in this conversation.".into());}
+        let media = match value {
             Value::String(text) | Value::Gif(text) => {
                 self.writable(&air).send(ChatRoomAction::Send(Id::random(), MessageContent::Text(text.clone())));
+                return Ok(());
             }
-            Value::Data(Some(data)) => {
-                let mut target = self.writable(&air);
-                let members = {target.pending().members.clone()};
-                let id = Media::create(&air, data.clone(), &members);
-                target.send(ChatRoomAction::Send(Id::random(), MessageContent::Media(id)));
-            }
-            _ => {}
-        }
+            Value::Data(Some(data)) => Media::new(data.clone()),
+            _ => return Ok(()),
+        };
+        let mut target = self.writable(&air);
+        let members = {target.pending().members.clone()};
+        let media = Media::create(&air, media, &members);
+        target.send(ChatRoomAction::Send(Id::random(), MessageContent::Media(media)));
         Ok(())
     }
     pub fn leave(&self, ctx: &Context) {
@@ -536,7 +562,7 @@ impl Mute {
     pub fn is_muted(ctx: &Context, target: Name) -> bool {
         let air = ctx.air();
         Mute::is_muted_air(&air, target)
-            || ChatRoom::find_direct(&air, target).is_some_and(|r| !r.notifications_enabled())
+            || ChatRoom::find_direct(&air, target).is_some_and(|r| r.notifications_muted())
     }
     pub fn set(ctx: &Context, target: Name, muted: bool) {
         let air = ctx.air();
