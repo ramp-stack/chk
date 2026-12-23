@@ -1,8 +1,8 @@
 # CHK
 
 CHK describes presentation-independent application activities, inputs, validation,
-and actions in `src/lib.rs`. It has no dependency on Prism, PTSD, Pelican UI, AIR,
-or any platform runtime.
+and actions in `src/lib.rs`. It has no dependency on Prism, PTSD, or Pelican UI.
+AIR records and Maverick hardware capabilities remain available to app workflows.
 
 Bridges (such as Pelican UI or a CLI) interpret `Activity`, `Get`, and `Action` to
 render native interfaces without changing application definitions.
@@ -10,6 +10,22 @@ render native interfaces without changing application definitions.
 `Context::new` starts with a public account when there are no saved accounts.
 `Accounts::create` and `Accounts::insert` receive each new or linked account's own
 visibility. Saved account settings are not overridden.
+`Accounts::initialize` can choose the initial identity's visibility before opening
+the context; it only writes when that identity has no saved account configuration.
+Context resources are shared by cloned contexts and scoped to the active account,
+so app-owned state can be retained across root reconstruction.
+
+`Action::run_async` and `Outcome::pending` return an owned, shared local future.
+The adapter awaits it without blocking the UI, preserves recoverable errors, and
+cancels unfinished work when its last owner is dropped. `App::open_link` recognizes
+incoming URLs and returns an ordinary app action for the adapter to execute.
+
+`Activity::search_with` computes display content from the current context and
+query, allowing apps to search their full records. The ordinary `search` constructor
+still filters supplied rows by title, subtitle, and secondary text.
+`Display::sectioned_list` supplies labeled groups within a single scrolling list;
+adapters own row recycling across the groups. `Visual::Image` presents a saved local
+photo without treating the row as an AIR identity.
 
 `Activity::view` accepts a callback returning `(String, Vec<Display>)`, so the
 title and content are computed together from the current context. Build filtered

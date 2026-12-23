@@ -19,6 +19,13 @@ pub struct Account {
 #[derive(Clone)]
 pub struct Accounts(Rc<RefCell<AccountState>>);
 impl Accounts {
+    pub fn initialize(base: Name, hardware: &Hardware, visibility: ProfileVisibility) {
+        let key = format!("chk.accounts.v1.{base}");
+        if hardware.get_cache(&key).is_some() {return;}
+        let stored = StoredAccounts {profiles: vec![Account {secret: None, visibility}], selected: 0};
+        hardware.set_cache(&key, &Data::Text(serde_json::to_string(&stored).unwrap())).unwrap();
+    }
+
     pub fn load(base: Name, hardware: &Hardware) -> Accounts {
         let key = format!("chk.accounts.v1.{base}");
         let stored = match hardware.get_cache(&key) {

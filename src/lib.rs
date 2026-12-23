@@ -1,6 +1,10 @@
 pub use maverick_os::{Data, Hardware, Image, Media};
+use futures::{FutureExt, future::{LocalBoxFuture, Shared}};
 
-use std::{ops::{Bound, RangeBounds}, rc::Rc};
+use std::{
+    any::{Any, TypeId}, cell::RefCell, collections::HashMap, future::Future,
+    ops::{Bound, RangeBounds}, rc::Rc,
+};
 
 pub mod air;
 pub use air::*;
@@ -13,18 +17,22 @@ pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
 pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
 pub type ViewFn = Rc<dyn Fn(&Context) -> (String, Vec<Display>)>;
 pub type ItemsFn = Rc<dyn Fn(&Context) -> Vec<Item>>;
+pub type SearchFn = Rc<dyn Fn(&Context, &str) -> Vec<Display>>;
+pub type PendingOutcome = Shared<LocalBoxFuture<'static, Result<Outcome, String>>>;
 
 pub trait App {
     fn name() -> String;
     fn appearance() -> Appearance {Appearance::Dark(Color::from_hex("#ffdd00", 255))}
     fn roots(ctx: &Context) -> Vec<Root>;
     fn terms() -> Option<Vec<(String, String)>> {None}
+    fn open_link(_: &str) -> Option<Action> {None}
 }
 
 #[derive(Clone)]
 pub enum Visual {
     Icon(String),
     Identity(Name),
+    Image(Image),
 }
 
 #[derive(Clone)]
@@ -122,6 +130,12 @@ impl Action {
         Action::Run {label: label.into(), run: Rc::new(run)}
     }
 
+    pub fn run_async<F: Future<Output = Result<Outcome, String>> + 'static>(
+        label: impl Into<String>, run: impl Fn(Context) -> F + 'static,
+    ) -> Action {
+        Action::run(label, move |ctx| Ok(Outcome::pending(run(ctx.clone()))))
+    }
+
     pub fn send<C: Contract>(
         label: impl Into<String>, instance: Instance<C>, message: C::Message,
     ) -> Action {
@@ -205,9 +219,22 @@ pub enum Get {
         presets: Option<String>,
         solutions: Vec<Action>,
     },
+    Photo {
+        label: String,
+        required: bool,
+    },
 }
 
 impl Get {
+    pub fn initial(&self) -> Value {
+        match self {
+            Get::String {..} | Get::ScanQr {..} => Value::String(String::new()),
+            Get::Choice {..} => Value::Choice(0),
+            Get::Select {..} => Value::Select(Vec::new()),
+            Get::Avatar {..} | Get::Photo {..} => Value::Data(None),
+        }
+    }
+
     pub fn string(
         label: impl Into<String>, required: bool, solutions: Vec<Action>, validate: Option<ValidateFn>,
     ) -> Get {
@@ -244,9 +271,13 @@ impl Get {
         }
     }
 
+    pub fn photo(label: impl Into<String>, required: bool) -> Get {
+        Get::Photo {label: label.into(), required}
+    }
+
     pub fn is_required(&self) -> bool {
         match self {
-            Get::String {required, ..} => *required,
+            Get::String {required, ..} | Get::Photo {required, ..} => *required,
             Get::Avatar {..} => false,
             Get::ScanQr {..} | Get::Choice {..} => true,
             Get::Select {count, ..} => !count.contains(&0),
@@ -323,9 +354,14 @@ pub enum Display {
         items: Vec<ListItem>,
         empty: Option<String>,
     },
+    SectionedList {
+        sections: Vec<(String, Vec<ListItem>)>,
+        empty: Option<String>,
+    },
     Messages {
         room: Id,
         messages: Option<Vec<Id>>,
+        supplied: Option<(Vec<(messages::Message, profile::Profile, Option<String>)>, bool, bool)>,
         on_select: Option<MessageActionFn>,
     },
 }
@@ -375,8 +411,19 @@ impl Display {
         Display::List {items, empty}
     }
 
+    pub fn sectioned_list(sections: Vec<(String, Vec<ListItem>)>, empty: Option<String>) -> Display {
+        Display::SectionedList {sections, empty}
+    }
+
     pub fn messages(room: Id, messages: Option<Vec<Id>>, on_select: Option<MessageActionFn>) -> Display {
-        Display::Messages {room, messages, on_select}
+        Display::Messages {room, messages, supplied: None, on_select}
+    }
+
+    pub fn room_messages(
+        room: Id, messages: Vec<(messages::Message, profile::Profile, Option<String>)>,
+        group: bool, show_info: bool, on_select: Option<MessageActionFn>,
+    ) -> Display {
+        Display::Messages {room, messages: None, supplied: Some((messages, group, show_info)), on_select}
     }
 }
 
@@ -396,16 +443,14 @@ pub enum Activity {
         content: ViewFn,
     },
     Collect {
-        title: String,
-        gets: Vec<Get>,
-        instructions: Option<String>,
+        steps: Vec<(String, Vec<Item>)>,
+        submit_label: String,
         finish: FinishFn,
     },
     Search {
         title: String,
         placeholder: String,
-        items: Vec<ListItem>,
-        empty: Option<String>,
+        content: SearchFn,
     },
     ViewAndEdit {
         title: String,
@@ -443,18 +488,57 @@ impl Activity {
         title: impl Into<String>, gets: Vec<Get>, instructions: Option<String>,
         finish: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
     ) -> Activity {
-        Activity::Collect {title: title.into(), gets, instructions, finish: Rc::new(finish)}
+        let title = title.into();
+        let mut steps = gets.into_iter().map(|get| {
+            let value = get.initial();
+            (title.clone(), vec![Item::Edit(get, value)])
+        }).collect::<Vec<_>>();
+        if steps.is_empty() {steps.push((title, Vec::new()));}
+        if let Some(instructions) = instructions {
+            steps[0].1.insert(0, Item::Display(Display::text(instructions)));
+        }
+        Activity::form(steps, "Continue", finish)
+    }
+
+    pub fn form(
+        steps: Vec<(String, Vec<Item>)>, submit_label: impl Into<String>,
+        finish: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
+    ) -> Activity {
+        Activity::Collect {steps, submit_label: submit_label.into(), finish: Rc::new(finish)}
     }
 
     pub fn search(
         title: impl Into<String>, placeholder: impl Into<String>,
         items: Vec<ListItem>, empty: Option<String>,
     ) -> Activity {
+        Activity::search_with(title, placeholder, move |ctx, query| {
+            let needle = query.trim().to_lowercase();
+            let mut items = items.clone();
+            for item in &mut items {
+                if let Some(Visual::Identity(name)) = item.visual {
+                    item.title = if name == ctx.air().me() {
+                        format!("{} (You)", profile::Profile::me(ctx).username)
+                    } else {profile::Profile::get(ctx, name).username};
+                }
+            }
+            items.retain(|item| {
+                let title = item.title.to_lowercase();
+                let subtitle = item.subtitle.as_deref().unwrap_or("").to_lowercase();
+                let secondary = item.secondary.as_deref().unwrap_or("").to_lowercase();
+                needle.split_whitespace().all(|term| {
+                    title.contains(term) || subtitle.contains(term) || secondary.contains(term)
+                })
+            });
+            vec![Display::list(items, empty.clone())]
+        })
+    }
+
+    pub fn search_with(
+        title: impl Into<String>, placeholder: impl Into<String>,
+        content: impl Fn(&Context, &str) -> Vec<Display> + 'static,
+    ) -> Activity {
         Activity::Search {
-            title: title.into(),
-            placeholder: placeholder.into(),
-            items,
-            empty,
+            title: title.into(), placeholder: placeholder.into(), content: Rc::new(content),
         }
     }
 
@@ -488,20 +572,9 @@ impl Activity {
         }
     }
 
-    pub fn results(&self, query: &str) -> Vec<ListItem> {
+    pub fn results(&self, ctx: &Context, query: &str) -> Vec<Display> {
         match self {
-            Activity::Search {items, ..} => {
-                let needle = query.trim().to_lowercase();
-                if needle.is_empty() {return items.clone();}
-                items.iter().filter(|item| {
-                    let title = item.title.to_lowercase();
-                    let subtitle = item.subtitle.as_deref().unwrap_or("").to_lowercase();
-                    let secondary = item.secondary.as_deref().unwrap_or("").to_lowercase();
-                    needle.split_whitespace().all(|term| {
-                        title.contains(term) || subtitle.contains(term) || secondary.contains(term)
-                    })
-                }).cloned().collect()
-            }
+            Activity::Search {content, ..} => content(ctx, query),
             Activity::View {..}
             | Activity::Collect {..}
             | Activity::ViewAndEdit {..}
@@ -511,7 +584,11 @@ impl Activity {
 
     pub fn can_submit(&self, ctx: &Context, values: &[Value]) -> Result<bool, String> {
         match self {
-            Activity::Collect {gets, ..} => Get::validate_all(gets, values),
+            Activity::Collect {steps, ..} => Get::validate_all(
+                steps.iter().flat_map(|(_, items)| items.iter()).filter_map(|item| match item {
+                    Item::Edit(get, _) => Some(get), Item::Display(_) => None,
+                }), values,
+            ),
             Activity::ViewAndEdit {items, ..} => {
                 let items = items(ctx);
                 Get::validate_all(items.iter().filter_map(|item| match item {
@@ -546,12 +623,13 @@ pub struct Context {
     base: Air,
     pub hardware: Hardware,
     pub accounts: Accounts,
+    resources: Rc<RefCell<HashMap<(Name, TypeId), Box<dyn Any>>>>,
 }
 
 impl Context {
     pub fn new(air: &Air, hardware: Hardware) -> Context {
         let accounts = Accounts::load(air.me(), &hardware);
-        Context {base: air.clone(), hardware, accounts}
+        Context {base: air.clone(), hardware, accounts, resources: Rc::new(RefCell::new(HashMap::new()))}
     }
 
     pub fn base_name(&self) -> Name {self.base.me()}
@@ -563,6 +641,15 @@ impl Context {
             Some(secret) => self.base.with_identity(secret.clone()),
             None => self.base.clone(),
         }
+    }
+
+    pub fn resource<T: Clone + 'static>(&self) -> Option<T> {
+        self.resources.borrow().get(&(self.air().me(), TypeId::of::<T>()))
+            .and_then(|resource| resource.downcast_ref::<T>()).cloned()
+    }
+
+    pub fn set_resource<T: 'static>(&self, resource: T) {
+        self.resources.borrow_mut().insert((self.air().me(), TypeId::of::<T>()), Box::new(resource));
     }
 }
 
@@ -582,7 +669,9 @@ pub struct ListItem {
 #[derive(Clone)]
 pub enum Outcome {
     None,
+    Pending(PendingOutcome),
     Open(Activity),
+    Push(Activity),
     Back(usize),
     Select(ListItem),
     Confirmation {
@@ -593,6 +682,10 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    pub fn pending(future: impl Future<Output = Result<Outcome, String>> + 'static) -> Outcome {
+        Outcome::Pending(future.boxed_local().shared())
+    }
+
     pub fn confirmation(
         title: impl Into<String>, message: impl Into<String>,
         visual: Visual, icon: impl Into<String>, tone: Tone,
