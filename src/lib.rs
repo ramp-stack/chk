@@ -1,5 +1,5 @@
 pub use maverick_os::{Data, Hardware, Image, Media};
-use futures::{FutureExt, future::{LocalBoxFuture, Shared}};
+use futures::{FutureExt, future::{LocalBoxFuture, ready}};
 
 use std::{
     any::{Any, TypeId}, cell::RefCell, collections::HashMap, future::Future,
@@ -10,15 +10,17 @@ pub mod air;
 pub use air::*;
 
 pub type ValidateFn = Rc<dyn Fn(&Value) -> Result<(), String>>;
-pub type FinishFn = Rc<dyn Fn(&Context, &[Value]) -> Result<Outcome, String>>;
+pub type FinishFn = Rc<dyn Fn(&Context, &[Value]) -> LocalBoxFuture<'static, Result<Outcome, String>>>;
 pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
-pub type ActionFn = Rc<dyn Fn(&Context) -> Result<Outcome, String>>;
+pub type ActionFn = Rc<dyn Fn(&Context) -> LocalBoxFuture<'static, Result<Outcome, String>>>;
+pub type TextInputFn = Rc<dyn Fn(&Context, String) -> Option<String>>;
 pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
 pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
-pub type ViewFn = Rc<dyn Fn(&Context) -> (String, Vec<Display>)>;
-pub type ItemsFn = Rc<dyn Fn(&Context) -> Vec<Item>>;
+pub type Utility = (String, Action, bool);
+pub type ViewFn = Rc<dyn Fn(&Context) -> (String, Option<Utility>, Vec<Display>)>;
+pub type ItemsFn = Rc<dyn Fn(&Context) -> (Option<Utility>, Vec<Item>)>;
+pub type InputContentFn = Rc<dyn Fn(&Context) -> (Option<Utility>, Vec<Display>)>;
 pub type SearchFn = Rc<dyn Fn(&Context, &str) -> Vec<Display>>;
-pub type PendingOutcome = Shared<LocalBoxFuture<'static, Result<Outcome, String>>>;
 
 pub trait App {
     fn name() -> String;
@@ -107,6 +109,11 @@ pub enum Action {
         label: String,
         run: ActionFn,
     },
+    TextInput {
+        label: String,
+        icon: String,
+        run: TextInputFn,
+    },
     Copy(Data),
     Share(Data),
     Paste,
@@ -127,22 +134,26 @@ impl Action {
         label: impl Into<String>,
         run: impl Fn(&Context) -> Result<Outcome, String> + 'static,
     ) -> Action {
-        Action::Run {label: label.into(), run: Rc::new(run)}
+        Action::run_async(label, move |ctx| ready(run(&ctx)))
     }
 
     pub fn run_async<F: Future<Output = Result<Outcome, String>> + 'static>(
         label: impl Into<String>, run: impl Fn(Context) -> F + 'static,
     ) -> Action {
-        Action::run(label, move |ctx| Ok(Outcome::pending(run(ctx.clone()))))
+        Action::Run {label: label.into(), run: Rc::new(move |ctx| run(ctx.clone()).boxed_local())}
     }
 
     pub fn send<C: Contract>(
         label: impl Into<String>, instance: Instance<C>, message: C::Message,
     ) -> Action {
-        Action::Run {label: label.into(), run: Rc::new(move |_| {
+        Action::run(label, move |_| {
             instance.clone().send(message.clone());
             Ok(Outcome::None)
-        })}
+        })
+    }
+
+    pub fn text_input(label: &str, icon: &str, run: impl Fn(&Context, String) -> Option<String> + 'static) -> Action {
+        Action::TextInput {label: label.into(), icon: icon.into(), run: Rc::new(run)}
     }
 
     pub fn copy_text(text: impl Into<String>) -> Action {Action::Copy(Data::Text(text.into()))}
@@ -155,7 +166,7 @@ impl Action {
 
     pub fn label(&self) -> &str {
         match self {
-            Action::Open {label, ..} | Action::Run {label, ..} => label,
+            Action::Open {label, ..} | Action::Run {label, ..} | Action::TextInput {label, ..} => label,
             Action::Copy(_) => "Copy",
             Action::Share(_) => "Share",
             Action::Paste => "Paste Clipboard",
@@ -168,10 +179,10 @@ impl Action {
         }
     }
 
-    pub fn execute(&self, ctx: &Context) -> Result<Outcome, String> {
-        match self {
+    pub fn execute(&self, ctx: &Context) -> LocalBoxFuture<'static, Result<Outcome, String>> {
+        let result = match self {
             Action::Open {activity, ..} => Ok(Outcome::Open((**activity).clone())),
-            Action::Run {run, ..} => run(ctx),
+            Action::Run {run, ..} => return run(ctx),
             Action::Copy(data) => {
                 ctx.hardware.set_clipboard(data);
                 Ok(Outcome::None)
@@ -180,14 +191,16 @@ impl Action {
                 ctx.hardware.share(data);
                 Ok(Outcome::None)
             }
-            Action::Paste
+            Action::TextInput {..}
+            | Action::Paste
             | Action::TakePhoto
             | Action::PickImage
             | Action::PickVideo
             | Action::PickGif
             | Action::Done
             | Action::Cancel => Ok(Outcome::None),
-        }
+        };
+        ready(result).boxed_local()
     }
 }
 
@@ -324,9 +337,19 @@ pub enum Tone {
     Danger,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MessageType {
+    Chat,
+    Channel,
+}
+
 #[derive(Clone)]
 pub enum Display {
     Text(String),
+    Alert {
+        message: String,
+        tone: Tone,
+    },
     Actions(Vec<(String, Action)>),
     Data {
         label: String,
@@ -344,6 +367,13 @@ pub enum Display {
         fallback: String,
         flair: Option<(String, Tone)>,
     },
+    Promotion {
+        visual: Visual,
+        title: String,
+        subtitle: String,
+        description: String,
+        action: Option<Action>,
+    },
     Photo(Image),
     Video(Media),
     QrCode {
@@ -360,14 +390,20 @@ pub enum Display {
     },
     Messages {
         room: Id,
+        style: MessageType,
         messages: Option<Vec<Id>>,
         supplied: Option<(Vec<(messages::Message, profile::Profile, Option<String>)>, bool, bool)>,
+        empty: Option<String>,
         on_select: Option<MessageActionFn>,
     },
 }
 
 impl Display {
     pub fn text(text: impl Into<String>) -> Display {Display::Text(text.into())}
+
+    pub fn alert(message: impl Into<String>, tone: Tone) -> Display {
+        Display::Alert {message: message.into(), tone}
+    }
 
     pub fn actions(actions: Vec<(&str, Action)>) -> Display {
         Display::Actions(actions.into_iter().map(|(icon, action)| (icon.into(), action)).collect())
@@ -399,6 +435,16 @@ impl Display {
         Display::Avatar {image, fallback: fallback.into(), flair: flair.map(|(icon, tone)| (icon.into(), tone))}
     }
 
+    pub fn promotion(
+        visual: Visual, title: impl Into<String>, subtitle: impl Into<String>,
+        description: impl Into<String>, action: Option<Action>,
+    ) -> Display {
+        Display::Promotion {
+            visual, title: title.into(), subtitle: subtitle.into(),
+            description: description.into(), action,
+        }
+    }
+
     pub fn photo(photo: Image) -> Display {Display::Photo(photo)}
 
     pub fn video(video: Media) -> Display {Display::Video(video)}
@@ -415,15 +461,21 @@ impl Display {
         Display::SectionedList {sections, empty}
     }
 
-    pub fn messages(room: Id, messages: Option<Vec<Id>>, on_select: Option<MessageActionFn>) -> Display {
-        Display::Messages {room, messages, supplied: None, on_select}
+    pub fn messages(
+        room: Id, style: MessageType, messages: Option<Vec<Id>>,
+        empty: Option<String>, on_select: Option<MessageActionFn>,
+    ) -> Display {
+        Display::Messages {room, style, messages, supplied: None, empty, on_select}
     }
 
     pub fn room_messages(
         room: Id, messages: Vec<(messages::Message, profile::Profile, Option<String>)>,
-        group: bool, show_info: bool, on_select: Option<MessageActionFn>,
+        group: bool, show_info: bool, empty: Option<String>, on_select: Option<MessageActionFn>,
     ) -> Display {
-        Display::Messages {room, messages: None, supplied: Some((messages, group, show_info)), on_select}
+        Display::Messages {
+            room, style: MessageType::Channel, messages: None,
+            supplied: Some((messages, group, show_info)), empty, on_select,
+        }
     }
 }
 
@@ -438,8 +490,7 @@ pub enum Activity {
     View {
         primary: Option<Action>,
         secondary: Option<Action>,
-        utility: Option<(String, Action, bool)>,
-        instances: Option<Vec<InstanceSource>>,
+        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
         content: ViewFn,
     },
     Collect {
@@ -454,15 +505,13 @@ pub enum Activity {
     },
     ViewAndEdit {
         title: String,
-        utility: Option<(String, Action, bool)>,
-        instances: Option<Vec<InstanceSource>>,
+        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
         items: ItemsFn,
         save: SaveFn,
     },
     ViewAndInput {
         title: String,
-        utility: Option<(String, Action, bool)>,
-        content: Vec<Display>,
+        content: InputContentFn,
         placeholder: String,
         solutions: Vec<Action>,
         submit: SubmitFn,
@@ -471,22 +520,23 @@ pub enum Activity {
 
 impl Activity {
     pub fn view(
-        primary: Option<Action>, secondary: Option<Action>, utility: Option<(&str, Action, bool)>,
-        instances: Option<Vec<InstanceSource>>,
-        content: impl Fn(&Context) -> (String, Vec<Display>) + 'static,
+        primary: Option<Action>, secondary: Option<Action>,
+        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
+        content: impl Fn(&Context) -> (String, Option<Utility>, Vec<Display>) + 'static,
     ) -> Activity {
-        Activity::View {
-            primary,
-            secondary,
-            utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
-            instances,
-            content: Rc::new(content),
-        }
+        Activity::View {primary, secondary, instances, content: Rc::new(content)}
     }
 
     pub fn collect(
         title: impl Into<String>, gets: Vec<Get>, instructions: Option<String>,
         finish: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
+    ) -> Activity {
+        Activity::collect_async(title, gets, instructions, move |ctx, values| ready(finish(&ctx, &values)))
+    }
+
+    pub fn collect_async<F: Future<Output = Result<Outcome, String>> + 'static>(
+        title: impl Into<String>, gets: Vec<Get>, instructions: Option<String>,
+        finish: impl Fn(Context, Vec<Value>) -> F + 'static,
     ) -> Activity {
         let title = title.into();
         let mut steps = gets.into_iter().map(|get| {
@@ -497,14 +547,24 @@ impl Activity {
         if let Some(instructions) = instructions {
             steps[0].1.insert(0, Item::Display(Display::text(instructions)));
         }
-        Activity::form(steps, "Continue", finish)
+        Activity::form_async(steps, "Continue", finish)
     }
 
     pub fn form(
         steps: Vec<(String, Vec<Item>)>, submit_label: impl Into<String>,
         finish: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
     ) -> Activity {
-        Activity::Collect {steps, submit_label: submit_label.into(), finish: Rc::new(finish)}
+        Activity::form_async(steps, submit_label, move |ctx, values| ready(finish(&ctx, &values)))
+    }
+
+    pub fn form_async<F: Future<Output = Result<Outcome, String>> + 'static>(
+        steps: Vec<(String, Vec<Item>)>, submit_label: impl Into<String>,
+        finish: impl Fn(Context, Vec<Value>) -> F + 'static,
+    ) -> Activity {
+        Activity::Collect {
+            steps, submit_label: submit_label.into(),
+            finish: Rc::new(move |ctx, values| finish(ctx.clone(), values.to_vec()).boxed_local()),
+        }
     }
 
     pub fn search(
@@ -543,29 +603,28 @@ impl Activity {
     }
 
     pub fn view_and_edit(
-        title: impl Into<String>, utility: Option<(&str, Action, bool)>,
-        instances: Option<Vec<Box<dyn DynInstances>>>,
-        items: impl Fn(&Context) -> Vec<Item> + 'static,
+        title: impl Into<String>,
+        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
+        items: impl Fn(&Context) -> (Option<Utility>, Vec<Item>) + 'static,
         save: impl Fn(&Context, &[Value]) -> Result<(), String> + 'static,
     ) -> Activity {
         Activity::ViewAndEdit {
             title: title.into(),
-            utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
-            instances: instances.map(|catalogs| catalogs.into_iter().map(|catalog| (catalog, None)).collect()),
+            instances,
             items: Rc::new(items),
             save: Rc::new(save),
         }
     }
 
     pub fn view_and_input(
-        title: impl Into<String>, utility: Option<(&str, Action, bool)>,
-        content: Vec<Display>, placeholder: impl Into<String>, solutions: Vec<Action>,
+        title: impl Into<String>,
+        content: impl Fn(&Context) -> (Option<Utility>, Vec<Display>) + 'static,
+        placeholder: impl Into<String>, solutions: Vec<Action>,
         submit: impl Fn(&Context, &Value) -> Result<(), String> + 'static,
     ) -> Activity {
         Activity::ViewAndInput {
             title: title.into(),
-            utility: utility.map(|(icon, action, badge)| (icon.to_string(), action, badge)),
-            content,
+            content: Rc::new(content),
             placeholder: placeholder.into(),
             solutions,
             submit: Rc::new(submit),
@@ -590,7 +649,7 @@ impl Activity {
                 }), values,
             ),
             Activity::ViewAndEdit {items, ..} => {
-                let items = items(ctx);
+                let (_, items) = items(ctx);
                 Get::validate_all(items.iter().filter_map(|item| match item {
                     Item::Edit(get, _) => Some(get),
                     Item::Display(_) => None,
@@ -601,20 +660,18 @@ impl Activity {
         }
     }
 
-    pub fn submit(&self, ctx: &Context, values: &[Value]) -> Result<Outcome, String> {
-        if !self.can_submit(ctx, values)? {return Ok(Outcome::None);}
-        match self {
-            Activity::Collect {finish, ..} => finish(ctx, values),
-            Activity::ViewAndEdit {save, ..} => {
-                save(ctx, values)?;
-                Ok(Outcome::None)
-            }
-            Activity::ViewAndInput {submit, ..} => {
-                submit(ctx, &values[0])?;
-                Ok(Outcome::None)
-            }
-            Activity::View {..} | Activity::Search {..} => Ok(Outcome::None),
-        }
+    pub fn submit(&self, ctx: &Context, values: &[Value]) -> LocalBoxFuture<'static, Result<Outcome, String>> {
+        let result = match self.can_submit(ctx, values) {
+            Ok(true) => match self {
+                Activity::Collect {finish, ..} => return finish(ctx, values),
+                Activity::ViewAndEdit {save, ..} => save(ctx, values).map(|_| Outcome::None),
+                Activity::ViewAndInput {submit, ..} => submit(ctx, &values[0]).map(|_| Outcome::None),
+                Activity::View {..} | Activity::Search {..} => Ok(Outcome::None),
+            },
+            Ok(false) => Ok(Outcome::None),
+            Err(error) => Err(error),
+        };
+        ready(result).boxed_local()
     }
 }
 
@@ -669,7 +726,6 @@ pub struct ListItem {
 #[derive(Clone)]
 pub enum Outcome {
     None,
-    Pending(PendingOutcome),
     Open(Activity),
     Push(Activity),
     Back(usize),
@@ -682,10 +738,6 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    pub fn pending(future: impl Future<Output = Result<Outcome, String>> + 'static) -> Outcome {
-        Outcome::Pending(future.boxed_local().shared())
-    }
-
     pub fn confirmation(
         title: impl Into<String>, message: impl Into<String>,
         visual: Visual, icon: impl Into<String>, tone: Tone,

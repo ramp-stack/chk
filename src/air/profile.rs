@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use crate::{Action, Activity, Context, ListItem, Outcome, Value, Visual};
+use crate::{Action, Activity, Context, ListItem, Outcome, Tone, Value, Visual};
 use super::{media::Media, messages::ChatRoom};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,8 +130,8 @@ impl Profile {
             let (target, open) = (p.name, open.clone());
             ListItem {
                 id: Id::hash(&target), title: p.username.clone(), subtitle: sub(&p),
-                secondary: Block::is_blocked(&air, target).then(|| "Blocked".into()),
-                visual: Some(Visual::Identity(target)), badge: false, flair: None,
+                secondary: None, visual: Some(Visual::Identity(target)), badge: false,
+                flair: Block::is_blocked(&air, target).then(|| ("block".into(), Tone::Danger)),
                 action: Some(Action::run("Open", move |ctx| Ok(Outcome::Open(open(ctx, target))))),
             }
         }).collect()
@@ -145,7 +145,8 @@ impl Profile {
     pub fn selectable_contacts(ctx: &Context, excluded: &[Name]) -> Vec<ListItem> {
         let air = ctx.air();
         Profile::contacts(&air).into_iter()
-            .filter(|p| !Block::is_blocked(&air, p.name) && !excluded.contains(&p.name))
+            .filter(|p| !excluded.contains(&p.name) && !Block::is_blocked(&air, p.name)
+                && !Block::blocked(&air, p.name, air.me()))
             .map(|p| ListItem {
                 id: Id::hash(&p.name), title: p.username.clone(),
                 subtitle: Some(Profile::short_name(p.name)), secondary: None,
@@ -217,7 +218,20 @@ impl PublicProfile {
         p
     }
     pub fn share_with(air: &Air, recipient: Name) {
-        if let Some(p) = PublicProfile::lookup(air, air.me()) {p.share(recipient);}
+        PublicProfile::share_of(air, air.me(), recipient);
+    }
+    pub fn share_of(air: &Air, owner: Name, recipient: Name) {
+        if recipient == air.me() || recipient == owner {return;}
+        if let Some(p) = PublicProfile::lookup(air, owner) {p.share(recipient);}
+    }
+    pub fn share_group(air: &Air, owners: &[Name], recipients: &[Name]) {
+        let me = air.me();
+        for &owner in owners {
+            let Some(profile) = PublicProfile::lookup(air, owner) else {continue;};
+            for &recipient in recipients {
+                if recipient != me && recipient != owner {profile.share(recipient);}
+            }
+        }
     }
 }
 

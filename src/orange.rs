@@ -111,7 +111,7 @@ impl Orange {
         Activity::view_and_input(
             room.title(ctx),
             room.is_group().then(|| ("info", Action::open("Info", Orange::chat_info(ctx, room_id)))),
-            vec![Display::messages(room_id, None, Some(Rc::new(move |ctx, msg| {
+            vec![Display::messages(room_id, None, None, Some(Rc::new(move |ctx, msg| {
                 Action::open("Message", Orange::message_details(
                     ctx, &messages::ChatRoom::get(ctx, room_id), msg,
                 ))
@@ -126,7 +126,7 @@ impl Orange {
         ctx: &Context, room: &messages::ChatRoom, message: messages::Message,
     ) -> Activity {
         Activity::view("Message info", None, None, None, vec![
-            Display::messages(room.id, Some(vec![message.id]), None),
+            Display::messages(room.id, Some(vec![message.id]), None, None),
             Display::table("Info", room.message_info(ctx, &message), vec![
                 ("delete", Action::send("Delete", room.instance(ctx), messages::ChatRoomAction::DeleteMessage(message.id))),
                 ("copy", Action::copy_text(message.text())),
@@ -246,7 +246,7 @@ impl Orange {
             None,
             move |ctx, values| {
                 let recipients = profile::Profile::selected(ctx, values[0].select());
-                let room = messages::ChatRoom::start(ctx, recipients);
+                let room = messages::ChatRoom::start(ctx, recipients)?;
                 Ok(Some(Orange::chat_room(ctx, room.id)))
             },
         )
@@ -262,7 +262,7 @@ impl Orange {
             )],
             None,
             move |ctx, values| {
-                room.add_members(ctx, profile::Profile::selected(ctx, values[0].select()));
+                room.add_members(ctx, profile::Profile::selected(ctx, values[0].select()))?;
                 Ok(None)
             },
         )
@@ -292,7 +292,7 @@ impl Orange {
             Display::avatar(profile.avatar_image()),
             Display::actions(vec![
                 ("message", Action::run("Message", move |ctx| {
-                    let room = messages::ChatRoom::start(ctx, vec![target]);
+                    let room = messages::ChatRoom::start(ctx, vec![target])?;
                     Ok(Some(Orange::chat_room(ctx, room.id)))
                 })),
                 match profile.is_muted() {
@@ -322,7 +322,7 @@ impl Orange {
             Item::Edit(Get::avatar("Avatar", false), profile.avatar_image()),
             Item::Display(Display::actions(vec![
                 ("message", Action::run("Message", move |ctx| {
-                    let room = messages::ChatRoom::start(ctx, vec![target]);
+                    let room = messages::ChatRoom::start(ctx, vec![target])?;
                     Ok(Some(Orange::chat_room(ctx, room.id)))
                 })),
                 match profile.is_muted() {

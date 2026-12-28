@@ -9,12 +9,15 @@ use super::{media::Media, profile::{Block, Profile, PublicProfile}};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageContent {
-    Text(String), Media(Id), MemberAdded(Name), MemberLeft(Name),
+    Text(String), Media(Id), MemberAdded(Name), MemberLeft(Name), System(String),
 }
 impl MessageContent {
+    pub fn is_system(&self) -> bool {
+        matches!(self, MessageContent::System(_) | MessageContent::MemberAdded(_) | MessageContent::MemberLeft(_))
+    }
     fn summary(&self) -> &str {
         match self {
-            MessageContent::Text(t) => t,
+            MessageContent::Text(t) | MessageContent::System(t) => t,
             MessageContent::Media(_) => "Media",
             MessageContent::MemberAdded(_) | MessageContent::MemberLeft(_) => "",
         }
@@ -46,6 +49,7 @@ impl Message {
     }
     fn preview(&self, air: &Air, me: Name, group: bool) -> Option<String> {
         let text = match &self.body {
+            MessageContent::System(t) => return Some(t.clone()),
             MessageContent::MemberAdded(n) => return Some(if *n == me {"You were added".into()}
                 else {format!("{} was added", Profile::username(air, *n))}),
             MessageContent::MemberLeft(n) => return Some(if *n == me {"You left".into()}
@@ -64,7 +68,7 @@ impl Message {
 pub enum ChatRoomAction {
     Send(Id, MessageContent), DeleteMessage(Id),
     CreateGroup, RenameGroup(String), SetGroupPhoto(Option<Media>),
-    AddMember(Name), LeaveGroup, Respond(bool),
+    AddMember(Name), LeaveGroup, Respond(bool), Typing(bool),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,33 +83,63 @@ impl Default for GroupDetails {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChatRoom {
     pub members: Vec<Name>,
+    pub typing: Vec<Name>,
     pub messages: Vec<Message>,
     pub id: Id,
     pub group: Option<GroupDetails>,
     pub previous: Vec<Id>,
     pub left: Option<Name>,
-    accepted: Option<bool>,
+    accepted: BTreeMap<Name, bool>,
 }
 impl Contract for ChatRoom {
     type Message = ChatRoomAction;
-    type Init = (Id, Option<GroupDetails>, Vec<Name>, Vec<Id>);
+    type Init = (Id, Option<GroupDetails>, Vec<Name>, Vec<Id>, BTreeMap<Name, bool>);
     type Result = Option<Id>;
 
-    fn id() -> Id {Id::hash("ChatRoom.v3")}
-    fn init((id, group, mut members, previous): (Id, Option<GroupDetails>, Vec<Name>, Vec<Id>), metadata: Metadata) -> ChatRoom {
+    fn id() -> Id {Id::hash("ChatRoom.v4")}
+    fn init(
+        (id, group, mut members, previous, mut accepted): (
+            Id, Option<GroupDetails>, Vec<Name>, Vec<Id>, BTreeMap<Name, bool>,
+        ),
+        metadata: Metadata,
+    ) -> ChatRoom {
         if !members.contains(&metadata.signer) {members.insert(0, metadata.signer);}
         let mut seen = BTreeSet::new();
         members.retain(|n| seen.insert(*n));
-        ChatRoom {members, messages: Vec::new(), id, group, previous, left: None, accepted: None}
+        accepted.insert(metadata.signer, true);
+        ChatRoom {
+            members, typing: Vec::new(), messages: Vec::new(), id, group, previous,
+            left: None, accepted,
+        }
     }
     fn apply(&mut self, message: ChatRoomAction, metadata: Metadata) -> Option<Id> {
-        if self.left.is_some() || !self.members.contains(&metadata.signer) {return None;}
+        if !self.members.contains(&metadata.signer) {return None;}
+        if self.left.is_some() && !matches!(message, ChatRoomAction::Respond(false)) {return None;}
         match message {
-            ChatRoomAction::Respond(v) if self.group.is_none() && self.members.len() == 2
-                && self.members[1] == metadata.signer => self.accepted = Some(v),
+            ChatRoomAction::Respond(v) => {
+                let prev = self.accepted.insert(metadata.signer, v);
+                if !v {self.typing.retain(|n| *n != metadata.signer);}
+                if v && prev != Some(true) && self.group.is_some()
+                    && let Some(i) = self.messages.iter()
+                        .rposition(|m| m.body == MessageContent::MemberAdded(metadata.signer))
+                {
+                    let mut msg = self.messages.remove(i);
+                    msg.timestamp = metadata.timestamp;
+                    self.messages.push(msg);
+                }
+            }
+            ChatRoomAction::Typing(active) => {
+                self.typing.retain(|n| *n != metadata.signer);
+                if active && self.acceptance(metadata.signer) == Some(true) {
+                    self.typing.push(metadata.signer);
+                    self.typing.sort_unstable();
+                }
+            }
             ChatRoomAction::Send(_, MessageContent::MemberAdded(_) | MessageContent::MemberLeft(_)) => {}
             ChatRoomAction::Send(id, body) => {
                 let id = Id::hash(&(metadata.signer, id));
+                if self.messages.iter().any(|m| m.id == id) {return None;}
+                if !body.is_system() {self.typing.retain(|n| *n != metadata.signer);}
                 self.messages.push(Message {
                     author: metadata.signer, timestamp: metadata.timestamp, body, id,
                     hidden_from: Vec::new(),
@@ -114,7 +148,7 @@ impl Contract for ChatRoom {
             }
             ChatRoomAction::DeleteMessage(id) => {
                 if let Some(i) = self.messages.iter().position(|m| m.id == id)
-                    && !matches!(self.messages[i].body, MessageContent::MemberAdded(_) | MessageContent::MemberLeft(_))
+                    && !self.messages[i].body.is_system()
                 {
                     if self.messages[i].author == metadata.signer {self.messages.remove(i);}
                     else if !self.messages[i].hidden_from.contains(&metadata.signer) {
@@ -136,6 +170,7 @@ impl Contract for ChatRoom {
             }
             ChatRoomAction::LeaveGroup if self.group.is_some() => {
                 self.members.retain(|n| *n != metadata.signer);
+                self.typing.retain(|n| *n != metadata.signer);
                 self.left = Some(metadata.signer);
                 self.append_system(MessageContent::MemberLeft(metadata.signer), metadata);
             }
@@ -146,7 +181,7 @@ impl Contract for ChatRoom {
 }
 impl ChatRoom {
     fn acceptance(&self, owner: Name) -> Option<bool> {
-        if self.group.is_some() || self.members.first() == Some(&owner) {Some(true)} else {self.accepted}
+        self.accepted.get(&owner).copied()
     }
     fn can_send(&self, air: &Air) -> bool {
         let tip = ChatRoom::chain(air, self.id).unwrap().0;
@@ -156,6 +191,18 @@ impl ChatRoom {
             && room.direct_contact(me).filter(|name| *name != me).is_none_or(|name| {
                 !Block::blocked(air, me, name) && !Block::blocked(air, name, me)
             })
+    }
+    fn validate_members(air: &Air, members: &[Name]) -> Result<(), String> {
+        let me = air.me();
+        for &member in members {
+            if Block::blocked(air, member, me) {
+                return Err(format!("{} blocked you. You cannot add them.", Profile::username(air, member)));
+            }
+            if Block::blocked(air, me, member) {
+                return Err(format!("Unblock {} before adding them.", Profile::username(air, member)));
+            }
+        }
+        Ok(())
     }
     fn direct_contact(&self, me: Name) -> Option<Name> {
         if self.group.is_some() || !self.members.contains(&me) {return None;}
@@ -211,11 +258,13 @@ impl ChatRoom {
             (r.left.is_some() && r.members.contains(&me)).then(|| {
                 let mut prev = r.previous.clone();
                 prev.push(cur.id());
-                (r.group.clone(), r.members.clone(), prev)
+                let mut accepted = r.accepted.clone();
+                accepted.retain(|n, _| r.members.contains(n));
+                (r.group.clone(), r.members.clone(), prev, accepted)
             })
         };
-        let Some((group, members, prev)) = create else {return cur;};
-        let next = air.instances::<ChatRoom>().create((Id::random(), group, members.clone(), prev));
+        let Some((group, members, prev, accepted)) = create else {return cur;};
+        let next = air.instances::<ChatRoom>().create((Id::random(), group, members.clone(), prev, accepted));
         next.notify(cur.notifications_enabled());
         cur.notify(false);
         for m in members {
@@ -237,20 +286,27 @@ impl ChatRoom {
         else {self.direct_contact(air.me()).and_then(|c| Profile::for_air(air, c).avatar_image())}
     }
     fn visual_for(&self, air: &Air) -> Option<Visual> {
-        if self.group.is_some() {Some(Visual::Icon("group".into()))}
-        else {self.direct_contact(air.me()).map(Visual::Identity)}
+        if self.group.is_some() {
+            Some(self.avatar_for(air).map(Visual::Image).unwrap_or_else(|| Visual::Icon("group".into())))
+        } else {self.direct_contact(air.me()).map(Visual::Identity)}
     }
     fn all_messages(&self, air: &Air) -> Vec<Message> {
         let (me, (tip, hist)) = (air.me(), ChatRoom::chain(air, self.id).unwrap());
+        let chain = ChatRoom::all_instances(&tip, &hist);
+        let mut accepted = BTreeSet::new();
         let mut gens: BTreeMap<usize, Vec<&Instance<ChatRoom>>> = BTreeMap::new();
-        for i in ChatRoom::all_instances(&tip, &hist) {
-            gens.entry(i.pending().previous.len()).or_default().push(i);
+        for i in chain {
+            let r = i.pending();
+            accepted.extend(r.accepted.iter().filter(|&(_, &v)| v).map(|(&n, _)| n));
+            gens.entry(r.previous.len()).or_default().push(i);
         }
         let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
         for list in gens.into_values() {
             let concurrent = list.len() > 1;
             let mut batch: Vec<Message> = list.into_iter()
-                .flat_map(|i| i.pending().visible_messages(me).cloned().collect::<Vec<_>>()).collect();
+                .flat_map(|i| i.pending().visible_messages(me)
+                    .filter(|m| !matches!(&m.body, MessageContent::MemberAdded(n) if !accepted.contains(n)))
+                    .cloned().collect::<Vec<_>>()).collect();
             if concurrent {batch.sort_by_key(|m| (m.timestamp, m.id));}
             out.extend(batch.into_iter().filter(|m| seen.insert(m.id)));
         }
@@ -266,7 +322,8 @@ impl ChatRoom {
             let s = i.pending();
             if s.owner == me && ids.contains(&s.room) {read.extend(s.read.iter().copied());}
         }
-        self.all_messages(air).into_iter().filter(|m| m.author != me && !read.contains(&m.id))
+        self.all_messages(air).into_iter()
+            .filter(|m| (m.author != me || matches!(m.body, MessageContent::System(_))) && !read.contains(&m.id))
             .map(|m| m.id).collect()
     }
     fn is_muted_air(&self, air: &Air) -> bool {
@@ -275,7 +332,7 @@ impl ChatRoom {
             None => ChatRoom::chain(air, self.id).unwrap().0.notifications_muted(),
         }
     }
-    fn is_unread(&self, air: &Air) -> bool {
+    pub fn is_unread(&self, air: &Air) -> bool {
         let me = air.me();
         if self.left == Some(me) || self.is_muted_air(air) {return false;}
         match self.acceptance(me) {
@@ -286,8 +343,22 @@ impl ChatRoom {
     }
     fn preview(&self, air: &Air) -> Option<String> {
         let me = air.me();
-        if self.acceptance(me).is_none() {return Some("Tap to preview".into());}
+        if self.acceptance(me).is_none() {
+            return Some(if self.is_group() {
+                format!("{} sent you a group request", self.request_sender_air(air).0)
+            } else {
+                "Sent you a message request".into()
+            });
+        }
         if self.left == Some(me) {return Some("You left this group".into());}
+        let typing = self.typing_names(air);
+        if !typing.is_empty() {
+            return Some(match typing.as_slice() {
+                [one] => format!("{one} is typing..."),
+                [first, second] => format!("{first} and {second} are typing..."),
+                _ => format!("{} and {} others are typing...", typing[0], typing.len() - 1),
+            });
+        }
         self.all_messages(air).into_iter().next_back().map_or_else(
             || Some("No messages yet.".into()), |m| m.preview(air, me, self.is_group()),
         )
@@ -315,26 +386,30 @@ impl ChatRoom {
     }
     pub fn has_unread_air(air: &Air) -> bool {ChatRoom::list(air).into_iter().any(|r| r.is_unread(air))}
     pub fn has_unread(ctx: &Context) -> bool {ChatRoom::has_unread_air(&ctx.air())}
-    pub fn start(ctx: &Context, mut recipients: Vec<Name>) -> ChatRoom {
+    pub fn start(ctx: &Context, mut recipients: Vec<Name>) -> Result<ChatRoom, String> {
         let (air, me) = (ctx.air(), ctx.air().me());
         recipients.retain(|n| *n != me);
         recipients.sort_unstable();
         recipients.dedup();
         let id = if recipients.len() <= 1 {
             let r = recipients.first().copied().unwrap_or(me);
-            if let Some(i) = ChatRoom::find_direct(&air, r) {return i.pending().clone();}
+            if let Some(i) = ChatRoom::find_direct(&air, r) {return Ok(i.pending().clone());}
             Id::hash(&(me, r))
         } else {Id::random()};
-        let instance = air.instances::<ChatRoom>().create((id, None, Vec::new(), Vec::new()));
+        ChatRoom::validate_members(&air, &recipients)?;
+        let instance = air.instances::<ChatRoom>().create((id, None, Vec::new(), Vec::new(), BTreeMap::new()));
         let muted = recipients.len() == 1 && Mute::is_muted_air(&air, recipients[0]);
         instance.notify(!muted);
         if recipients.len() > 1 {instance.clone().send(ChatRoomAction::CreateGroup);}
+        let mut owners = Vec::with_capacity(recipients.len() + 1);
+        owners.push(me);
+        owners.extend_from_slice(&recipients);
+        PublicProfile::share_group(&air, &owners, &recipients);
         for r in recipients {
-            PublicProfile::share_with(&air, r);
             instance.share(r);
             instance.clone().send(ChatRoomAction::AddMember(r));
         }
-        instance.pending().clone()
+        Ok(instance.pending().clone())
     }
     pub fn save(ctx: &Context, id: Id, values: &[Value]) -> Result<(), String> {
         let (air, room) = (ctx.air(), ChatRoom::get(ctx, id));
@@ -360,9 +435,9 @@ impl ChatRoom {
         ChatRoom::list(&air).into_iter().map(|r| {
             let (id, open) = (r.id, open.clone());
             let muted = r.members.contains(&air.me()) && r.is_muted_air(&air);
-            let secondary = r.acceptance(air.me()).is_none().then(|| "Request".into());
+            // let secondary = r.acceptance(air.me()).is_none().then(|| "Request".into());
             ListItem {
-                id, title: r.title_for(&air), subtitle: r.preview(&air), secondary, visual: r.visual_for(&air),
+                id, title: r.title_for(&air), subtitle: r.preview(&air), secondary: None, visual: r.visual_for(&air),
                 badge: r.is_unread(&air), flair: muted.then(|| ("mute".into(), Tone::Default)),
                 action: Some(Action::run("Open", move |ctx| Ok(Outcome::Open(open(ctx, id))))),
             }
@@ -398,7 +473,7 @@ impl ChatRoom {
                 if m != me {PublicProfile::share_with(&air, m);}
             }
         }
-        let mut instance = self.instance(ctx);
+        let mut instance = if accept {self.writable(&air)} else {self.instance(ctx)};
         instance.notify(accept && !muted);
         instance.send(ChatRoomAction::Respond(accept));
     }
@@ -412,8 +487,33 @@ impl ChatRoom {
             }
         }
     }
+    pub fn sync_group_profiles(air: &Air, shared: &mut BTreeSet<(Id, Name)>) {
+        let me = air.me();
+        let Some(mine) = PublicProfile::lookup(air, me) else {return;};
+        let profile_id = mine.id();
+        for (tip, _) in ChatRoom::grouped(air) {
+            let room = tip.pending();
+            if room.group.is_none() || room.left == Some(me) || !room.members.contains(&me)
+                || room.acceptance(me) != Some(true) {continue;}
+            for &member in &room.members {
+                if member == me || Block::blocked(air, me, member) {continue;}
+                if shared.insert((profile_id, member)) {mine.share(member);}
+            }
+        }
+    }
     pub fn is_group(&self) -> bool {self.group.is_some()}
-    pub fn is_accepted(&self, ctx: &Context) -> bool {self.acceptance(ctx.air().me()) == Some(true)}
+    pub fn is_accepted_air(&self, air: &Air) -> bool {self.acceptance(air.me()) == Some(true)}
+    pub fn is_accepted(&self, ctx: &Context) -> bool {self.is_accepted_air(&ctx.air())}
+    pub fn can_send_in(&self, ctx: &Context) -> bool {self.can_send(&ctx.air())}
+    pub fn typing_names(&self, air: &Air) -> Vec<String> {
+        let me = air.me();
+        if self.left == Some(me) || self.acceptance(me) != Some(true) {return Vec::new();}
+        self.typing.iter().copied()
+            .filter(|&name| name != me && self.members.contains(&name)
+                && !Block::blocked(air, me, name) && !Block::blocked(air, name, me))
+            .map(|name| Profile::username(air, name))
+            .collect()
+    }
     pub fn instance(&self, ctx: &Context) -> Instance<ChatRoom> {ChatRoom::chain(&ctx.air(), self.id).unwrap().0}
     pub fn is_muted(&self, ctx: &Context) -> bool {self.is_muted_air(&ctx.air())}
     pub fn set_muted(&self, ctx: &Context, muted: bool) {
@@ -424,18 +524,30 @@ impl ChatRoom {
     }
     pub fn title(&self, ctx: &Context) -> String {self.title_for(&ctx.air())}
     pub fn avatar(&self, ctx: &Context) -> Option<Image> {self.avatar_for(&ctx.air())}
-    pub fn request_sender(&self, ctx: &Context) -> (String, Visual) {
-        if let Some(group) = &self.group {return (group.name.clone(), Visual::Icon("group".into()));}
-        let air = ctx.air();
-        let sender = self.direct_contact(air.me()).unwrap();
+    fn request_sender_air(&self, air: &Air) -> (String, Visual) {
+        let me = air.me();
+        let sender = if self.group.is_some() {
+            let (tip, hist) = ChatRoom::chain(air, self.id).unwrap();
+            ChatRoom::all_instances(&tip, &hist).into_iter().rev()
+                .find_map(|i| i.pending().messages.iter().rev()
+                    .find(|m| m.body == MessageContent::MemberAdded(me))
+                    .map(|m| m.author))
+                .unwrap_or_else(|| self.members.iter().copied().find(|&m| m != me).unwrap_or(me))
+        } else {
+            self.direct_contact(me).unwrap()
+        };
         (
-            PublicProfile::lookup(&air, sender).map(|profile| profile.pending().username.clone())
+            PublicProfile::lookup(air, sender).map(|profile| profile.pending().username.clone())
                 .unwrap_or_else(|| Profile::short_name(sender)),
             Visual::Identity(sender),
         )
     }
+    pub fn request_sender(&self, ctx: &Context) -> (String, Visual) {
+        self.request_sender_air(&ctx.air())
+    }
     pub fn request_text(&self, ctx: &Context) -> String {
-        format!("You received a message request from\n{}", self.request_sender(ctx).0)
+        let kind = if self.is_group() {"group message"} else {"message"};
+        format!("You received a {kind} request from\n{}", self.request_sender(ctx).0)
     }
     pub fn list_members(&self, ctx: &Context, open: impl Fn(&Context, Name) -> Activity + 'static) -> Vec<ListItem> {
         let (air, me, open) = (ctx.air(), ctx.air().me(), Rc::new(open));
@@ -493,19 +605,29 @@ impl ChatRoom {
         rows.push((if mine {"Sent at"} else {"Received at"}.into(), message.timestamp.to_string()));
         rows
     }
-    pub fn add_members(&self, ctx: &Context, members: Vec<Name>) {
-        if members.is_empty() {return;}
+    pub fn add_members(&self, ctx: &Context, members: Vec<Name>) -> Result<(), String> {
+        if members.is_empty() {return Ok(());}
         let air = ctx.air();
+        ChatRoom::validate_members(&air, &members)?;
         for m in self.all_messages(&air) {
             if let MessageContent::Media(id) = m.body {Media::share(&air, id, &members);}
         }
         let mut target = self.writable(&air);
+        let existing = target.pending().members.clone();
+        let mut added = Vec::new();
         for m in members {
-            if target.pending().members.contains(&m) {continue;}
-            PublicProfile::share_with(&air, m);
+            if existing.contains(&m) || added.contains(&m) {continue;}
             target.share(m);
             target.send(ChatRoomAction::AddMember(m));
+            added.push(m);
         }
+        if !added.is_empty() {
+            PublicProfile::share_group(&air, &existing, &added);
+            let mut all = existing;
+            all.extend_from_slice(&added);
+            PublicProfile::share_group(&air, &added, &all);
+        }
+        Ok(())
     }
     pub fn send_message(&self, ctx: &Context, value: &Value) -> Result<(), String> {
         let air = ctx.air();
@@ -522,6 +644,12 @@ impl ChatRoom {
         let members = {target.pending().members.clone()};
         let media = Media::create(&air, media, &members);
         target.send(ChatRoomAction::Send(Id::random(), MessageContent::Media(media)));
+        Ok(())
+    }
+    pub fn send_system(&self, ctx: &Context, text: impl Into<String>) -> Result<(), String> {
+        let air = ctx.air();
+        if !self.can_send(&air) {return Err("You cannot send messages in this conversation.".into());}
+        self.writable(&air).send(ChatRoomAction::Send(Id::random(), MessageContent::System(text.into())));
         Ok(())
     }
     pub fn leave(&self, ctx: &Context) {

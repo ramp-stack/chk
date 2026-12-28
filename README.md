@@ -15,10 +15,19 @@ the context; it only writes when that identity has no saved account configuratio
 Context resources are shared by cloned contexts and scoped to the active account,
 so app-owned state can be retained across root reconstruction.
 
-`Action::run_async` and `Outcome::pending` return an owned, shared local future.
-The adapter awaits it without blocking the UI, preserves recoverable errors, and
-cancels unfinished work when its last owner is dropped. `App::open_link` recognizes
+`Action::run_async`, `Activity::collect_async`, and `Activity::form_async` accept
+callbacks returning owned local futures. `Action::execute` and `Activity::submit`
+return those futures directly; `Outcome` describes only the completed result.
+The ordinary `run`, `collect`, and `form` constructors retain synchronous callbacks
+and wrap their immediate results in ready futures. Adapters await unfinished work
+without replacing the current controls with a waiting page, preserve recoverable
+errors, and cancel work when its owner is dropped. `App::open_link` recognizes
 incoming URLs and returns an ordinary app action for the adapter to execute.
+
+`Action::text_input(label, icon, run)` adds an action to a `Get::string` field.
+The adapter calls `run` with the app context and the field's current text on each tap.
+Return `Some(text)` to replace the value and trigger normal validation, or `None` to
+leave the field untouched.
 
 `Activity::search_with` computes display content from the current context and
 query, allowing apps to search their full records. The ordinary `search` constructor
@@ -27,14 +36,26 @@ still filters supplied rows by title, subtitle, and secondary text.
 adapters own row recycling across the groups. `Visual::Image` presents a saved local
 photo without treating the row as an AIR identity.
 
-`Activity::view` accepts a callback returning `(String, Vec<Display>)`, so the
-title and content are computed together from the current context. Build filtered
-instance sources with `catalog.watch(predicate)`. The `WatchInstances` extension
-trait and source types live in `chk::air` and are re-exported by CHK;
-the predicate should select immutable ownership or identity fields. The source
-supplies a fingerprint of each matching contract's current state, so bridges can
-skip updates that leave the displayed scope unchanged. Catalog discovery remains
-active to include matching instances that arrive after the view opens.
+`Activity::view` accepts a callback returning `(String, Option<Utility>, Vec<Display>)`,
+so the title, header action, and content are computed together from the current context.
+Both `Activity::view` and `Activity::view_and_edit` accept the same subscription list:
+
+```rust
+Some(vec![
+    air.instances::<profile::PublicProfile>().watch_instances(vec![profile_id]),
+    air.instances::<messages::ChatRoom>().watch_all(),
+])
+```
+
+`watch_instances` observes only the supplied instance IDs; `watch_all` observes new
+instances and edits to existing instances of that contract type. Use
+`catalog.watch(predicate)` to discover records matching immutable ownership or
+identity fields, including block/mute records created after opening a profile.
+The `WatchInstances` extension trait lives in `chk::air` and is re-exported by CHK.
+CHK handles discovery, instance notifications, and scoped snapshot comparisons through
+`Context::refresh_instances` and `Context::next_instances`. Bridges retain this state
+and rebuild their content only when CHK reports a relevant change. These subscriptions
+use existing AIR notifications without polling timers or changes to the transport.
 
 `Display::avatar(image, fallback, flair)` shows the fallback icon when there is no
 image, with `None` for no flair or `Some((icon, tone))` for an action or status marker.
