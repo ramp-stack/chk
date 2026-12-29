@@ -32,7 +32,12 @@ impl Serialize for Media {
 impl<'de> Deserialize<'de> for Media {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Media, D::Error> {
         let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Media::from_bytes(bytes).ok_or_else(|| serde::de::Error::custom("invalid media bytes"))
+        match bytes.as_slice() {
+            [0 | 3, payload @ ..] if std::str::from_utf8(payload).is_ok() => {}
+            [1 | 2, ..] => {}
+            _ => return Err(serde::de::Error::custom("invalid media bytes")),
+        }
+        Ok(Media {data: Arc::new(OnceLock::new()), bytes: Arc::new(OnceLock::from(bytes))})
     }
 }
 
@@ -195,15 +200,5 @@ impl Media {
             Data::Image(image) => Some(image.clone()),
             _ => None,
         }
-    }
-
-    fn from_bytes(bytes: Vec<u8>) -> Option<Media> {
-        let (&tag, payload) = bytes.split_first()?;
-        match tag {
-            0 | 3 => {std::str::from_utf8(payload).ok()?;}
-            1 | 2 => {}
-            _ => return None,
-        }
-        Some(Media {data: Arc::new(OnceLock::new()), bytes: Arc::new(OnceLock::from(bytes))})
     }
 }

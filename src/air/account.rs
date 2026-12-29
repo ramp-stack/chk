@@ -86,7 +86,8 @@ impl Accounts {
             ListItem {
                 id: Id::hash(&p.name), title: p.username.clone(),
                 subtitle: Some(subtitle.into()),
-                secondary: active.then(|| "Current".into()), visual: Some(Visual::Identity(p.name)),
+                secondary: active.then(|| "Current".into()),
+                visual: Some(p.avatar_image().map(Visual::Image).unwrap_or_else(|| Visual::Icon("profile".into()))),
                 badge: ChatRoom::has_unread_air(&air), flair: None,
                 action: (!active).then(|| Action::run("Switch profile", move |ctx| {
                     accounts.switch(i, &ctx.hardware);

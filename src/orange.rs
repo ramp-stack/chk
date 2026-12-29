@@ -39,6 +39,7 @@ impl OrangeLinks {
     }
 }
 
+#[derive(Default)]
 pub struct Orange;
 
 impl Orange {
@@ -564,7 +565,7 @@ impl Orange {
 impl App for Orange {
     fn name() -> &'static str {"Orange"}
 
-    fn roots(ctx: &Context) -> Vec<Root> {
+    fn roots(&self, ctx: &Context) -> Vec<Root> {
         vec![
             Root::icon(
                 "Messages", "messages",

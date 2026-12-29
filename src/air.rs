@@ -2,9 +2,9 @@ pub use ::air::{Contract, Id, Name};
 pub use air_live::{Air, Instance, Instances, traits::{DynInstance, DynInstances}};
 use futures::future::{LocalBoxFuture, select_all};
 
-use std::{collections::HashMap, hash::Hash, rc::Rc};
+use std::{hash::Hash, rc::Rc};
 
-use crate::Context;
+use crate::{ActivitySource, Context, InstanceWatch};
 
 pub mod account;
 pub use account::*;
@@ -16,15 +16,15 @@ pub mod link;
 pub type InstanceSnapshotFn = Rc<dyn Fn(&dyn DynInstance) -> Option<Id>>;
 
 pub trait WatchInstances<C: Contract + Hash> {
-    fn watch_all(self) -> (Box<dyn DynInstances>, Option<InstanceSnapshotFn>);
-    fn watch_instances(self, ids: Vec<Id>) -> (Box<dyn DynInstances>, Option<InstanceSnapshotFn>);
-    fn watch(self, filter: impl Fn(&C) -> bool + 'static) -> (Box<dyn DynInstances>, Option<InstanceSnapshotFn>);
+    fn watch_all(self) -> InstanceWatch;
+    fn watch_instances(self, ids: Vec<Id>) -> InstanceWatch;
+    fn watch(self, filter: impl Fn(&C) -> bool + 'static) -> InstanceWatch;
 }
 
 impl<C: Contract + Hash> WatchInstances<C> for Instances<C> {
-    fn watch_all(self) -> (Box<dyn DynInstances>, Option<InstanceSnapshotFn>) {(self.boxed(), None)}
+    fn watch_all(self) -> InstanceWatch {(self.boxed(), None)}
 
-    fn watch_instances(self, ids: Vec<Id>) -> (Box<dyn DynInstances>, Option<InstanceSnapshotFn>) {
+    fn watch_instances(self, ids: Vec<Id>) -> InstanceWatch {
         (self.boxed(), Some(Rc::new(move |instance| {
             if !ids.contains(&instance.id()) {return None;}
             let notifications = (instance.notifications_enabled(), instance.notifications_muted());
@@ -33,7 +33,7 @@ impl<C: Contract + Hash> WatchInstances<C> for Instances<C> {
         })))
     }
 
-    fn watch(self, filter: impl Fn(&C) -> bool + 'static) -> (Box<dyn DynInstances>, Option<InstanceSnapshotFn>) {
+    fn watch(self, filter: impl Fn(&C) -> bool + 'static) -> InstanceWatch {
         (self.boxed(), Some(Rc::new(move |instance| {
             let pending = instance.pending();
             let value = pending.value().downcast_ref::<C>().unwrap();
@@ -43,10 +43,7 @@ impl<C: Contract + Hash> WatchInstances<C> for Instances<C> {
 }
 
 impl Context {
-    pub fn refresh_instances(sources: &mut [(
-        Box<dyn DynInstances>, Option<InstanceSnapshotFn>,
-        HashMap<Id, (Box<dyn DynInstance>, Option<Id>)>,
-    )]) -> bool {
+    pub fn refresh_instances(sources: &mut [ActivitySource]) -> bool {
         let mut changed = false;
         for (catalog, snapshot, known) in sources {
             let instances = catalog.list();
@@ -80,10 +77,7 @@ impl Context {
         changed
     }
 
-    pub async fn next_instances(sources: &mut [(
-        Box<dyn DynInstances>, Option<InstanceSnapshotFn>,
-        HashMap<Id, (Box<dyn DynInstance>, Option<Id>)>,
-    )]) -> bool {
+    pub async fn next_instances(sources: &mut [ActivitySource]) -> bool {
         if sources.is_empty() {return std::future::pending().await;}
         {
             let mut waits: Vec<LocalBoxFuture<'_, ()>> = Vec::new();

@@ -1,10 +1,7 @@
 pub use maverick_os::{Data, Hardware, Image, Media};
 use futures::{FutureExt, future::{LocalBoxFuture, ready}};
 
-use std::{
-    any::{Any, TypeId}, cell::RefCell, collections::HashMap, future::Future,
-    ops::{Bound, RangeBounds}, rc::Rc,
-};
+use std::{collections::HashMap, future::Future, ops::{Bound, RangeBounds}, rc::Rc};
 
 pub mod air;
 pub use air::*;
@@ -15,6 +12,11 @@ pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
 pub type ActionFn = Rc<dyn Fn(&Context) -> LocalBoxFuture<'static, Result<Outcome, String>>>;
 pub type TextInputFn = Rc<dyn Fn(&Context, String) -> Option<String>>;
 pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
+pub type ActivitySource = (
+    Box<dyn DynInstances>, Option<InstanceSnapshotFn>, HashMap<Id, (Box<dyn DynInstance>, Option<Id>)>,
+);
+pub type InstanceWatch = (Box<dyn DynInstances>, Option<InstanceSnapshotFn>);
+pub type SuppliedMessage = (messages::Message, profile::Profile, Option<String>);
 pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
 pub type Utility = (String, Action, bool);
 pub type ViewFn = Rc<dyn Fn(&Context) -> (String, Option<Utility>, Vec<Display>)>;
@@ -22,12 +24,12 @@ pub type ItemsFn = Rc<dyn Fn(&Context) -> (Option<Utility>, Vec<Item>)>;
 pub type InputContentFn = Rc<dyn Fn(&Context) -> (Option<Utility>, Vec<Display>)>;
 pub type SearchFn = Rc<dyn Fn(&Context, &str) -> Vec<Display>>;
 
-pub trait App {
+pub trait App: Default + 'static {
     fn name() -> String;
     fn appearance() -> Appearance {Appearance::Dark(Color::from_hex("#ffdd00", 255))}
-    fn roots(ctx: &Context) -> Vec<Root>;
+    fn roots(&self, ctx: &Context) -> Vec<Root>;
     fn terms() -> Option<Vec<(String, String)>> {None}
-    fn open_link(_: &str) -> Option<Action> {None}
+    fn open_link(&self, _: &str) -> Option<Action> {None}
 }
 
 #[derive(Clone)]
@@ -130,11 +132,8 @@ impl Action {
         Action::Open {label: label.into(), icon: icon.into(), activity: Box::new(activity)}
     }
 
-    pub fn run(
-        label: impl Into<String>,
-        run: impl Fn(&Context) -> Result<Outcome, String> + 'static,
-    ) -> Action {
-        Action::run_async(label, move |ctx| ready(run(&ctx)))
+    pub fn run(label: impl Into<String>, run: impl Fn(&Context) -> Result<Outcome, String> + 'static) -> Action {
+        Action::Run {label: label.into(), run: Rc::new(move |ctx| ready(run(ctx)).boxed_local())}
     }
 
     pub fn run_async<F: Future<Output = Result<Outcome, String>> + 'static>(
@@ -143,13 +142,14 @@ impl Action {
         Action::Run {label: label.into(), run: Rc::new(move |ctx| run(ctx.clone()).boxed_local())}
     }
 
-    pub fn send<C: Contract>(
-        label: impl Into<String>, instance: Instance<C>, message: C::Message,
-    ) -> Action {
-        Action::run(label, move |_| {
-            instance.clone().send(message.clone());
-            Ok(Outcome::None)
-        })
+    pub fn send<C: Contract>(label: impl Into<String>, instance: Instance<C>, message: C::Message) -> Action {
+        Action::Run {
+            label: label.into(),
+            run: Rc::new(move |_| {
+                instance.clone().send(message.clone());
+                ready(Ok(Outcome::None)).boxed_local()
+            }),
+        }
     }
 
     pub fn text_input(label: &str, icon: &str, run: impl Fn(&Context, String) -> Option<String> + 'static) -> Action {
@@ -239,6 +239,18 @@ pub enum Get {
 }
 
 impl Get {
+    pub fn steps(title: String, gets: Vec<Get>, instructions: Option<String>) -> Vec<(String, Vec<Item>)> {
+        let mut steps = gets.into_iter().map(|get| {
+            let value = get.initial();
+            (title.clone(), vec![Item::Edit(get, value)])
+        }).collect::<Vec<_>>();
+        if steps.is_empty() {steps.push((title, Vec::new()));}
+        if let Some(instructions) = instructions {
+            steps[0].1.insert(0, Item::Display(Display::Text(instructions)));
+        }
+        steps
+    }
+
     pub fn initial(&self) -> Value {
         match self {
             Get::String {..} | Get::ScanQr {..} => Value::String(String::new()),
@@ -374,7 +386,10 @@ pub enum Display {
         description: String,
         action: Option<Action>,
     },
-    Photo(Image),
+    Photo {
+        image: Image,
+        action: Option<Action>,
+    },
     Video(Media),
     QrCode {
         data: String,
@@ -392,7 +407,7 @@ pub enum Display {
         room: Id,
         style: MessageType,
         messages: Option<Vec<Id>>,
-        supplied: Option<(Vec<(messages::Message, profile::Profile, Option<String>)>, bool, bool)>,
+        supplied: Option<(Vec<SuppliedMessage>, bool, bool)>,
         empty: Option<String>,
         on_select: Option<MessageActionFn>,
     },
@@ -445,7 +460,11 @@ impl Display {
         }
     }
 
-    pub fn photo(photo: Image) -> Display {Display::Photo(photo)}
+    pub fn photo(image: Image) -> Display {Display::Photo {image, action: None}}
+
+    pub fn photo_action(image: Image, action: Action) -> Display {
+        Display::Photo {image, action: Some(action)}
+    }
 
     pub fn video(video: Media) -> Display {Display::Video(video)}
 
@@ -455,6 +474,19 @@ impl Display {
 
     pub fn list(items: Vec<ListItem>, empty: Option<String>) -> Display {
         Display::List {items, empty}
+    }
+
+    pub fn search_list(query: &str, mut items: Vec<ListItem>, empty: Option<String>) -> Display {
+        let needle = query.to_lowercase();
+        items.retain(|item| {
+            let title = item.title.to_lowercase();
+            let subtitle = item.subtitle.as_deref().unwrap_or("").to_lowercase();
+            let secondary = item.secondary.as_deref().unwrap_or("").to_lowercase();
+            needle.split_whitespace().all(|term| {
+                title.contains(term) || subtitle.contains(term) || secondary.contains(term)
+            })
+        });
+        Display::list(items, empty)
     }
 
     pub fn sectioned_list(sections: Vec<(String, Vec<ListItem>)>, empty: Option<String>) -> Display {
@@ -469,7 +501,7 @@ impl Display {
     }
 
     pub fn room_messages(
-        room: Id, messages: Vec<(messages::Message, profile::Profile, Option<String>)>,
+        room: Id, messages: Vec<SuppliedMessage>,
         group: bool, show_info: bool, empty: Option<String>, on_select: Option<MessageActionFn>,
     ) -> Display {
         Display::Messages {
@@ -490,7 +522,7 @@ pub enum Activity {
     View {
         primary: Option<Action>,
         secondary: Option<Action>,
-        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
+        instances: Option<Vec<InstanceWatch>>,
         content: ViewFn,
     },
     Collect {
@@ -505,7 +537,7 @@ pub enum Activity {
     },
     ViewAndEdit {
         title: String,
-        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
+        instances: Option<Vec<InstanceWatch>>,
         items: ItemsFn,
         save: SaveFn,
     },
@@ -521,7 +553,7 @@ pub enum Activity {
 impl Activity {
     pub fn view(
         primary: Option<Action>, secondary: Option<Action>,
-        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
+        instances: Option<Vec<InstanceWatch>>,
         content: impl Fn(&Context) -> (String, Option<Utility>, Vec<Display>) + 'static,
     ) -> Activity {
         Activity::View {primary, secondary, instances, content: Rc::new(content)}
@@ -531,30 +563,30 @@ impl Activity {
         title: impl Into<String>, gets: Vec<Get>, instructions: Option<String>,
         finish: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
     ) -> Activity {
-        Activity::collect_async(title, gets, instructions, move |ctx, values| ready(finish(&ctx, &values)))
+        Activity::Collect {
+            steps: Get::steps(title.into(), gets, instructions), submit_label: "Continue".into(),
+            finish: Rc::new(move |ctx, values| ready(finish(ctx, values)).boxed_local()),
+        }
     }
 
     pub fn collect_async<F: Future<Output = Result<Outcome, String>> + 'static>(
         title: impl Into<String>, gets: Vec<Get>, instructions: Option<String>,
         finish: impl Fn(Context, Vec<Value>) -> F + 'static,
     ) -> Activity {
-        let title = title.into();
-        let mut steps = gets.into_iter().map(|get| {
-            let value = get.initial();
-            (title.clone(), vec![Item::Edit(get, value)])
-        }).collect::<Vec<_>>();
-        if steps.is_empty() {steps.push((title, Vec::new()));}
-        if let Some(instructions) = instructions {
-            steps[0].1.insert(0, Item::Display(Display::text(instructions)));
+        Activity::Collect {
+            steps: Get::steps(title.into(), gets, instructions), submit_label: "Continue".into(),
+            finish: Rc::new(move |ctx, values| finish(ctx.clone(), values.to_vec()).boxed_local()),
         }
-        Activity::form_async(steps, "Continue", finish)
     }
 
     pub fn form(
         steps: Vec<(String, Vec<Item>)>, submit_label: impl Into<String>,
         finish: impl Fn(&Context, &[Value]) -> Result<Outcome, String> + 'static,
     ) -> Activity {
-        Activity::form_async(steps, submit_label, move |ctx, values| ready(finish(&ctx, &values)))
+        Activity::Collect {
+            steps, submit_label: submit_label.into(),
+            finish: Rc::new(move |ctx, values| ready(finish(ctx, values)).boxed_local()),
+        }
     }
 
     pub fn form_async<F: Future<Output = Result<Outcome, String>> + 'static>(
@@ -571,26 +603,20 @@ impl Activity {
         title: impl Into<String>, placeholder: impl Into<String>,
         items: Vec<ListItem>, empty: Option<String>,
     ) -> Activity {
-        Activity::search_with(title, placeholder, move |ctx, query| {
-            let needle = query.trim().to_lowercase();
-            let mut items = items.clone();
-            for item in &mut items {
-                if let Some(Visual::Identity(name)) = item.visual {
-                    item.title = if name == ctx.air().me() {
-                        format!("{} (You)", profile::Profile::me(ctx).username)
-                    } else {profile::Profile::get(ctx, name).username};
+        Activity::Search {
+            title: title.into(), placeholder: placeholder.into(),
+            content: Rc::new(move |ctx, query| {
+                let mut items = items.clone();
+                for item in &mut items {
+                    if let Some(Visual::Identity(name)) = item.visual {
+                        item.title = if name == ctx.air().me() {
+                            format!("{} (You)", profile::Profile::me(ctx).username)
+                        } else {profile::Profile::get(ctx, name).username};
+                    }
                 }
-            }
-            items.retain(|item| {
-                let title = item.title.to_lowercase();
-                let subtitle = item.subtitle.as_deref().unwrap_or("").to_lowercase();
-                let secondary = item.secondary.as_deref().unwrap_or("").to_lowercase();
-                needle.split_whitespace().all(|term| {
-                    title.contains(term) || subtitle.contains(term) || secondary.contains(term)
-                })
-            });
-            vec![Display::list(items, empty.clone())]
-        })
+                vec![Display::search_list(query, items, empty.clone())]
+            }),
+        }
     }
 
     pub fn search_with(
@@ -604,7 +630,7 @@ impl Activity {
 
     pub fn view_and_edit(
         title: impl Into<String>,
-        instances: Option<Vec<(Box<dyn DynInstances>, Option<InstanceSnapshotFn>)>>,
+        instances: Option<Vec<InstanceWatch>>,
         items: impl Fn(&Context) -> (Option<Utility>, Vec<Item>) + 'static,
         save: impl Fn(&Context, &[Value]) -> Result<(), String> + 'static,
     ) -> Activity {
@@ -680,13 +706,11 @@ pub struct Context {
     base: Air,
     pub hardware: Hardware,
     pub accounts: Accounts,
-    resources: Rc<RefCell<HashMap<(Name, TypeId), Box<dyn Any>>>>,
 }
 
 impl Context {
     pub fn new(air: &Air, hardware: Hardware) -> Context {
-        let accounts = Accounts::load(air.me(), &hardware);
-        Context {base: air.clone(), hardware, accounts, resources: Rc::new(RefCell::new(HashMap::new()))}
+        Context {base: air.clone(), accounts: Accounts::load(air.me(), &hardware), hardware}
     }
 
     pub fn base_name(&self) -> Name {self.base.me()}
@@ -698,15 +722,6 @@ impl Context {
             Some(secret) => self.base.with_identity(secret.clone()),
             None => self.base.clone(),
         }
-    }
-
-    pub fn resource<T: Clone + 'static>(&self) -> Option<T> {
-        self.resources.borrow().get(&(self.air().me(), TypeId::of::<T>()))
-            .and_then(|resource| resource.downcast_ref::<T>()).cloned()
-    }
-
-    pub fn set_resource<T: 'static>(&self, resource: T) {
-        self.resources.borrow_mut().insert((self.air().me(), TypeId::of::<T>()), Box::new(resource));
     }
 }
 

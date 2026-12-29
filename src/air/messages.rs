@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet}, rc::Rc};
 
-use crate::{Action, Activity, Context, Data, Image, ListItem, Outcome, Tone, Value, Visual};
+use crate::{Action, Activity, Context, Data, Display, Image, ListItem, Outcome, Tone, Value, Visual};
 use super::{media::Media, profile::{Block, Profile, PublicProfile}};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -209,8 +209,10 @@ impl ChatRoom {
         let c = self.members.iter().copied().find(|n| *n != me).unwrap_or(me);
         self.members.iter().all(|n| *n == me || *n == c).then_some(c)
     }
-    fn visible_messages(&self, me: Name) -> impl DoubleEndedIterator<Item = &Message> {
-        self.messages.iter().filter(move |m| !m.hidden_from.contains(&me))
+    fn visible_messages<'a>(&'a self, me: Name, hidden: Option<&'a RoomMessageIds>) -> impl DoubleEndedIterator<Item = &'a Message> {
+        self.messages.iter().filter(move |m| {
+            !m.hidden_from.contains(&me) && hidden.is_none_or(|set| !set.ids.contains(&m.id))
+        })
     }
     fn append_system(&mut self, body: MessageContent, metadata: Metadata) {
         let id = Id::hash(&("GroupNotice.v1", self.id, metadata.signer, metadata.timestamp, &body, self.messages.len()));
@@ -292,6 +294,8 @@ impl ChatRoom {
     }
     fn all_messages(&self, air: &Air) -> Vec<Message> {
         let (me, (tip, hist)) = (air.me(), ChatRoom::chain(air, self.id).unwrap());
+        let hidden = RoomMessageIds::find(air, RoomMessageIds::hidden_key(&tip));
+        let hidden = hidden.as_ref().map(Instance::pending);
         let chain = ChatRoom::all_instances(&tip, &hist);
         let mut accepted = BTreeSet::new();
         let mut gens: BTreeMap<usize, Vec<&Instance<ChatRoom>>> = BTreeMap::new();
@@ -304,7 +308,7 @@ impl ChatRoom {
         for list in gens.into_values() {
             let concurrent = list.len() > 1;
             let mut batch: Vec<Message> = list.into_iter()
-                .flat_map(|i| i.pending().visible_messages(me)
+                .flat_map(|i| i.pending().visible_messages(me, hidden.as_deref())
                     .filter(|m| !matches!(&m.body, MessageContent::MemberAdded(n) if !accepted.contains(n)))
                     .cloned().collect::<Vec<_>>()).collect();
             if concurrent {batch.sort_by_key(|m| (m.timestamp, m.id));}
@@ -318,9 +322,9 @@ impl ChatRoom {
         let (tip, hist) = ChatRoom::chain(air, self.id).unwrap();
         let ids: BTreeSet<Id> = ChatRoom::all_instances(&tip, &hist).into_iter().map(Instance::id).collect();
         let mut read = BTreeSet::new();
-        for i in air.instances::<RoomReadState>().list().into_values() {
+        for i in air.instances::<RoomMessageIds>().list().into_values() {
             let s = i.pending();
-            if s.owner == me && ids.contains(&s.room) {read.extend(s.read.iter().copied());}
+            if s.owner == me && ids.contains(&s.room) {read.extend(s.ids.iter().copied());}
         }
         self.all_messages(air).into_iter()
             .filter(|m| (m.author != me || matches!(m.body, MessageContent::System(_))) && !read.contains(&m.id))
@@ -381,8 +385,11 @@ impl ChatRoom {
         let mut rooms: Vec<ChatRoom> = ChatRoom::grouped(air).into_iter()
             .map(|(tip, _)| tip.pending().clone())
             .filter(|r| r.acceptance(me) != Some(false)).collect();
-        rooms.sort_by_key(|r| (Reverse(r.all_messages(air).into_iter().next_back().map_or(0, |m| m.timestamp)), r.id));
+        rooms.sort_by_cached_key(|r| (Reverse(r.last_message_time(air).unwrap_or(0)), r.id));
         rooms
+    }
+    pub fn last_message_time(&self, air: &Air) -> Option<u64> {
+        self.all_messages(air).last().map(|message| message.timestamp)
     }
     pub fn has_unread_air(air: &Air) -> bool {ChatRoom::list(air).into_iter().any(|r| r.is_unread(air))}
     pub fn has_unread(ctx: &Context) -> bool {ChatRoom::has_unread_air(&ctx.air())}
@@ -502,7 +509,8 @@ impl ChatRoom {
         }
     }
     pub fn is_group(&self) -> bool {self.group.is_some()}
-    pub fn is_accepted_air(&self, air: &Air) -> bool {self.acceptance(air.me()) == Some(true)}
+    pub fn has_accepted(&self, member: Name) -> bool {self.acceptance(member) == Some(true)}
+    pub fn is_accepted_air(&self, air: &Air) -> bool {self.has_accepted(air.me())}
     pub fn is_accepted(&self, ctx: &Context) -> bool {self.is_accepted_air(&ctx.air())}
     pub fn can_send_in(&self, ctx: &Context) -> bool {self.can_send(&ctx.air())}
     pub fn typing_names(&self, air: &Air) -> Vec<String> {
@@ -569,21 +577,19 @@ impl ChatRoom {
         if !active {return;}
         let unread = self.unread_ids(&air);
         if unread.is_empty() {return;}
-        let room = tip.id();
-        air.instances::<RoomReadState>().list().into_values()
-            .find(|i| {let s = i.pending(); s.room == room && s.owner == me})
-            .unwrap_or_else(|| air.instances::<RoomReadState>().create(room))
-            .send(unread);
+        RoomMessageIds::record(&air, tip.id(), unread);
     }
     pub fn messages(&self, ctx: &Context) -> Vec<Message> {self.all_messages(&ctx.air())}
     pub fn confirmed_message_ids(&self, ctx: &Context) -> BTreeSet<Id> {
         let air = ctx.air();
         let (me, (tip, hist)) = (air.me(), ChatRoom::chain(&air, self.id).unwrap());
+        let hidden = RoomMessageIds::find(&air, RoomMessageIds::hidden_key(&tip));
+        let hidden = hidden.as_ref().map(Instance::pending);
         let media = air.instances::<Media>().list();
         let mut confirmed = BTreeSet::new();
         for instance in ChatRoom::all_instances(&tip, &hist) {
             if let Some(room) = instance.confirmed() {
-                confirmed.extend(room.visible_messages(me).filter(|message| {
+                confirmed.extend(room.visible_messages(me, hidden.as_deref()).filter(|message| {
                     message.author != me || match &message.body {
                         MessageContent::Media(id) => media.get(id)
                             .is_some_and(|instance| instance.confirmed().is_some()),
@@ -605,13 +611,65 @@ impl ChatRoom {
         rows.push((if mine {"Sent at"} else {"Received at"}.into(), message.timestamp.to_string()));
         rows
     }
+    pub fn delete_for_me(ctx: &Context, room: Id, message: Id) -> Result<(), String> {
+        let air = ctx.air();
+        let (tip, history) = ChatRoom::chain(&air, room).ok_or("Conversation unavailable.")?;
+        let found = ChatRoom::all_instances(&tip, &history).into_iter().any(|instance| {
+            instance.pending().messages.iter().any(|m| m.id == message && !m.body.is_system())
+        });
+        if found {RoomMessageIds::record(&air, RoomMessageIds::hidden_key(&tip), vec![message]);}
+        Ok(())
+    }
+    fn deletable_room(ctx: &Context, room: Id, message: Id) -> Option<Instance<ChatRoom>> {
+        let air = ctx.air();
+        let (tip, _) = ChatRoom::chain(&air, room)?;
+        let current = tip.pending();
+        let me = air.me();
+        if current.left.is_some() || !current.members.contains(&me) {return None;}
+        current.messages.iter().any(|m| {
+            m.id == message && m.author == me && !m.body.is_system()
+        }).then(|| tip.clone())
+    }
+    pub fn delete_action(room: Id, message: Id, pops: usize) -> Action {
+        Action::run("Delete", move |ctx| {
+            let (prompt, label, secondary) = if ChatRoom::deletable_room(ctx, room, message).is_some() {
+                let everyone = Action::run("Everyone", move |ctx| {
+                    if let Some(mut current) = ChatRoom::deletable_room(ctx, room, message) {
+                        current.send(ChatRoomAction::DeleteMessage(message));
+                    } else {
+                        ChatRoom::delete_for_me(ctx, room, message)?;
+                    }
+                    Ok(Outcome::Back(pops))
+                });
+                ("Delete this message just for you or for everyone?", "Just me", everyone)
+            } else {
+                ("Delete this message just for you?", "Delete", Action::Cancel)
+            };
+            Ok(Outcome::Open(Activity::view(
+                Some(Action::run(label, move |ctx| {
+                    ChatRoom::delete_for_me(ctx, room, message)?;
+                    Ok(Outcome::Back(pops))
+                })),
+                Some(secondary), None,
+                move |_| ("Delete message".into(), None, vec![
+                    Display::avatar(None, "delete", None),
+                    Display::text(prompt),
+                ]),
+            )))
+        })
+    }
     pub fn add_members(&self, ctx: &Context, members: Vec<Name>) -> Result<(), String> {
         if members.is_empty() {return Ok(());}
         let air = ctx.air();
         ChatRoom::validate_members(&air, &members)?;
-        for m in self.all_messages(&air) {
-            if let MessageContent::Media(id) = m.body {Media::share(&air, id, &members);}
+        let (tip, hist) = ChatRoom::chain(&air, self.id).unwrap();
+        let mut media = BTreeSet::new();
+        for instance in ChatRoom::all_instances(&tip, &hist) {
+            for message in &instance.pending().messages {
+                if let MessageContent::Media(id) = &message.body {media.insert(*id);}
+            }
         }
+        for id in media {Media::share(&air, id, &members);}
         let mut target = self.writable(&air);
         let existing = target.pending().members.clone();
         let mut added = Vec::new();
@@ -701,22 +759,45 @@ impl Mute {
     }
 }
 
+// Read and hidden message IDs use separate private instances with the same stored format.
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
-struct RoomReadState {
+#[serde(rename = "RoomReadState")]
+pub struct RoomMessageIds {
     room: Id,
     owner: Name,
-    read: BTreeSet<Id>,
+    #[serde(rename = "read")]
+    ids: BTreeSet<Id>,
 }
-impl Contract for RoomReadState {
+impl Contract for RoomMessageIds {
     type Message = Vec<Id>;
     type Init = Id;
     type Result = ();
 
     fn id() -> Id {Id::hash("Orange.RoomReadState.v2")}
-    fn init(room: Id, metadata: Metadata) -> RoomReadState {
-        RoomReadState {room, owner: metadata.signer, read: BTreeSet::new()}
+    fn init(room: Id, metadata: Metadata) -> RoomMessageIds {
+        RoomMessageIds {room, owner: metadata.signer, ids: BTreeSet::new()}
     }
     fn apply(&mut self, messages: Vec<Id>, metadata: Metadata) {
-        if metadata.signer == self.owner {self.read.extend(messages);}
+        if metadata.signer == self.owner {self.ids.extend(messages);}
+    }
+}
+impl RoomMessageIds {
+    fn hidden_key(tip: &Instance<ChatRoom>) -> Id {
+        let root = tip.pending().previous.first().copied().unwrap_or(tip.id());
+        Id::hash(&("CHK.HiddenMessages.v1", root))
+    }
+
+    fn find(air: &Air, room: Id) -> Option<Instance<RoomMessageIds>> {
+        let me = air.me();
+        air.instances::<RoomMessageIds>().list().into_values().find(|instance| {
+            let state = instance.pending();
+            state.owner == me && state.room == room
+        })
+    }
+
+    fn record(air: &Air, room: Id, ids: Vec<Id>) {
+        RoomMessageIds::find(air, room)
+            .unwrap_or_else(|| air.instances::<RoomMessageIds>().create(room))
+            .send(ids);
     }
 }

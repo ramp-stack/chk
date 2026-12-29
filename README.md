@@ -12,8 +12,12 @@ render native interfaces without changing application definitions.
 visibility. Saved account settings are not overridden.
 `Accounts::initialize` can choose the initial identity's visibility before opening
 the context; it only writes when that identity has no saved account configuration.
-Context resources are shared by cloned contexts and scoped to the active account,
-so app-owned state can be retained across root reconstruction.
+Apps implement `Default` and keep their own state in fields. The bridge calls
+`roots(&self, ctx)` and `open_link(&self, url)` on the same instance across
+refreshes. Switching accounts starts a fresh instance for the active AirName.
+
+Each CHK constructor builds its struct or enum variant directly. Never call
+another constructor of the same type from a constructor.
 
 `Action::run_async`, `Activity::collect_async`, and `Activity::form_async` accept
 callbacks returning owned local futures. `Action::execute` and `Activity::submit`
@@ -35,6 +39,9 @@ still filters supplied rows by title, subtitle, and secondary text.
 `Display::sectioned_list` supplies labeled groups within a single scrolling list;
 adapters own row recycling across the groups. `Visual::Image` presents a saved local
 photo without treating the row as an AIR identity.
+
+`Display::photo(image)` shows a photo. Use `Display::photo_action(image, action)`
+for a photo that opens another activity when tapped.
 
 `Activity::view` accepts a callback returning `(String, Option<Utility>, Vec<Display>)`,
 so the title, header action, and content are computed together from the current context.
