@@ -116,10 +116,10 @@ impl Profile {
         if let Some(a) = avatar && a != cur.avatar {
             Profile::send_action(&air, vis, target, ProfileAction::ChangeAvatar(a));
         }
-        if let Some(Value::String(u)) = values.get(1) && *u != cur.username {
+        if let Some(Value::Text(u)) = values.get(1) && *u != cur.username {
             Profile::send_action(&air, vis, target, ProfileAction::ChangeUsername(u.clone()));
         }
-        if let Some(Value::String(a)) = values.get(2) && *a != cur.about {
+        if let Some(Value::Text(a)) = values.get(2) && *a != cur.about {
             Profile::send_action(&air, vis, target, ProfileAction::ChangeAbout(a.clone()));
         }
         Ok(())

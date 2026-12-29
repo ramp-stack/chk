@@ -28,16 +28,18 @@ without replacing the current controls with a waiting page, preserve recoverable
 errors, and cancel work when its owner is dropped. `App::open_link` recognizes
 incoming URLs and returns an ordinary app action for the adapter to execute.
 
-`Action::text_input(label, icon, run)` adds an action to a `Get::string` field.
-The adapter calls `run` with the app context and the field's current text on each tap.
-Return `Some(text)` to replace the value and trigger normal validation, or `None` to
-leave the field untouched.
+`Action::Copy(None)` copies the field's current text. Use `Action::copy_text` or
+`Action::copy_image` to copy a fixed value. `Action::Paste` reads the clipboard.
+To insert a generated value, return `Outcome::Paste(Value::Text(text))` from the
+field's action. This runs normal validation and leaves the clipboard unchanged.
+GIFs reach the app as `Value::Text` containing the URL. The adapter handles playback.
 
 `Activity::search_with` computes display content from the current context and
 query, allowing apps to search their full records. The ordinary `search` constructor
 still filters supplied rows by title, subtitle, and secondary text.
-`Display::sectioned_list` supplies labeled groups within a single scrolling list;
-adapters own row recycling across the groups. `Visual::Image` presents a saved local
+`Display::list(items, empty)` creates one untitled section. For grouped rows, use
+`Display::List { sections, empty }` with an optional title for each section.
+Adapters recycle rows across the whole list. `Visual::Image` presents a saved local
 photo without treating the row as an AIR identity.
 
 `Display::photo(image)` shows a photo. Use `Display::photo_action(image, action)`
@@ -128,7 +130,7 @@ let send = Activity::collect(
     ],
     None,
     |values| {
-        let (Some(Value::String(address)), Some(Value::Number(amount))) =
+        let (Some(Value::Text(address)), Some(Value::Number(amount))) =
             (values.first(), values.get(1))
         else {
             return Err("Missing address or amount.".into());

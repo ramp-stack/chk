@@ -428,7 +428,7 @@ impl ChatRoom {
             _ => None,
         }.filter(|p| *p != cur_photo);
         let name = match values.get(1) {
-            Some(Value::String(n)) if n != cur_name => Some(n.clone()),
+            Some(Value::Text(n)) if n != cur_name => Some(n.clone()),
             _ => None,
         };
         if photo.is_none() && name.is_none() {return Ok(());}
@@ -691,7 +691,7 @@ impl ChatRoom {
         let air = ctx.air();
         if !self.can_send(&air) {return Err("You cannot send messages in this conversation.".into());}
         let media = match value {
-            Value::String(text) | Value::Gif(text) => {
+            Value::Text(text) => {
                 self.writable(&air).send(ChatRoomAction::Send(Id::random(), MessageContent::Text(text.clone())));
                 return Ok(());
             }

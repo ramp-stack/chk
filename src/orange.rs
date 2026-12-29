@@ -23,14 +23,14 @@ impl OrangeLinks {
 
     fn validator() -> Rc<dyn Fn(&Value) -> Result<(), String>> {
         Rc::new(|value| {
-            let Value::String(input) = value else {return Err(String::new());};
+            let Value::Text(input) = value else {return Err(String::new());};
             OrangeLinks::parse(input).map(|_| ())
                 .ok_or_else(|| "Enter a valid AirName or contact link.".into())
         })
     }
 
     fn resolve(ctx: &Context, values: &[Value]) -> Result<Name, String> {
-        let Some(Value::String(input)) = values.first() else {
+        let Some(Value::Text(input)) = values.first() else {
             return Err("Enter a valid AirName or contact link.".into());
         };
         let name = OrangeLinks::parse(input)

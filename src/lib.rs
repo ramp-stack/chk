@@ -1,28 +1,18 @@
 pub use maverick_os::{Data, Hardware, Image, Media};
 use futures::{FutureExt, future::{LocalBoxFuture, ready}};
 
-use std::{collections::HashMap, future::Future, ops::{Bound, RangeBounds}, rc::Rc};
+use std::{future::Future, ops::{Bound, RangeBounds}, rc::Rc};
 
 pub mod air;
 pub use air::*;
 
 pub type ValidateFn = Rc<dyn Fn(&Value) -> Result<(), String>>;
-pub type FinishFn = Rc<dyn Fn(&Context, &[Value]) -> LocalBoxFuture<'static, Result<Outcome, String>>>;
-pub type SaveFn = Rc<dyn Fn(&Context, &[Value]) -> Result<(), String>>;
-pub type ActionFn = Rc<dyn Fn(&Context) -> LocalBoxFuture<'static, Result<Outcome, String>>>;
-pub type TextInputFn = Rc<dyn Fn(&Context, String) -> Option<String>>;
-pub type SubmitFn = Rc<dyn Fn(&Context, &Value) -> Result<(), String>>;
-pub type ActivitySource = (
-    Box<dyn DynInstances>, Option<InstanceSnapshotFn>, HashMap<Id, (Box<dyn DynInstance>, Option<Id>)>,
-);
-pub type InstanceWatch = (Box<dyn DynInstances>, Option<InstanceSnapshotFn>);
+pub type ContextFn<Output> = Rc<dyn Fn(&Context) -> Output>;
+pub type InputFn<Input, Output> = Rc<dyn Fn(&Context, &Input) -> Output>;
+pub type OutcomeFuture = LocalBoxFuture<'static, Result<Outcome, String>>;
 pub type SuppliedMessage = (messages::Message, profile::Profile, Option<String>);
 pub type MessageActionFn = Rc<dyn Fn(&Context, messages::Message) -> Action>;
 pub type Utility = (String, Action, bool);
-pub type ViewFn = Rc<dyn Fn(&Context) -> (String, Option<Utility>, Vec<Display>)>;
-pub type ItemsFn = Rc<dyn Fn(&Context) -> (Option<Utility>, Vec<Item>)>;
-pub type InputContentFn = Rc<dyn Fn(&Context) -> (Option<Utility>, Vec<Display>)>;
-pub type SearchFn = Rc<dyn Fn(&Context, &str) -> Vec<Display>>;
 
 pub trait App: Default + 'static {
     fn name() -> String;
@@ -59,15 +49,14 @@ impl Root {
 
 #[derive(Clone, Debug)]
 pub enum Value {
-    String(String),
+    Text(String),
     Choice(usize),
     Select(Vec<Id>),
     Data(Option<Data>),
-    Gif(String),
 }
 
 impl From<String> for Value {
-    fn from(value: String) -> Value {Value::String(value)}
+    fn from(value: String) -> Value {Value::Text(value)}
 }
 
 impl From<Option<Image>> for Value {
@@ -85,7 +74,7 @@ impl Value {
 
     pub fn is_empty(&self) -> bool {
         match self {
-            Value::String(value) => value.trim().is_empty(),
+            Value::Text(value) => value.trim().is_empty(),
             Value::Choice(_) => false,
             Value::Select(selected) => selected.is_empty(),
             Value::Data(None) => true,
@@ -95,7 +84,6 @@ impl Value {
             }
             Value::Data(Some(Data::Media(media))) => media.duration().is_zero(),
             Value::Data(Some(Data::File(path))) => path.as_os_str().is_empty(),
-            Value::Gif(url) => url.trim().is_empty(),
         }
     }
 }
@@ -109,14 +97,10 @@ pub enum Action {
     },
     Run {
         label: String,
-        run: ActionFn,
+        icon: Option<String>,
+        run: ContextFn<OutcomeFuture>,
     },
-    TextInput {
-        label: String,
-        icon: String,
-        run: TextInputFn,
-    },
-    Copy(Data),
+    Copy(Option<Data>),
     Share(Data),
     Paste,
     TakePhoto,
@@ -133,18 +117,26 @@ impl Action {
     }
 
     pub fn run(label: impl Into<String>, run: impl Fn(&Context) -> Result<Outcome, String> + 'static) -> Action {
-        Action::Run {label: label.into(), run: Rc::new(move |ctx| ready(run(ctx)).boxed_local())}
+        Action::Run {label: label.into(), icon: None, run: Rc::new(move |ctx| ready(run(ctx)).boxed_local())}
+    }
+
+    pub fn run_with_icon(
+        label: impl Into<String>, icon: impl Into<String>, run: impl Fn(&Context) -> Result<Outcome, String> + 'static,
+    ) -> Action {
+        Action::Run {
+            label: label.into(), icon: Some(icon.into()), run: Rc::new(move |ctx| ready(run(ctx)).boxed_local()),
+        }
     }
 
     pub fn run_async<F: Future<Output = Result<Outcome, String>> + 'static>(
         label: impl Into<String>, run: impl Fn(Context) -> F + 'static,
     ) -> Action {
-        Action::Run {label: label.into(), run: Rc::new(move |ctx| run(ctx.clone()).boxed_local())}
+        Action::Run {label: label.into(), icon: None, run: Rc::new(move |ctx| run(ctx.clone()).boxed_local())}
     }
 
     pub fn send<C: Contract>(label: impl Into<String>, instance: Instance<C>, message: C::Message) -> Action {
         Action::Run {
-            label: label.into(),
+            label: label.into(), icon: None,
             run: Rc::new(move |_| {
                 instance.clone().send(message.clone());
                 ready(Ok(Outcome::None)).boxed_local()
@@ -152,13 +144,9 @@ impl Action {
         }
     }
 
-    pub fn text_input(label: &str, icon: &str, run: impl Fn(&Context, String) -> Option<String> + 'static) -> Action {
-        Action::TextInput {label: label.into(), icon: icon.into(), run: Rc::new(run)}
-    }
+    pub fn copy_text(text: impl Into<String>) -> Action {Action::Copy(Some(Data::Text(text.into())))}
 
-    pub fn copy_text(text: impl Into<String>) -> Action {Action::Copy(Data::Text(text.into()))}
-
-    pub fn copy_image(image: Image) -> Action {Action::Copy(Data::Image(image))}
+    pub fn copy_image(image: Image) -> Action {Action::Copy(Some(Data::Image(image)))}
 
     pub fn share_text(text: impl Into<String>) -> Action {Action::Share(Data::Text(text.into()))}
 
@@ -166,7 +154,7 @@ impl Action {
 
     pub fn label(&self) -> &str {
         match self {
-            Action::Open {label, ..} | Action::Run {label, ..} | Action::TextInput {label, ..} => label,
+            Action::Open {label, ..} | Action::Run {label, ..} => label,
             Action::Copy(_) => "Copy",
             Action::Share(_) => "Share",
             Action::Paste => "Paste Clipboard",
@@ -179,11 +167,11 @@ impl Action {
         }
     }
 
-    pub fn execute(&self, ctx: &Context) -> LocalBoxFuture<'static, Result<Outcome, String>> {
+    pub fn execute(&self, ctx: &Context) -> OutcomeFuture {
         let result = match self {
             Action::Open {activity, ..} => Ok(Outcome::Open((**activity).clone())),
             Action::Run {run, ..} => return run(ctx),
-            Action::Copy(data) => {
+            Action::Copy(Some(data)) => {
                 ctx.hardware.set_clipboard(data);
                 Ok(Outcome::None)
             }
@@ -191,8 +179,12 @@ impl Action {
                 ctx.hardware.share(data);
                 Ok(Outcome::None)
             }
-            Action::TextInput {..}
-            | Action::Paste
+            Action::Paste => Ok(match ctx.hardware.get_clipboard() {
+                Some(Data::Text(text)) => Outcome::Paste(Value::Text(text)),
+                Some(data) => Outcome::Paste(Value::Data(Some(data))),
+                None => Outcome::None,
+            }),
+            Action::Copy(None)
             | Action::TakePhoto
             | Action::PickImage
             | Action::PickVideo
@@ -253,7 +245,7 @@ impl Get {
 
     pub fn initial(&self) -> Value {
         match self {
-            Get::String {..} | Get::ScanQr {..} => Value::String(String::new()),
+            Get::String {..} | Get::ScanQr {..} => Value::Text(String::new()),
             Get::Choice {..} => Value::Choice(0),
             Get::Select {..} => Value::Select(Vec::new()),
             Get::Avatar {..} | Get::Photo {..} => Value::Data(None),
@@ -325,7 +317,7 @@ impl Get {
         for (index, get) in gets.into_iter().enumerate() {
             if let Some(value) = values.get(index) {
                 complete &= match (get, value) {
-                    (Get::ScanQr {..}, Value::String(code)) => !code.trim().is_empty(),
+                    (Get::ScanQr {..}, Value::Text(code)) => !code.trim().is_empty(),
                     (Get::Choice {options, ..}, Value::Choice(selected)) => *selected < options.len(),
                     (Get::Select {count, ..}, Value::Select(selected)) => count.contains(&selected.len()),
                     (Get::ScanQr {..} | Get::Choice {..} | Get::Select {..}, _) => false,
@@ -396,11 +388,7 @@ pub enum Display {
         instructions: String,
     },
     List {
-        items: Vec<ListItem>,
-        empty: Option<String>,
-    },
-    SectionedList {
-        sections: Vec<(String, Vec<ListItem>)>,
+        sections: Vec<(Option<String>, Vec<ListItem>)>,
         empty: Option<String>,
     },
     Messages {
@@ -473,7 +461,7 @@ impl Display {
     }
 
     pub fn list(items: Vec<ListItem>, empty: Option<String>) -> Display {
-        Display::List {items, empty}
+        Display::List {sections: vec![(None, items)], empty}
     }
 
     pub fn search_list(query: &str, mut items: Vec<ListItem>, empty: Option<String>) -> Display {
@@ -486,11 +474,7 @@ impl Display {
                 title.contains(term) || subtitle.contains(term) || secondary.contains(term)
             })
         });
-        Display::list(items, empty)
-    }
-
-    pub fn sectioned_list(sections: Vec<(String, Vec<ListItem>)>, empty: Option<String>) -> Display {
-        Display::SectionedList {sections, empty}
+        Display::List {sections: vec![(None, items)], empty}
     }
 
     pub fn messages(
@@ -523,30 +507,30 @@ pub enum Activity {
         primary: Option<Action>,
         secondary: Option<Action>,
         instances: Option<Vec<InstanceWatch>>,
-        content: ViewFn,
+        content: ContextFn<(String, Option<Utility>, Vec<Display>)>,
     },
     Collect {
         steps: Vec<(String, Vec<Item>)>,
         submit_label: String,
-        finish: FinishFn,
+        finish: InputFn<[Value], OutcomeFuture>,
     },
     Search {
         title: String,
         placeholder: String,
-        content: SearchFn,
+        content: InputFn<str, Vec<Display>>,
     },
     ViewAndEdit {
         title: String,
         instances: Option<Vec<InstanceWatch>>,
-        items: ItemsFn,
-        save: SaveFn,
+        items: ContextFn<(Option<Utility>, Vec<Item>)>,
+        save: InputFn<[Value], Result<(), String>>,
     },
     ViewAndInput {
         title: String,
-        content: InputContentFn,
+        content: ContextFn<(Option<Utility>, Vec<Display>)>,
         placeholder: String,
         solutions: Vec<Action>,
-        submit: SubmitFn,
+        submit: InputFn<Value, Result<(), String>>,
     },
 }
 
@@ -686,7 +670,7 @@ impl Activity {
         }
     }
 
-    pub fn submit(&self, ctx: &Context, values: &[Value]) -> LocalBoxFuture<'static, Result<Outcome, String>> {
+    pub fn submit(&self, ctx: &Context, values: &[Value]) -> OutcomeFuture {
         let result = match self.can_submit(ctx, values) {
             Ok(true) => match self {
                 Activity::Collect {finish, ..} => return finish(ctx, values),
@@ -745,6 +729,7 @@ pub enum Outcome {
     Push(Activity),
     Back(usize),
     Select(ListItem),
+    Paste(Value),
     Confirmation {
         title: String,
         message: String,
